@@ -2083,6 +2083,7 @@ dependencies = [
  "iroh-gossip",
  "membermesh-core",
  "membermesh-testkit",
+ "membermesh-vsr",
  "n0-future",
  "opentelemetry",
  "opentelemetry_sdk",

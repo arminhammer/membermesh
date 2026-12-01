@@ -318,7 +318,7 @@ const fn rpc_outcome_label<T>(res: &Result<T, MemberMeshError>) -> &'static str 
     }
 }
 
-async fn read_bounded_frame(
+pub(crate) async fn read_bounded_frame(
     recv: &mut iroh::endpoint::RecvStream,
     max_bytes: usize,
 ) -> Result<Vec<u8>, MemberMeshError> {
@@ -342,7 +342,7 @@ async fn read_bounded_frame(
     Ok(buf)
 }
 
-async fn write_bounded_frame(
+pub(crate) async fn write_bounded_frame(
     send: &mut iroh::endpoint::SendStream,
     payload: &[u8],
 ) -> Result<(), MemberMeshError> {

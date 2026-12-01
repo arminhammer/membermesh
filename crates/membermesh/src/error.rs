@@ -26,6 +26,10 @@ pub enum MemberMeshError {
     #[error(transparent)]
     Core(#[from] CoreError),
 
+    /// Viewstamped Replication consensus, storage, or recovery error.
+    #[error(transparent)]
+    Vsr(#[from] membermesh_vsr::VsrError),
+
     /// Failed to bind or configure the `iroh` QUIC endpoint.
     #[error("failed to bind iroh endpoint: {0}")]
     EndpointBind(#[source] ExternalError),

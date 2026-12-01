@@ -37,6 +37,9 @@ mod gossip;
 mod signer;
 mod sync;
 pub mod telemetry;
+mod vsr_autopilot;
+mod vsr_runtime;
+mod vsr_transport;
 
 use std::sync::Arc;
 
@@ -56,8 +59,18 @@ pub use discovery::{
 pub use error::{ExternalError, MemberMeshError};
 pub use events::EventStream;
 pub use membermesh_core::crate_version;
+pub use membermesh_vsr as vsr;
 pub use signer::{IrohSigner, IrohVerifier, endpoint_id_from_peer, peer_id_from_endpoint};
 pub use sync::{ControlClient, ControlFuture, ControlHandler, ControlProtocol, SYNC_ALPN};
+pub use vsr_autopilot::{
+    AutopilotConfig, compute_autopilot_step, decode_leader_announcement_metadata,
+    discover_vsr_leader, encode_leader_announcement_metadata,
+};
+pub use vsr_runtime::{
+    PreparedVsrRuntime, VsrCommitResult, VsrEvent, VsrForwardedCommit, VsrRuntime,
+    VsrRuntimeConfig, VsrStatusSnapshot,
+};
+pub use vsr_transport::{VSR_ALPN, VsrProtocol, VsrTransportClient};
 
 /// Pre-wired [`MemberMesh`] handle returned by [`MemberMesh::prepare_attach`] so the caller can
 /// spawn their [`Router`] before joining bootstrap peers.
