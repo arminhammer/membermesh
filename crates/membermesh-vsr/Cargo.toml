@@ -11,22 +11,35 @@ include = ["/src/**/*", "/Cargo.toml"]
 [lints]
 workspace = true
 
+[features]
+default = ["iroh", "otel"]
+iroh = ["dep:iroh", "dep:membermesh", "dep:tokio"]
+otel = ["dep:opentelemetry"]
+
 [dependencies]
 blake3.workspace = true
 ed25519-dalek.workspace = true
+iroh = { workspace = true, optional = true }
+membermesh = { workspace = true, optional = true }
 membermesh-core.workspace = true
+opentelemetry = { workspace = true, optional = true }
 postcard.workspace = true
 rand.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
 tracing.workspace = true
 
 [dev-dependencies]
 cucumber.workspace = true
+iroh-gossip.workspace = true
 membermesh-testkit.workspace = true
+opentelemetry_sdk.workspace = true
 proptest.workspace = true
 stateright.workspace = true
 tokio.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
 
 [[test]]
 name = "features"

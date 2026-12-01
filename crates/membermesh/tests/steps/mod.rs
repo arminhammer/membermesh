@@ -4,7 +4,6 @@ mod discovery;
 mod soak;
 mod sync;
 mod telemetry;
-mod vsr_live;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,10 +11,7 @@ use std::{
 };
 
 use cucumber::World;
-use membermesh::{
-    ControlClient, MemberMesh, VsrRuntime,
-    vsr::{FencingToken, GroupId, LeaderOnlyStateMachine, ReplicaConfig},
-};
+use membermesh::{ControlClient, MemberMesh};
 use membermesh_core::{ControlMessage, MembershipEvent, MembershipTable};
 use membermesh_testkit::{cluster::LocalIrohCluster, sim::SimCluster, trace::TraceRecorder};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
@@ -40,12 +36,6 @@ pub struct MeshWorld {
     pub otel_metric_exporter: Option<InMemoryMetricExporter>,
     pub captured_span_names: BTreeSet<String>,
     pub discovery_port: u16,
-    pub vsr_runtimes: BTreeMap<String, VsrRuntime<LeaderOnlyStateMachine>>,
-    pub vsr_dirs: Vec<vsr_live::LiveWalTempDir>,
-    pub vsr_group_id: Option<GroupId>,
-    pub vsr_initial_config: Option<ReplicaConfig>,
-    pub vsr_tokens: Vec<FencingToken>,
-    pub captured_vsr_metric_names: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for MeshWorld {

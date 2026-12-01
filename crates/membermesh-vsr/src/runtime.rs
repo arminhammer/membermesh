@@ -5,22 +5,21 @@ use std::{
 };
 
 use iroh::Endpoint;
-use membermesh_core::{MemberStatus, MemberView, PeerAge, PeerId, SimInstant};
-use membermesh_vsr::{
-    ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, EpochNumber, FencingToken, GroupId, OpNumber, PersistId,
-    PersistRequest, ReplicaConfig, ReplicaStatus, RequestId, SignedLeaderAnnouncement,
-    SignedVsrEnvelope, SnapshotRecord, StateMachine, ViewNumber, VsrAction, VsrEngine, VsrError,
-    VsrInput, VsrStorage,
+use membermesh::{
+    IrohSigner, IrohVerifier, MemberMesh, endpoint_id_from_peer, peer_id_from_endpoint,
 };
+use membermesh_core::{MemberStatus, MemberView, PeerAge, PeerId, SimInstant};
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tracing::{Instrument as _, debug, info_span};
+use tracing::{Instrument as _, debug, debug_span, info_span};
 
 use crate::{
-    AutopilotConfig, MemberMesh, MemberMeshError, compute_autopilot_step, discover_vsr_leader,
-    encode_leader_announcement_metadata,
-    signer::{IrohSigner, IrohVerifier, peer_id_from_endpoint},
+    AutopilotConfig, ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, EpochNumber, FencingToken, GroupId,
+    LeaderAnnouncement, OpNumber, PersistId, PersistRequest, ReplicaConfig, ReplicaStatus,
+    RequestId, SignedLeaderAnnouncement, SignedVsrEnvelope, SnapshotRecord, StateMachine,
+    ViewNumber, VsrAction, VsrEngine, VsrError, VsrInput, VsrStorage, compute_autopilot_step,
+    discover_vsr_leader, encode_leader_announcement_metadata,
     telemetry::VsrMetrics,
-    vsr_transport::{
+    transport::{
         ForwardProposeFuture, ForwardProposeReply, ForwardReadFuture, ForwardReadReply,
         VsrProtocol, VsrRpcHandler, VsrTransportClient,
     },
@@ -172,7 +171,7 @@ enum RuntimeCmd<O> {
         client_id: ClientId,
         request_id: RequestId,
         payload: Vec<u8>,
-        reply: oneshot::Sender<Result<VsrCommitResult<O>, MemberMeshError>>,
+        reply: oneshot::Sender<Result<VsrCommitResult<O>, VsrError>>,
     },
     ProposeOrRedirect {
         client_id: ClientId,
@@ -182,7 +181,7 @@ enum RuntimeCmd<O> {
     },
     ReadLocal {
         linearizable: bool,
-        reply: oneshot::Sender<Result<FencingToken, MemberMeshError>>,
+        reply: oneshot::Sender<Result<FencingToken, VsrError>>,
     },
     ReadOrRedirect {
         linearizable: bool,
@@ -190,10 +189,10 @@ enum RuntimeCmd<O> {
     },
     Reconfigure {
         new_config: ReplicaConfig,
-        reply: oneshot::Sender<Result<(EpochNumber, ReplicaConfig), MemberMeshError>>,
+        reply: oneshot::Sender<Result<(EpochNumber, ReplicaConfig), VsrError>>,
     },
     Compact {
-        reply: oneshot::Sender<Result<Option<OpNumber>, MemberMeshError>>,
+        reply: oneshot::Sender<Result<Option<OpNumber>, VsrError>>,
     },
     Status {
         reply: oneshot::Sender<VsrStatusSnapshot>,
@@ -417,13 +416,13 @@ impl<S: StateMachine> VsrRuntime<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if `config.autopilot` configuration validation fails.
+    /// Returns [`VsrError`] if `config.autopilot` configuration validation fails.
     pub fn prepare(
         endpoint: Endpoint,
         engine: VsrEngine<S>,
         storage: Box<dyn VsrStorage>,
         config: VsrRuntimeConfig,
-    ) -> Result<(PreparedVsrRuntime<S>, VsrProtocol), MemberMeshError> {
+    ) -> Result<(PreparedVsrRuntime<S>, VsrProtocol), VsrError> {
         if let Some(ref autopilot) = config.autopilot {
             autopilot.validate()?;
         }
@@ -448,13 +447,13 @@ impl<S: StateMachine> VsrRuntime<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError::Vsr`] if not primary or quorum does not commit in time.
+    /// Returns [`VsrError`] if not primary or quorum does not commit in time.
     pub async fn propose(
         &self,
         client_id: ClientId,
         request_id: RequestId,
         payload: Vec<u8>,
-    ) -> Result<VsrCommitResult<S::Output>, MemberMeshError> {
+    ) -> Result<VsrCommitResult<S::Output>, VsrError> {
         let span = info_span!(
             "membermesh.vsr.propose",
             client_id = client_id.0,
@@ -469,11 +468,11 @@ impl<S: StateMachine> VsrRuntime<S> {
                     payload,
                     reply: reply_tx,
                 }))
-                .map_err(|_| MemberMeshError::Closed)?;
+                .map_err(|_| VsrError::Closed)?;
             tokio::time::timeout(self.config.rpc_timeout, reply_rx)
                 .await
-                .map_err(|_| MemberMeshError::RpcTimeout)?
-                .map_err(|_| MemberMeshError::Closed)?
+                .map_err(|_| VsrError::RpcTimeout)?
+                .map_err(|_| VsrError::Closed)?
         }
         .instrument(span)
         .await
@@ -483,13 +482,13 @@ impl<S: StateMachine> VsrRuntime<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if no primary is reachable within `max_forward_hops` or timeout expires.
+    /// Returns [`VsrError`] if no primary is reachable within `max_forward_hops` or timeout expires.
     pub async fn propose_or_forward(
         &self,
         client_id: ClientId,
         request_id: RequestId,
         payload: Vec<u8>,
-    ) -> Result<VsrForwardedCommit, MemberMeshError> {
+    ) -> Result<VsrForwardedCommit, VsrError> {
         let mut target_hint: Option<PeerId> = None;
 
         for hop in 0..self.config.max_forward_hops.max(1) {
@@ -502,8 +501,8 @@ impl<S: StateMachine> VsrRuntime<S> {
                         payload: payload.clone(),
                         reply: reply_tx,
                     }))
-                    .map_err(|_| MemberMeshError::Closed)?;
-                match reply_rx.await.map_err(|_| MemberMeshError::Closed)? {
+                    .map_err(|_| VsrError::Closed)?;
+                match reply_rx.await.map_err(|_| VsrError::Closed)? {
                     ForwardProposeReply::Committed { op, token } => {
                         return Ok(VsrForwardedCommit { op, token });
                     }
@@ -511,7 +510,7 @@ impl<S: StateMachine> VsrRuntime<S> {
                         target_hint = primary.filter(|&p| p != self.local_id);
                     }
                     ForwardProposeReply::Rejected(reason) => {
-                        return Err(MemberMeshError::Vsr(VsrError::InvalidConfiguration(reason)));
+                        return Err(VsrError::InvalidConfiguration(reason));
                     }
                 }
             }
@@ -537,7 +536,7 @@ impl<S: StateMachine> VsrRuntime<S> {
                         target_hint = primary.filter(|&p| p != self.local_id);
                     }
                     Ok(ForwardProposeReply::Rejected(reason)) => {
-                        return Err(MemberMeshError::Vsr(VsrError::InvalidConfiguration(reason)));
+                        return Err(VsrError::InvalidConfiguration(reason));
                     }
                     Err(_) if hop + 1 < self.config.max_forward_hops.max(1) => {}
                     Err(err) => return Err(err),
@@ -547,15 +546,15 @@ impl<S: StateMachine> VsrRuntime<S> {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        Err(MemberMeshError::RpcTimeout)
+        Err(VsrError::RpcTimeout)
     }
 
     /// Executes a quorum-backed linearizable `ReadIndex` read directly on this replica (must be primary).
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if not primary or quorum read times out.
-    pub async fn linearizable_read(&self) -> Result<FencingToken, MemberMeshError> {
+    /// Returns [`VsrError`] if not primary or quorum read times out.
+    pub async fn linearizable_read(&self) -> Result<FencingToken, VsrError> {
         self.local_read(true).await
     }
 
@@ -563,34 +562,31 @@ impl<S: StateMachine> VsrRuntime<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if not primary or the lease has expired.
-    pub async fn leased_read(&self) -> Result<FencingToken, MemberMeshError> {
+    /// Returns [`VsrError`] if not primary or the lease has expired.
+    pub async fn leased_read(&self) -> Result<FencingToken, VsrError> {
         self.local_read(false).await
     }
 
-    async fn local_read(&self, linearizable: bool) -> Result<FencingToken, MemberMeshError> {
+    async fn local_read(&self, linearizable: bool) -> Result<FencingToken, VsrError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(InternalVsrMsg::Command(RuntimeCmd::ReadLocal {
                 linearizable,
                 reply: reply_tx,
             }))
-            .map_err(|_| MemberMeshError::Closed)?;
+            .map_err(|_| VsrError::Closed)?;
         tokio::time::timeout(self.config.rpc_timeout, reply_rx)
             .await
-            .map_err(|_| MemberMeshError::RpcTimeout)?
-            .map_err(|_| MemberMeshError::Closed)?
+            .map_err(|_| VsrError::RpcTimeout)?
+            .map_err(|_| VsrError::Closed)?
     }
 
     /// Executes a linearizable or leased read locally or forwards over `/membermesh/vsr/1` to the primary.
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if no primary is reachable or the read fails.
-    pub async fn read_or_forward(
-        &self,
-        linearizable: bool,
-    ) -> Result<FencingToken, MemberMeshError> {
+    /// Returns [`VsrError`] if no primary is reachable or the read fails.
+    pub async fn read_or_forward(&self, linearizable: bool) -> Result<FencingToken, VsrError> {
         let mut target_hint: Option<PeerId> = None;
 
         for hop in 0..self.config.max_forward_hops.max(1) {
@@ -601,14 +597,14 @@ impl<S: StateMachine> VsrRuntime<S> {
                         linearizable,
                         reply: reply_tx,
                     }))
-                    .map_err(|_| MemberMeshError::Closed)?;
-                match reply_rx.await.map_err(|_| MemberMeshError::Closed)? {
+                    .map_err(|_| VsrError::Closed)?;
+                match reply_rx.await.map_err(|_| VsrError::Closed)? {
                     ForwardReadReply::Ready(tok) => return Ok(tok),
                     ForwardReadReply::Redirect { primary } => {
                         target_hint = primary.filter(|&p| p != self.local_id);
                     }
                     ForwardReadReply::Failed(msg) => {
-                        return Err(MemberMeshError::Vsr(VsrError::InvalidConfiguration(msg)));
+                        return Err(VsrError::InvalidConfiguration(msg));
                     }
                 }
             }
@@ -628,7 +624,7 @@ impl<S: StateMachine> VsrRuntime<S> {
                         target_hint = primary.filter(|&p| p != self.local_id);
                     }
                     Ok(ForwardReadReply::Failed(msg)) => {
-                        return Err(MemberMeshError::Vsr(VsrError::InvalidConfiguration(msg)));
+                        return Err(VsrError::InvalidConfiguration(msg));
                     }
                     Err(_) if hop + 1 < self.config.max_forward_hops.max(1) => {}
                     Err(err) => return Err(err),
@@ -638,74 +634,74 @@ impl<S: StateMachine> VsrRuntime<S> {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        Err(MemberMeshError::RpcTimeout)
+        Err(VsrError::RpcTimeout)
     }
 
     /// Proposes a single-step voter committee reconfiguration on the active VSR primary.
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if rejected or timed out.
+    /// Returns [`VsrError`] if rejected or timed out.
     pub async fn propose_reconfiguration(
         &self,
         new_config: ReplicaConfig,
-    ) -> Result<(EpochNumber, ReplicaConfig), MemberMeshError> {
+    ) -> Result<(EpochNumber, ReplicaConfig), VsrError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(InternalVsrMsg::Command(RuntimeCmd::Reconfigure {
                 new_config,
                 reply: reply_tx,
             }))
-            .map_err(|_| MemberMeshError::Closed)?;
+            .map_err(|_| VsrError::Closed)?;
         tokio::time::timeout(self.config.rpc_timeout, reply_rx)
             .await
-            .map_err(|_| MemberMeshError::RpcTimeout)?
-            .map_err(|_| MemberMeshError::Closed)?
+            .map_err(|_| VsrError::RpcTimeout)?
+            .map_err(|_| VsrError::Closed)?
     }
 
     /// Triggers an immediate snapshot compaction through `applied_op`.
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError::Closed`] if the runtime has stopped.
-    pub async fn compact_now(&self) -> Result<Option<OpNumber>, MemberMeshError> {
+    /// Returns [`VsrError::Closed`] if the runtime has stopped.
+    pub async fn compact_now(&self) -> Result<Option<OpNumber>, VsrError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(InternalVsrMsg::Command(RuntimeCmd::Compact {
                 reply: reply_tx,
             }))
-            .map_err(|_| MemberMeshError::Closed)?;
-        reply_rx.await.map_err(|_| MemberMeshError::Closed)?
+            .map_err(|_| VsrError::Closed)?;
+        reply_rx.await.map_err(|_| VsrError::Closed)?
     }
 
     /// Returns a point-in-time [`VsrStatusSnapshot`] of this replica.
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError::Closed`] if the runtime has stopped.
-    pub async fn status(&self) -> Result<VsrStatusSnapshot, MemberMeshError> {
+    /// Returns [`VsrError::Closed`] if the runtime has stopped.
+    pub async fn status(&self) -> Result<VsrStatusSnapshot, VsrError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(InternalVsrMsg::Command(RuntimeCmd::Status {
                 reply: reply_tx,
             }))
-            .map_err(|_| MemberMeshError::Closed)?;
-        reply_rx.await.map_err(|_| MemberMeshError::Closed)
+            .map_err(|_| VsrError::Closed)?;
+        reply_rx.await.map_err(|_| VsrError::Closed)
     }
 
     /// Returns a serialized snapshot of the local [`StateMachine`].
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError::Closed`] if the runtime has stopped.
-    pub async fn state_machine_snapshot(&self) -> Result<Vec<u8>, MemberMeshError> {
+    /// Returns [`VsrError::Closed`] if the runtime has stopped.
+    pub async fn state_machine_snapshot(&self) -> Result<Vec<u8>, VsrError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(InternalVsrMsg::Command(RuntimeCmd::SnapshotBytes {
                 reply: reply_tx,
             }))
-            .map_err(|_| MemberMeshError::Closed)?;
-        reply_rx.await.map_err(|_| MemberMeshError::Closed)
+            .map_err(|_| VsrError::Closed)?;
+        reply_rx.await.map_err(|_| VsrError::Closed)
     }
 
     /// Subscribes to [`VsrEvent`] notifications emitted by this runtime.
@@ -735,8 +731,6 @@ async fn run_storage_worker<O: Send + 'static>(
     metrics: VsrMetrics,
     events_tx: broadcast::Sender<VsrEvent>,
 ) {
-    use tracing::debug_span;
-
     while let Some(op) = rx.recv().await {
         match op {
             StorageOp::Persist(req) => {
@@ -807,11 +801,11 @@ struct VsrActorInit<S: StateMachine> {
 
 type PendingProposal<O> = (
     Instant,
-    oneshot::Sender<Result<VsrCommitResult<O>, MemberMeshError>>,
+    oneshot::Sender<Result<VsrCommitResult<O>, VsrError>>,
 );
 type PendingReconfig = (
     ReplicaConfig,
-    oneshot::Sender<Result<(EpochNumber, ReplicaConfig), MemberMeshError>>,
+    oneshot::Sender<Result<(EpochNumber, ReplicaConfig), VsrError>>,
 );
 
 struct ActorCtx<S: StateMachine> {
@@ -829,7 +823,7 @@ struct ActorCtx<S: StateMachine> {
     started_at: tokio::time::Instant,
     next_wakeup: Option<tokio::time::Instant>,
     pending_proposals: HashMap<(ClientId, RequestId), PendingProposal<S::Output>>,
-    pending_reads: HashMap<u64, oneshot::Sender<Result<FencingToken, MemberMeshError>>>,
+    pending_reads: HashMap<u64, oneshot::Sender<Result<FencingToken, VsrError>>>,
     next_read_seq: u64,
     pending_reconfig: Option<PendingReconfig>,
     missing_since: BTreeMap<PeerId, Instant>,
@@ -871,7 +865,7 @@ impl<S: StateMachine> ActorCtx<S> {
             return;
         }
         if let Ok(ann) = SignedLeaderAnnouncement::sign(
-            membermesh_vsr::LeaderAnnouncement {
+            LeaderAnnouncement {
                 group_id: self.config.group_id,
                 epoch: self.engine.epoch(),
                 view: self.engine.view(),
@@ -893,10 +887,7 @@ impl<S: StateMachine> ActorCtx<S> {
         let view = self.engine.view();
         let primary = self.engine.primary();
         for (_, (_, reply)) in self.pending_proposals.drain() {
-            let _ = reply.send(Err(MemberMeshError::Vsr(VsrError::NotPrimary {
-                view,
-                primary,
-            })));
+            let _ = reply.send(Err(VsrError::NotPrimary { view, primary }));
         }
     }
 
@@ -948,7 +939,7 @@ impl<S: StateMachine> ActorCtx<S> {
                 }
                 VsrAction::ReadFailed { read_id, error } => {
                     if let Some(reply) = self.pending_reads.remove(&read_id) {
-                        let _ = reply.send(Err(MemberMeshError::Vsr(error)));
+                        let _ = reply.send(Err(error));
                     }
                 }
                 VsrAction::ProposalRejected {
@@ -959,7 +950,7 @@ impl<S: StateMachine> ActorCtx<S> {
                     if let Some((_, reply)) =
                         self.pending_proposals.remove(&(client_id, request_id))
                     {
-                        let _ = reply.send(Err(MemberMeshError::Vsr(error)));
+                        let _ = reply.send(Err(error));
                     }
                 }
                 VsrAction::LeaderChanged { token, primary } => {
@@ -992,7 +983,7 @@ impl<S: StateMachine> ActorCtx<S> {
                 VsrAction::ReconfigurationRejected { error } => {
                     self.autopilot_reconfig_inflight = false;
                     if let Some((_, reply)) = self.pending_reconfig.take() {
-                        let _ = reply.send(Err(MemberMeshError::Vsr(error)));
+                        let _ = reply.send(Err(error));
                     }
                 }
                 VsrAction::Recovered { token, primary } => {
@@ -1054,7 +1045,7 @@ impl<S: StateMachine> ActorCtx<S> {
                             op: res.op,
                             token: res.token,
                         },
-                        Ok(Err(MemberMeshError::Vsr(VsrError::NotPrimary { primary, .. }))) => {
+                        Ok(Err(VsrError::NotPrimary { primary, .. })) => {
                             ForwardProposeReply::Redirect { primary }
                         }
                         Ok(Err(err)) => ForwardProposeReply::Rejected(err.to_string()),
@@ -1100,7 +1091,7 @@ impl<S: StateMachine> ActorCtx<S> {
                 tokio::spawn(async move {
                     let mapped = match rx.await {
                         Ok(Ok(tok)) => ForwardReadReply::Ready(tok),
-                        Ok(Err(MemberMeshError::Vsr(VsrError::NotPrimary { primary, .. }))) => {
+                        Ok(Err(VsrError::NotPrimary { primary, .. })) => {
                             ForwardReadReply::Redirect { primary }
                         }
                         Ok(Err(err)) => ForwardReadReply::Failed(err.to_string()),
@@ -1111,9 +1102,7 @@ impl<S: StateMachine> ActorCtx<S> {
             }
             RuntimeCmd::Reconfigure { new_config, reply } => {
                 if self.pending_reconfig.is_some() {
-                    let _ = reply.send(Err(MemberMeshError::Vsr(VsrError::InvalidConfiguration(
-                        "reconfiguration already in progress".to_owned(),
-                    ))));
+                    let _ = reply.send(Err(VsrError::ReconfigurationInProgress));
                     return;
                 }
                 self.pending_reconfig = Some((new_config.clone(), reply));
@@ -1226,7 +1215,7 @@ impl<S: StateMachine> ActorCtx<S> {
             };
             let mut ages = BTreeMap::new();
             for m in &members {
-                if let Ok(eid) = crate::signer::endpoint_id_from_peer(m.peer_id)
+                if let Ok(eid) = endpoint_id_from_peer(m.peer_id)
                     && let Ok(Some(age)) = mesh.peer_age(eid).await
                 {
                     ages.insert(m.peer_id, age);

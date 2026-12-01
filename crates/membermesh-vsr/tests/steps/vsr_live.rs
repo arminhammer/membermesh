@@ -16,16 +16,14 @@ use std::{
 
 use cucumber::{given, then, when};
 use iroh_gossip::{Gossip, TopicId};
-use membermesh::{
-    AutopilotConfig, MemberMesh, SYNC_ALPN, VSR_ALPN, VsrRuntime, VsrRuntimeConfig,
-    discover_vsr_leader, peer_id_from_endpoint, telemetry,
-    vsr::{
-        ClientId, EpochNumber, FileWalStorage, GroupId, LeaderOnlyStateMachine, OpNumber,
-        ReplicaConfig, RequestId, ViewNumber, VsrConfig, VsrEngine, WalLoadMode,
-    },
-};
+use membermesh::{MemberMesh, SYNC_ALPN, peer_id_from_endpoint};
 use membermesh_core::{MemberMetadata, ProtocolConfig, SimInstant};
 use membermesh_testkit::cluster::{LocalIrohCluster, PartitionedHandler};
+use membermesh_vsr::{
+    AutopilotConfig, ClientId, EpochNumber, FileWalStorage, GroupId, LeaderOnlyStateMachine,
+    OpNumber, ReplicaConfig, RequestId, VSR_ALPN, ViewNumber, VsrConfig, VsrEngine, VsrRuntime,
+    VsrRuntimeConfig, WalLoadMode, discover_vsr_leader, telemetry,
+};
 use opentelemetry::{metrics::MeterProvider as _, trace::TracerProvider as _};
 use opentelemetry_sdk::{
     metrics::{InMemoryMetricExporter, SdkMeterProvider, data::ResourceMetrics},
@@ -33,7 +31,7 @@ use opentelemetry_sdk::{
 };
 use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
 
-use super::MeshWorld;
+use super::VsrWorld;
 
 static LIVE_WAL_SEQ: AtomicU64 = AtomicU64::new(1);
 const LIVE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -63,7 +61,7 @@ fn autopilot_topic() -> TopicId {
     TopicId::from_bytes([0xD4; 32])
 }
 
-async fn teardown_world_vsr(world: &mut MeshWorld) {
+async fn teardown_world_vsr(world: &mut VsrWorld) {
     let runtimes = std::mem::take(&mut world.vsr_runtimes);
     for (_, rt) in runtimes {
         rt.shutdown().await;
@@ -72,10 +70,10 @@ async fn teardown_world_vsr(world: &mut MeshWorld) {
     for (_, m) in meshes {
         m.shutdown().await;
     }
-    if let Some(cluster) = world.cluster.take() {
+    if let Some(cluster) = world.live_cluster.take() {
         cluster.shutdown_all().await;
     }
-    world.vsr_dirs.clear();
+    world.live_dirs.clear();
 }
 
 async fn spawn_vsr_only_cluster(
@@ -147,26 +145,27 @@ async fn spawn_vsr_only_cluster(
 }
 
 #[given(regex = r#"^a live (\d+)-node iroh VSR cluster "([^"]+)" with FileWalStorage$"#)]
-async fn given_live_vsr_cluster(world: &mut MeshWorld, count: usize, csv: String) {
+async fn given_live_vsr_cluster(world: &mut VsrWorld, count: usize, csv: String) {
     let names: Vec<String> = csv.split(',').map(|s| s.trim().to_owned()).collect();
     assert_eq!(names.len(), count);
     let group_id = GroupId::from_label(b"bdd-live-iroh-vsr");
     let (cluster, runtimes, dirs, cfg) = spawn_vsr_only_cluster(&names, group_id, None, None).await;
 
-    world.cluster = Some(cluster);
+    world.live_cluster = Some(cluster);
     world.vsr_runtimes = runtimes;
-    world.vsr_dirs = dirs;
-    world.vsr_group_id = Some(group_id);
-    world.vsr_initial_config = Some(cfg);
-    world.node_order = names;
-    world.vsr_tokens.clear();
+    world.live_dirs = dirs;
+    world.live_group_id = Some(group_id);
+    world.live_initial_config = Some(cfg);
+    world.live_order = names;
+    world.live_crashed.clear();
+    world.live_tokens.clear();
 }
 
 #[when(
     regex = r#"^client (\d+) proposes "([^"]+)" directly on primary "([^"]+)" and "([^"]+)" forwarded via backup "([^"]+)"$"#
 )]
 async fn propose_direct_and_forwarded(
-    world: &mut MeshWorld,
+    world: &mut VsrWorld,
     client_id: u64,
     first_cmd: String,
     primary_name: String,
@@ -179,7 +178,7 @@ async fn propose_direct_and_forwarded(
         .await
         .expect("primary propose");
     assert_eq!(first.op, OpNumber(1));
-    world.vsr_tokens.push(first.token);
+    world.live_tokens.push(first.token);
 
     let r1 = world.vsr_runtimes.get(&backup_name).expect("backup");
     let second = r1
@@ -187,23 +186,22 @@ async fn propose_direct_and_forwarded(
         .await
         .expect("forwarded propose");
     assert_eq!(second.op, OpNumber(2));
-    world.vsr_tokens.push(second.token);
+    world.live_tokens.push(second.token);
 }
 
 #[when(regex = r#"^linearizable and leased reads are executed on live primary "([^"]+)"$"#)]
-async fn execute_live_reads(world: &mut MeshWorld, primary_name: String) {
+async fn execute_live_reads(world: &mut VsrWorld, primary_name: String) {
     let r0 = world.vsr_runtimes.get(&primary_name).expect("primary");
     let lin_tok = r0.linearizable_read().await.expect("linearizable_read");
     assert!(lin_tok.commit_op >= OpNumber(2));
-    world.vsr_tokens.push(lin_tok);
+    world.live_tokens.push(lin_tok);
 
-    // Retry briefly for lease grant if heartbeat just settled.
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match r0.leased_read().await {
             Ok(lease_tok) => {
                 assert!(lease_tok.commit_op >= OpNumber(2));
-                world.vsr_tokens.push(lease_tok);
+                world.live_tokens.push(lease_tok);
                 return;
             }
             Err(_) if Instant::now() < deadline => {
@@ -218,17 +216,17 @@ async fn execute_live_reads(world: &mut MeshWorld, primary_name: String) {
     regex = r"^all (\d+) live VSR nodes converge at commit_op (\d+) with identical state and monotonic tokens$"
 )]
 async fn assert_live_convergence_and_tokens(
-    world: &mut MeshWorld,
+    world: &mut VsrWorld,
     count: usize,
     expected_commit: u64,
 ) {
-    assert_eq!(world.node_order.len(), count);
+    assert_eq!(world.live_order.len(), count);
     let target = OpNumber(expected_commit);
     let deadline = Instant::now() + LIVE_TIMEOUT;
 
     loop {
         let mut all_ready = true;
-        for name in &world.node_order {
+        for name in &world.live_order {
             let st = world.vsr_runtimes[name].status().await.expect("status");
             if st.commit_op < target || st.applied_op < target {
                 all_ready = false;
@@ -244,13 +242,13 @@ async fn assert_live_convergence_and_tokens(
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    assert!(world.vsr_tokens.len() >= 4);
-    assert!(world.vsr_tokens[0] < world.vsr_tokens[1]);
-    assert!(world.vsr_tokens[2] >= world.vsr_tokens[1]);
-    assert!(world.vsr_tokens[3] >= world.vsr_tokens[1]);
+    assert!(world.live_tokens.len() >= 4);
+    assert!(world.live_tokens[0] < world.live_tokens[1]);
+    assert!(world.live_tokens[2] >= world.live_tokens[1]);
+    assert!(world.live_tokens[3] >= world.live_tokens[1]);
 
     let mut ref_snap = None;
-    for name in &world.node_order {
+    for name in &world.live_order {
         let snap = world.vsr_runtimes[name]
             .state_machine_snapshot()
             .await
@@ -267,7 +265,7 @@ async fn assert_live_convergence_and_tokens(
 
 #[when(regex = r#"^client (\d+) proposes "([^"]+)" directly on primary "([^"]+)"$"#)]
 async fn propose_single_on_primary(
-    world: &mut MeshWorld,
+    world: &mut VsrWorld,
     client_id: u64,
     cmd: String,
     primary_name: String,
@@ -277,13 +275,12 @@ async fn propose_single_on_primary(
         .propose(ClientId(client_id), RequestId(1), cmd.into_bytes())
         .await
         .expect("propose before crash");
-    world.vsr_tokens.push(res.token);
+    world.live_tokens.push(res.token);
 
-    // Ensure at least one backup persists op 1 before crashing primary.
     let deadline = Instant::now() + LIVE_TIMEOUT;
     loop {
         let mut persisted_backups = 0usize;
-        for name in &world.node_order {
+        for name in &world.live_order {
             if name == &primary_name {
                 continue;
             }
@@ -304,29 +301,29 @@ async fn propose_single_on_primary(
 }
 
 #[when(regex = r#"^live VSR node "([^"]+)" abruptly crashes$"#)]
-async fn crash_live_vsr_node(world: &mut MeshWorld, target: String) {
+async fn crash_live_vsr_node(world: &mut VsrWorld, target: String) {
     if let Some(rt) = world.vsr_runtimes.remove(&target) {
         rt.shutdown().await;
     }
-    if let Some(ref mut cluster) = world.cluster {
+    if let Some(ref mut cluster) = world.live_cluster {
         cluster.remove_and_close(&target).await;
     }
-    world.crashed.push(target);
+    world.live_crashed.push(target);
 }
 
 #[then(
     regex = r#"^live VSR survivors elect "([^"]+)" in view (\d+) and commit "([^"]+)" preserving committed prefix$"#
 )]
 async fn assert_survivor_failover_and_commit(
-    world: &mut MeshWorld,
+    world: &mut VsrWorld,
     expected_primary: String,
     expected_view: u64,
     new_cmd: String,
 ) {
     let survivors: Vec<String> = world
-        .node_order
+        .live_order
         .iter()
-        .filter(|n| !world.crashed.contains(n))
+        .filter(|n| !world.live_crashed.contains(n))
         .cloned()
         .collect();
     let deadline = Instant::now() + LIVE_TIMEOUT;
@@ -352,7 +349,7 @@ async fn assert_survivor_failover_and_commit(
         .expect("commit after failover");
     assert_eq!(post.op, OpNumber(2));
     assert_eq!(post.token.view, ViewNumber(expected_view));
-    assert!(post.token > world.vsr_tokens[0]);
+    assert!(post.token > world.live_tokens[0]);
 
     let commit_deadline = Instant::now() + LIVE_TIMEOUT;
     loop {
@@ -380,7 +377,7 @@ async fn assert_survivor_failover_and_commit(
 }
 
 #[given(regex = r#"^a live (\d+)-node SWIM\+VSR cluster "([^"]+)" with Autopilot enabled$"#)]
-async fn given_swim_vsr_autopilot_cluster(world: &mut MeshWorld, count: usize, csv: String) {
+async fn given_swim_vsr_autopilot_cluster(world: &mut VsrWorld, count: usize, csv: String) {
     let names: Vec<String> = csv.split(',').map(|s| s.trim().to_owned()).collect();
     assert_eq!(names.len(), count);
     let group_id = GroupId::from_label(b"bdd-swim-vsr-autopilot");
@@ -487,19 +484,19 @@ async fn given_swim_vsr_autopilot_cluster(world: &mut MeshWorld, count: usize, c
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
 
-    world.cluster = Some(cluster);
+    world.live_cluster = Some(cluster);
     world.vsr_runtimes = runtimes;
-    world.vsr_dirs = dirs;
-    world.vsr_group_id = Some(group_id);
-    world.vsr_initial_config = Some(cfg);
-    world.node_order = names;
+    world.live_dirs = dirs;
+    world.live_group_id = Some(group_id);
+    world.live_initial_config = Some(cfg);
+    world.live_order = names;
 }
 
 #[when(regex = r#"^a 4th live peer "([^"]+)" joins the SWIM mesh as a spare VSR node$"#)]
-async fn join_fourth_spare_peer(world: &mut MeshWorld, new_name: String) {
-    let cluster = world.cluster.as_mut().expect("cluster");
-    let group_id = world.vsr_group_id.expect("group_id");
-    let known_cfg = world.vsr_initial_config.clone().expect("initial config");
+async fn join_fourth_spare_peer(world: &mut VsrWorld, new_name: String) {
+    let cluster = world.live_cluster.as_mut().expect("cluster");
+    let group_id = world.live_group_id.expect("group_id");
+    let known_cfg = world.live_initial_config.clone().expect("initial config");
     let bootstrap_addr = world.meshes["r0"].addr();
 
     let (sk, ep) = cluster.bind_endpoint(&new_name).await.expect("bind new");
@@ -554,29 +551,36 @@ async fn join_fourth_spare_peer(world: &mut MeshWorld, new_name: String) {
     let runtime = prep_vsr.with_mesh(mesh.clone()).start();
     world.meshes.insert(new_name.clone(), mesh);
     world.vsr_runtimes.insert(new_name.clone(), runtime);
-    world.vsr_dirs.push(dir);
-    world.node_order.push(new_name);
+    world.live_dirs.push(dir);
+    world.live_order.push(new_name);
 }
 
 #[then(
     regex = r#"^Autopilot promotes "([^"]+)" into epoch (\d+) with (\d+) voters and "([^"]+)" discovers the signed leader announcement$"#
 )]
 async fn assert_autopilot_promoted_and_leader_discovered(
-    world: &mut MeshWorld,
+    world: &mut VsrWorld,
     promoted_name: String,
     expected_epoch: u64,
     expected_voters: usize,
     observer_name: String,
 ) {
-    let group_id = world.vsr_group_id.expect("group_id");
-    let promoted_peer =
-        peer_id_from_endpoint(world.cluster.as_ref().unwrap().id(&promoted_name).unwrap());
-    let expected_primary = peer_id_from_endpoint(world.cluster.as_ref().unwrap().id("r0").unwrap());
+    let group_id = world.live_group_id.expect("group_id");
+    let promoted_peer = peer_id_from_endpoint(
+        world
+            .live_cluster
+            .as_ref()
+            .unwrap()
+            .id(&promoted_name)
+            .unwrap(),
+    );
+    let expected_primary =
+        peer_id_from_endpoint(world.live_cluster.as_ref().unwrap().id("r0").unwrap());
     let deadline = Instant::now() + LIVE_TIMEOUT;
 
     loop {
         let mut ok = true;
-        for name in &world.node_order {
+        for name in &world.live_order {
             let st = world.vsr_runtimes[name].status().await.expect("status");
             if st.epoch != EpochNumber(expected_epoch)
                 || st.config.len() != expected_voters
@@ -619,15 +623,15 @@ fn collect_metric_names(batches: &[ResourceMetrics]) -> BTreeSet<String> {
 #[given(
     regex = r#"^an isolated (\d+)-node live iroh VSR cluster "([^"]+)" wired with an OpenTelemetry meter and tracer$"#
 )]
-fn given_isolated_otel_vsr_cluster(world: &mut MeshWorld, count: usize, csv: String) {
+fn given_isolated_otel_vsr_cluster(world: &mut VsrWorld, count: usize, csv: String) {
     let names: Vec<String> = csv.split(',').map(|s| s.trim().to_owned()).collect();
     assert_eq!(names.len(), count);
-    world.node_order = names;
+    world.live_order = names;
 }
 
 #[when("the live OpenTelemetry VSR cluster commits 3 writes and compacts a snapshot")]
-async fn run_isolated_otel_vsr_cluster(world: &mut MeshWorld) {
-    let names = world.node_order.clone();
+async fn run_isolated_otel_vsr_cluster(world: &mut VsrWorld) {
+    let names = world.live_order.clone();
     let (metric_names, span_names) = tokio::task::spawn_blocking(move || {
         let _multi_dispatch_anchor =
             tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
@@ -664,22 +668,14 @@ async fn run_isolated_otel_vsr_cluster(world: &mut MeshWorld) {
                     spawn_vsr_only_cluster(&names, group_id, Some(&meter), Some("r0")).await;
 
                 for seq in 1..=3_u64 {
-                    let res = match runtimes["r0"]
+                    let res = runtimes["r0"]
                         .propose(
                             ClientId(1),
                             RequestId(seq),
                             format!("otel-{seq}").into_bytes(),
                         )
                         .await
-                    {
-                        Ok(r) => r,
-                        Err(err) => {
-                            let s0 = runtimes["r0"].status().await;
-                            let s1 = runtimes["r1"].status().await;
-                            let s2 = runtimes["r2"].status().await;
-                            panic!("otel propose failed ({err}): s0={s0:?} s1={s1:?} s2={s2:?}");
-                        }
-                    };
+                        .expect("otel propose");
                     assert_eq!(res.op, OpNumber(seq));
                 }
 
@@ -720,7 +716,7 @@ async fn run_isolated_otel_vsr_cluster(world: &mut MeshWorld) {
 }
 
 #[then("the OpenTelemetry reader captures VSR metrics and tracing spans")]
-fn assert_otel_vsr_metrics_and_spans(world: &mut MeshWorld) {
+fn assert_otel_vsr_metrics_and_spans(world: &mut VsrWorld) {
     for expected_metric in [
         telemetry::METRIC_VSR_EPOCH,
         telemetry::METRIC_VSR_VIEW,

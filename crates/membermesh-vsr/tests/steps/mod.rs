@@ -7,6 +7,11 @@
 )]
 
 mod storage_recovery;
+#[cfg(feature = "iroh")]
+mod vsr_live;
+
+#[cfg(feature = "iroh")]
+use std::collections::{BTreeMap, BTreeSet};
 
 use cucumber::{World, given, then, when};
 use membermesh_core::{ClaimSigner as _, PeerId};
@@ -33,6 +38,28 @@ pub struct VsrWorld {
     pub wal_dir: Option<storage_recovery::BddTempDir>,
     pub wal_storage: Option<FileWalStorage>,
     pub reloaded_state: Option<PersistedState>,
+    #[cfg(feature = "iroh")]
+    pub live_cluster: Option<membermesh_testkit::cluster::LocalIrohCluster>,
+    #[cfg(feature = "iroh")]
+    pub meshes: BTreeMap<String, membermesh::MemberMesh>,
+    #[cfg(feature = "iroh")]
+    pub vsr_runtimes: BTreeMap<String, membermesh_vsr::VsrRuntime<LeaderOnlyStateMachine>>,
+    #[cfg(feature = "iroh")]
+    pub live_dirs: Vec<vsr_live::LiveWalTempDir>,
+    #[cfg(feature = "iroh")]
+    pub live_group_id: Option<GroupId>,
+    #[cfg(feature = "iroh")]
+    pub live_initial_config: Option<ReplicaConfig>,
+    #[cfg(feature = "iroh")]
+    pub live_order: Vec<String>,
+    #[cfg(feature = "iroh")]
+    pub live_crashed: Vec<String>,
+    #[cfg(feature = "iroh")]
+    pub live_tokens: Vec<membermesh_vsr::FencingToken>,
+    #[cfg(feature = "iroh")]
+    pub captured_vsr_metric_names: BTreeSet<String>,
+    #[cfg(feature = "iroh")]
+    pub captured_span_names: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for VsrWorld {

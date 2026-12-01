@@ -3,10 +3,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use membermesh::{IrohVerifier, MemberMesh};
 use membermesh_core::{MemberMetadata, MemberStatus, MemberView, PeerAge, PeerId};
-use membermesh_vsr::{GroupId, ReplicaConfig, SignedLeaderAnnouncement, VsrError};
 
-use crate::{MemberMesh, MemberMeshError, signer::IrohVerifier};
+use crate::{GroupId, ReplicaConfig, SignedLeaderAnnouncement, VsrError};
 
 const LEADER_ANNOUNCEMENT_MAGIC: &[u8; 4] = b"MVLA";
 
@@ -42,17 +42,17 @@ impl AutopilotConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError::Vsr`] if `target_voters` is even/zero or `min_quorum` exceeds `target_voters`.
-    pub fn validate(&self) -> Result<(), MemberMeshError> {
+    /// Returns [`VsrError::InvalidConfiguration`] if `target_voters` is even/zero or `min_quorum` exceeds `target_voters`.
+    pub fn validate(&self) -> Result<(), VsrError> {
         if self.target_voters == 0 || self.target_voters.is_multiple_of(2) {
-            return Err(MemberMeshError::Vsr(VsrError::InvalidConfiguration(
+            return Err(VsrError::InvalidConfiguration(
                 "AutopilotConfig::target_voters must be a positive odd number".to_owned(),
-            )));
+            ));
         }
         if self.min_quorum == 0 || self.min_quorum > self.target_voters {
-            return Err(MemberMeshError::Vsr(VsrError::InvalidConfiguration(
+            return Err(VsrError::InvalidConfiguration(
                 "AutopilotConfig::min_quorum must be within 1..=target_voters".to_owned(),
-            )));
+            ));
         }
         Ok(())
     }
@@ -62,15 +62,15 @@ impl AutopilotConfig {
 ///
 /// # Errors
 ///
-/// Returns [`MemberMeshError`] if serialization or metadata size limits fail.
+/// Returns [`VsrError`] if serialization or metadata size limits fail.
 pub fn encode_leader_announcement_metadata(
     ann: &SignedLeaderAnnouncement,
-) -> Result<MemberMetadata, MemberMeshError> {
+) -> Result<MemberMetadata, VsrError> {
     let encoded = ann.encode(membermesh_core::MAX_METADATA_BYTES)?;
     let mut buf = Vec::with_capacity(LEADER_ANNOUNCEMENT_MAGIC.len() + encoded.len());
     buf.extend_from_slice(LEADER_ANNOUNCEMENT_MAGIC);
     buf.extend_from_slice(&encoded);
-    Ok(MemberMetadata::try_new(buf)?)
+    MemberMetadata::try_new(buf).map_err(|err| VsrError::Encode(err.to_string()))
 }
 
 /// Decodes and cryptographically verifies a VSR leader announcement stored in [`MemberMetadata`].
@@ -91,12 +91,15 @@ pub fn decode_leader_announcement_metadata(
 ///
 /// # Errors
 ///
-/// Returns [`MemberMeshError`] if querying the local [`MemberMesh`] actor fails.
+/// Returns [`VsrError::Transport`] if querying the local [`MemberMesh`] actor fails.
 pub async fn discover_vsr_leader(
     mesh: &MemberMesh,
     group_id: GroupId,
-) -> Result<Option<SignedLeaderAnnouncement>, MemberMeshError> {
-    let members = mesh.members().await?;
+) -> Result<Option<SignedLeaderAnnouncement>, VsrError> {
+    let members = mesh
+        .members()
+        .await
+        .map_err(|err| VsrError::Transport(err.to_string()))?;
     Ok(members
         .into_iter()
         .filter_map(|m| decode_leader_announcement_metadata(&m.metadata))
@@ -174,11 +177,11 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use iroh::SecretKey;
-    use membermesh_core::{ClaimSigner as _, SessionId};
-    use membermesh_vsr::{EpochNumber, LeaderAnnouncement, OpNumber, ViewNumber};
+    use membermesh::IrohSigner;
+    use membermesh_core::{ClaimSigner as _, SessionId, SimInstant};
 
     use super::*;
-    use crate::signer::IrohSigner;
+    use crate::{EpochNumber, LeaderAnnouncement, OpNumber, ViewNumber};
 
     fn signer(byte: u8) -> IrohSigner {
         IrohSigner::new(SecretKey::from_bytes(&[byte; 32]))
@@ -194,7 +197,7 @@ mod tests {
             metadata: MemberMetadata::default(),
             addr_hint: None,
             joined_at_unix_ms: 0,
-            observed_alive_since: membermesh_core::SimInstant(0),
+            observed_alive_since: SimInstant(0),
         }
     }
 

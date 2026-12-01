@@ -1,3 +1,4 @@
+@iroh
 Feature: Live iroh VSR consensus transport, SWIM Autopilot, and OpenTelemetry
 
   @implemented

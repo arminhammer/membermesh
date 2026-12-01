@@ -2083,7 +2083,6 @@ dependencies = [
  "iroh-gossip",
  "membermesh-core",
  "membermesh-testkit",
- "membermesh-vsr",
  "n0-future",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -2152,8 +2151,13 @@ dependencies = [
  "blake3",
  "cucumber",
  "ed25519-dalek",
+ "iroh",
+ "iroh-gossip",
+ "membermesh",
  "membermesh-core",
  "membermesh-testkit",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "postcard",
  "proptest",
  "rand 0.10.4",
@@ -2162,6 +2166,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -94,4 +94,16 @@ pub enum VsrError {
     /// Checksum, magic header, or frame integrity failure while loading durable storage.
     #[error("corrupt VSR durable storage: {0}")]
     CorruptStorage(String),
+
+    /// Underlying `iroh` QUIC transport, membership, or forwarding error.
+    #[error("VSR transport error: {0}")]
+    Transport(String),
+
+    /// Direct QUIC replication or forwarded client request timed out.
+    #[error("VSR RPC timed out")]
+    RpcTimeout,
+
+    /// Async VSR runtime has closed or been shut down.
+    #[error("VSR runtime is closed")]
+    Closed,
 }

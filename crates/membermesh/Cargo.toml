@@ -21,7 +21,6 @@ bytes.workspace = true
 iroh.workspace = true
 iroh-gossip.workspace = true
 membermesh-core.workspace = true
-membermesh-vsr.workspace = true
 n0-future.workspace = true
 opentelemetry = { workspace = true, optional = true }
 postcard.workspace = true

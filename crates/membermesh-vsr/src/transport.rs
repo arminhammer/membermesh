@@ -7,24 +7,18 @@ use std::{
 
 use iroh::{
     Endpoint, EndpointAddr,
-    endpoint::Connection,
+    endpoint::{Connection, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
+use membermesh::{IrohVerifier, endpoint_id_from_peer, peer_id_from_endpoint};
 use membermesh_core::PeerId;
-use membermesh_vsr::{
-    ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, FencingToken, OpNumber, RequestId, SignedVsrEnvelope,
-    VsrError,
-};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tracing::{Instrument as _, debug, info_span};
 
 use crate::{
-    MemberMeshError,
-    error::ExternalError,
-    signer::{IrohVerifier, endpoint_id_from_peer, peer_id_from_endpoint},
-    sync::{read_bounded_frame, write_bounded_frame},
-    telemetry::VsrMetrics,
+    ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, FencingToken, OpNumber, RequestId, SignedVsrEnvelope,
+    VsrError, telemetry::VsrMetrics,
 };
 
 /// ALPN identifier for direct `/membermesh/vsr/1` consensus envelopes and write forwarding.
@@ -99,23 +93,23 @@ impl VsrProtocol {
         (proto, cell)
     }
 
-    async fn serve_connection(&self, conn: Connection) -> Result<(), MemberMeshError> {
+    async fn serve_connection(&self, conn: Connection) -> Result<(), VsrError> {
         let Some(handler) = self.handler.get() else {
-            return Err(MemberMeshError::Closed);
+            return Err(VsrError::Closed);
         };
         let remote_peer = peer_id_from_endpoint(conn.remote_id());
         let (mut send, mut recv) = conn
             .accept_bi()
             .await
-            .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+            .map_err(|err| VsrError::Transport(err.to_string()))?;
 
         let raw = read_bounded_frame(
             &mut recv,
             self.max_frame_bytes.saturating_add(RPC_ENVELOPE_OVERHEAD),
         )
         .await?;
-        let rpc: VsrRpcFrame = postcard::from_bytes(&raw)
-            .map_err(|err| MemberMeshError::Vsr(VsrError::Decode(err.to_string())))?;
+        let rpc: VsrRpcFrame =
+            postcard::from_bytes(&raw).map_err(|err| VsrError::Decode(err.to_string()))?;
 
         match rpc {
             VsrRpcFrame::Protocol(env_bytes) => {
@@ -126,13 +120,13 @@ impl VsrProtocol {
                     &IrohVerifier,
                 )?;
                 if env.sender != remote_peer {
-                    return Err(MemberMeshError::Vsr(VsrError::InvalidSignature {
+                    return Err(VsrError::InvalidSignature {
                         sender_short: remote_peer.fmt_short(),
-                    }));
+                    });
                 }
                 handler.on_envelope(remote_peer, env);
                 send.finish()
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+                    .map_err(|err| VsrError::Transport(err.to_string()))?;
             }
             VsrRpcFrame::ForwardPropose {
                 client_id,
@@ -146,7 +140,7 @@ impl VsrProtocol {
                 let encoded = encode_rpc_value(&reply)?;
                 write_bounded_frame(&mut send, &encoded).await?;
                 send.finish()
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+                    .map_err(|err| VsrError::Transport(err.to_string()))?;
             }
             VsrRpcFrame::ForwardRead { linearizable } => {
                 self.metrics.record_rpc_received("forward_read");
@@ -154,7 +148,7 @@ impl VsrProtocol {
                 let encoded = encode_rpc_value(&reply)?;
                 write_bounded_frame(&mut send, &encoded).await?;
                 send.finish()
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+                    .map_err(|err| VsrError::Transport(err.to_string()))?;
             }
         }
         let _ = conn.closed().await;
@@ -209,15 +203,16 @@ impl VsrTransportClient {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if encoding fails, the RPC times out, or QUIC transport fails.
+    /// Returns [`VsrError`] if encoding fails, the RPC times out, or QUIC transport fails.
     pub async fn send_envelope(
         &self,
         to: PeerId,
         envelope: &SignedVsrEnvelope,
-    ) -> Result<(), MemberMeshError> {
+    ) -> Result<(), VsrError> {
         let env_bytes = envelope.encode(self.max_frame_bytes)?;
         let rpc_bytes = encode_rpc_value(&VsrRpcFrame::Protocol(env_bytes))?;
-        let target = endpoint_id_from_peer(to)?;
+        let target =
+            endpoint_id_from_peer(to).map_err(|err| VsrError::Transport(err.to_string()))?;
         let target_short = to.fmt_short();
         let span = info_span!("membermesh.vsr.rpc.send", kind = "protocol", target = %target_short);
 
@@ -227,33 +222,33 @@ impl VsrTransportClient {
                     .inflight
                     .acquire()
                     .await
-                    .map_err(|_| MemberMeshError::Closed)?;
+                    .map_err(|_| VsrError::Closed)?;
                 let conn = self
                     .endpoint
                     .connect(EndpointAddr::new(target), VSR_ALPN)
                     .await
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+                    .map_err(|err| VsrError::Transport(err.to_string()))?;
                 let (mut send, mut recv) = conn
                     .open_bi()
                     .await
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+                    .map_err(|err| VsrError::Transport(err.to_string()))?;
                 write_bounded_frame(&mut send, &rpc_bytes).await?;
                 send.finish()
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+                    .map_err(|err| VsrError::Transport(err.to_string()))?;
                 // Wait for peer FIN so the connection isn't torn down before the frame is read.
                 let _ = recv.read_to_end(16).await;
-                Ok::<(), MemberMeshError>(())
+                Ok::<(), VsrError>(())
             };
             tokio::time::timeout(self.rpc_timeout, fut)
                 .await
-                .map_err(|_| MemberMeshError::RpcTimeout)?
+                .map_err(|_| VsrError::RpcTimeout)?
         }
         .instrument(span)
         .await;
 
         let outcome = match &res {
             Ok(()) => "ok",
-            Err(MemberMeshError::RpcTimeout) => "timeout",
+            Err(VsrError::RpcTimeout) => "timeout",
             Err(_) => "err",
         };
         self.metrics.record_rpc_sent("protocol", outcome);
@@ -266,7 +261,7 @@ impl VsrTransportClient {
         client_id: ClientId,
         request_id: RequestId,
         payload: Vec<u8>,
-    ) -> Result<ForwardProposeReply, MemberMeshError> {
+    ) -> Result<ForwardProposeReply, VsrError> {
         let frame = VsrRpcFrame::ForwardPropose {
             client_id,
             request_id,
@@ -279,7 +274,7 @@ impl VsrTransportClient {
         &self,
         to: PeerId,
         linearizable: bool,
-    ) -> Result<ForwardReadReply, MemberMeshError> {
+    ) -> Result<ForwardReadReply, VsrError> {
         let frame = VsrRpcFrame::ForwardRead { linearizable };
         self.request_rpc(to, "forward_read", &frame).await
     }
@@ -289,9 +284,10 @@ impl VsrTransportClient {
         to: PeerId,
         kind: &'static str,
         frame: &VsrRpcFrame,
-    ) -> Result<R, MemberMeshError> {
+    ) -> Result<R, VsrError> {
         let encoded = encode_rpc_value(frame)?;
-        let target = endpoint_id_from_peer(to)?;
+        let target =
+            endpoint_id_from_peer(to).map_err(|err| VsrError::Transport(err.to_string()))?;
         let target_short = to.fmt_short();
         let span = info_span!("membermesh.vsr.rpc.send", kind, target = %target_short);
 
@@ -301,38 +297,38 @@ impl VsrTransportClient {
                     .inflight
                     .acquire()
                     .await
-                    .map_err(|_| MemberMeshError::Closed)?;
+                    .map_err(|_| VsrError::Closed)?;
                 let conn = self
                     .endpoint
                     .connect(EndpointAddr::new(target), VSR_ALPN)
                     .await
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+                    .map_err(|err| VsrError::Transport(err.to_string()))?;
                 let (mut send, mut recv) = conn
                     .open_bi()
                     .await
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+                    .map_err(|err| VsrError::Transport(err.to_string()))?;
                 write_bounded_frame(&mut send, &encoded).await?;
                 send.finish()
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+                    .map_err(|err| VsrError::Transport(err.to_string()))?;
                 let reply_bytes = read_bounded_frame(
                     &mut recv,
                     self.max_frame_bytes.saturating_add(RPC_ENVELOPE_OVERHEAD),
                 )
                 .await?;
                 let reply: R = postcard::from_bytes(&reply_bytes)
-                    .map_err(|err| MemberMeshError::Vsr(VsrError::Decode(err.to_string())))?;
-                Ok::<R, MemberMeshError>(reply)
+                    .map_err(|err| VsrError::Decode(err.to_string()))?;
+                Ok::<R, VsrError>(reply)
             };
             tokio::time::timeout(self.rpc_timeout, fut)
                 .await
-                .map_err(|_| MemberMeshError::RpcTimeout)?
+                .map_err(|_| VsrError::RpcTimeout)?
         }
         .instrument(span)
         .await;
 
         let outcome = match &res {
             Ok(_) => "ok",
-            Err(MemberMeshError::RpcTimeout) => "timeout",
+            Err(VsrError::RpcTimeout) => "timeout",
             Err(_) => "err",
         };
         self.metrics.record_rpc_sent(kind, outcome);
@@ -340,7 +336,39 @@ impl VsrTransportClient {
     }
 }
 
-fn encode_rpc_value<T: Serialize>(value: &T) -> Result<Vec<u8>, MemberMeshError> {
-    postcard::to_allocvec(value)
-        .map_err(|err| MemberMeshError::Vsr(VsrError::Encode(err.to_string())))
+fn encode_rpc_value<T: Serialize>(value: &T) -> Result<Vec<u8>, VsrError> {
+    postcard::to_allocvec(value).map_err(|err| VsrError::Encode(err.to_string()))
+}
+
+async fn read_bounded_frame(recv: &mut RecvStream, max_bytes: usize) -> Result<Vec<u8>, VsrError> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf)
+        .await
+        .map_err(|err| VsrError::Transport(err.to_string()))?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > max_bytes {
+        return Err(VsrError::FrameTooLarge {
+            len,
+            max: max_bytes,
+        });
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|err| VsrError::Transport(err.to_string()))?;
+    Ok(buf)
+}
+
+async fn write_bounded_frame(send: &mut SendStream, payload: &[u8]) -> Result<(), VsrError> {
+    let len_u32 = u32::try_from(payload.len()).map_err(|_| VsrError::FrameTooLarge {
+        len: payload.len(),
+        max: u32::MAX as usize,
+    })?;
+    send.write_all(&len_u32.to_be_bytes())
+        .await
+        .map_err(|err| VsrError::Transport(err.to_string()))?;
+    send.write_all(payload)
+        .await
+        .map_err(|err| VsrError::Transport(err.to_string()))?;
+    Ok(())
 }
