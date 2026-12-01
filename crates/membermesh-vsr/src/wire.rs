@@ -108,7 +108,11 @@ pub struct DoViewChangeMsg {
     pub op_number: OpNumber,
     /// Highest committed operation known to `replica`.
     pub commit_op: OpNumber,
-    /// Full epoch log entries held by `replica` (snapshot/compaction suffix arrives in PR 2).
+    /// Highest compacted operation included in `snapshot` (`0` if uncompacted).
+    pub snapshot_op: OpNumber,
+    /// Optional serialized [`crate::StateMachine`] snapshot when `snapshot_op > 0`.
+    pub snapshot: Option<Vec<u8>>,
+    /// Log entries held by `replica` strictly after `snapshot_op`.
     pub entries: Vec<LogEntry>,
     /// Originating replica identity.
     pub replica: PeerId,
@@ -125,11 +129,15 @@ pub struct StartViewMsg {
     pub op_number: OpNumber,
     /// Highest committed operation number in the new view.
     pub commit_op: OpNumber,
-    /// Authoritative log entries installed for this view.
+    /// Highest compacted operation included in `snapshot` (`0` if uncompacted).
+    pub snapshot_op: OpNumber,
+    /// Optional serialized [`crate::StateMachine`] snapshot when `snapshot_op > 0`.
+    pub snapshot: Option<Vec<u8>>,
+    /// Authoritative log entries installed strictly after `snapshot_op`.
     pub entries: Vec<LogEntry>,
 }
 
-/// Payload for [`VsrMessage::NewState`] carrying missing log entries during catch-up.
+/// Payload for [`VsrMessage::NewState`] carrying missing log entries or a snapshot during catch-up.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct NewStateMsg {
     /// Active configuration epoch.
@@ -138,8 +146,44 @@ pub struct NewStateMsg {
     pub view: ViewNumber,
     /// Highest committed operation on the primary.
     pub commit_op: OpNumber,
-    /// Contiguous suffix of log entries starting after the requester's `from_op`.
+    /// Snapshot horizon included in `snapshot` (`0` when only tail entries are sent).
+    pub snapshot_op: OpNumber,
+    /// Serialized [`crate::StateMachine`] snapshot when the requester fell behind `snapshot_op`.
+    pub snapshot: Option<Vec<u8>>,
+    /// Contiguous suffix of log entries starting after `max(from_op, snapshot_op)`.
     pub entries: Vec<LogEntry>,
+}
+
+/// Authoritative state snapshot + tail log returned by the active primary inside [`RecoveryResponseMsg`].
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RecoveryPrimaryState {
+    /// Active validated voter committee for the response's epoch.
+    pub config: ReplicaConfig,
+    /// Highest operation number in the primary's log.
+    pub op_number: OpNumber,
+    /// Highest committed operation number on the primary.
+    pub commit_op: OpNumber,
+    /// Snapshot horizon included in `snapshot`.
+    pub snapshot_op: OpNumber,
+    /// Serialized deterministic [`crate::StateMachine`] snapshot at `snapshot_op`.
+    pub snapshot: Vec<u8>,
+    /// Log entries strictly after `snapshot_op`.
+    pub entries: Vec<LogEntry>,
+}
+
+/// Payload for [`VsrMessage::RecoveryResponse`] sent by `Normal` replicas to a recovering peer.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RecoveryResponseMsg {
+    /// Responder's active configuration epoch.
+    pub epoch: EpochNumber,
+    /// Responder's active view number.
+    pub view: ViewNumber,
+    /// Recovery nonce echoed from [`VsrMessage::Recovery`].
+    pub nonce: u64,
+    /// Responding replica identity.
+    pub replica: PeerId,
+    /// Present only when the responder is the active primary for `(epoch, view)`.
+    pub primary_state: Option<RecoveryPrimaryState>,
 }
 
 /// Payload for [`VsrMessage::EpochTransition`] advancing a replica or newly joined voter cleanly.
@@ -229,10 +273,19 @@ pub enum VsrMessage {
         /// Highest operation number currently present on the backup.
         from_op: OpNumber,
     },
-    /// Log catch-up response carrying missing entries.
+    /// Log catch-up response carrying missing entries and/or snapshot.
     NewState(Box<NewStateMsg>),
     /// Epoch catch-up notification for lagging voters or newly promoted voters.
     EpochTransition(Box<EpochTransitionMsg>),
+    /// Fresh recovery request emitted by a replica restarting without durable state.
+    Recovery {
+        /// Fresh random/monotonic nonce matching responses to this recovery attempt.
+        nonce: u64,
+        /// Recovering replica identity.
+        replica: PeerId,
+    },
+    /// Quorum recovery confirmation (plus primary state snapshot) from a [`crate::ReplicaStatus::Normal`] replica.
+    RecoveryResponse(Box<RecoveryResponseMsg>),
 }
 
 #[derive(Serialize)]

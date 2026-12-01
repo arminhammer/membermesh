@@ -344,6 +344,8 @@ pub struct VsrConfig {
     pub max_frame_bytes: usize,
     /// Maximum number of concurrent uncommitted prepares accepted by a primary.
     pub max_inflight_prepares: usize,
+    /// Automatic state-machine snapshot & WAL compaction interval in applied ops (`0` disables auto-compaction).
+    pub snapshot_interval_ops: u64,
 }
 
 impl Default for VsrConfig {
@@ -363,6 +365,7 @@ impl VsrConfig {
             lease_duration_ms: 150,
             max_frame_bytes: DEFAULT_MAX_VSR_FRAME_BYTES,
             max_inflight_prepares: 256,
+            snapshot_interval_ops: 0,
         }
     }
 
@@ -376,7 +379,15 @@ impl VsrConfig {
             lease_duration_ms: 900,
             max_frame_bytes: DEFAULT_MAX_VSR_FRAME_BYTES,
             max_inflight_prepares: 512,
+            snapshot_interval_ops: 0,
         }
+    }
+
+    /// Configures automatic snapshot & log compaction every `ops` applied operations (`0` disables).
+    #[must_use]
+    pub const fn with_snapshot_interval(mut self, ops: u64) -> Self {
+        self.snapshot_interval_ops = ops;
+        self
     }
 
     /// Validates configuration invariants.

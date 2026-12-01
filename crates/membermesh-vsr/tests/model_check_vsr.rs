@@ -219,7 +219,9 @@ impl VsrModel {
                 | VsrAction::LeaderChanged { .. }
                 | VsrAction::Reconfigured { .. }
                 | VsrAction::AnnounceLeader(_)
-                | VsrAction::ScheduleWakeup(_) => {}
+                | VsrAction::ScheduleWakeup(_)
+                | VsrAction::Compact(_)
+                | VsrAction::Recovered { .. } => {}
             }
         }
     }

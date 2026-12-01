@@ -35,6 +35,7 @@ mod error;
 /// Deterministic virtual-clock simulator and safety invariant checker for VSR clusters.
 pub mod sim;
 mod state_machine;
+mod storage;
 mod types;
 mod wire;
 
@@ -42,6 +43,9 @@ pub use engine::{PersistRequest, VsrAction, VsrEngine, VsrInput};
 pub use error::VsrError;
 pub use sim::{VsrFaultProfile, VsrSimCluster};
 pub use state_machine::{LeaderOnlyStateMachine, StateMachine};
+pub use storage::{
+    FileWalStorage, MemoryStorage, PersistedState, SnapshotRecord, VsrStorage, WalLoadMode,
+};
 pub use types::{
     ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, EpochNumber, FencingToken, GroupId, LogEntry,
     LogOperation, OpNumber, PersistId, ReplicaConfig, ReplicaStatus, RequestId, ViewNumber,
@@ -49,6 +53,6 @@ pub use types::{
 };
 pub use wire::{
     DoViewChangeMsg, Ed25519Signer, Ed25519Verifier, EpochTransitionMsg, LeaderAnnouncement,
-    NewStateMsg, PrepareMsg, SignedLeaderAnnouncement, SignedVsrEnvelope, StartViewMsg,
-    VSR_WIRE_VERSION, VsrMessage,
+    NewStateMsg, PrepareMsg, RecoveryPrimaryState, RecoveryResponseMsg, SignedLeaderAnnouncement,
+    SignedVsrEnvelope, StartViewMsg, VSR_WIRE_VERSION, VsrMessage,
 };

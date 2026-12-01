@@ -8,8 +8,9 @@ use rand::{RngExt as _, SeedableRng as _, rngs::ChaCha8Rng};
 
 use crate::{
     ClientId, Ed25519Signer, Ed25519Verifier, EpochNumber, FencingToken, GroupId, LogOperation,
-    OpNumber, PersistId, ReplicaConfig, RequestId, SignedLeaderAnnouncement, SignedVsrEnvelope,
-    StateMachine, ViewNumber, VsrAction, VsrConfig, VsrEngine, VsrError, VsrInput,
+    MemoryStorage, OpNumber, PersistId, PersistRequest, ReplicaConfig, ReplicaStatus, RequestId,
+    SignedLeaderAnnouncement, SignedVsrEnvelope, StateMachine, ViewNumber, VsrAction, VsrConfig,
+    VsrEngine, VsrError, VsrInput, VsrStorage as _,
 };
 
 #[derive(Clone, Debug)]
@@ -85,12 +86,15 @@ struct SimReplica<S: StateMachine> {
     name: String,
     signer: Ed25519Signer,
     engine: VsrEngine<S>,
+    storage: MemoryStorage,
+    pending_persists: BTreeMap<PersistId, PersistRequest>,
     crashed: bool,
     scheduled_wakeup: Option<SimInstant>,
     committed: BTreeMap<OpNumber, (FencingToken, S::Output)>,
     read_results: BTreeMap<u64, Result<FencingToken, VsrError>>,
     rejected_proposals: Vec<(ClientId, RequestId, VsrError)>,
     announcements: Vec<SignedLeaderAnnouncement>,
+    recovery_count: u64,
 }
 
 /// Deterministic virtual-clock VSR simulator for DST and Cucumber BDD verification.
@@ -150,12 +154,15 @@ impl<S: StateMachine> VsrSimCluster<S> {
                     name: name.to_owned(),
                     signer,
                     engine,
+                    storage: MemoryStorage::new(),
+                    pending_persists: BTreeMap::new(),
                     crashed: false,
                     scheduled_wakeup: None,
                     committed: BTreeMap::new(),
                     read_results: BTreeMap::new(),
                     rejected_proposals: Vec::new(),
                     announcements: Vec::new(),
+                    recovery_count: 0,
                 },
             );
         }
@@ -228,12 +235,15 @@ impl<S: StateMachine> VsrSimCluster<S> {
                 name: name.to_owned(),
                 signer,
                 engine,
+                storage: MemoryStorage::new(),
+                pending_persists: BTreeMap::new(),
                 crashed: false,
                 scheduled_wakeup: None,
                 committed: BTreeMap::new(),
                 read_results: BTreeMap::new(),
                 rejected_proposals: Vec::new(),
                 announcements: Vec::new(),
+                recovery_count: 0,
             },
         );
         Ok(peer_id)
@@ -295,11 +305,129 @@ impl<S: StateMachine> VsrSimCluster<S> {
             .map(|r| r.rejected_proposals.as_slice())
     }
 
+    /// Returns a reference to the durable storage backing `name`.
+    #[must_use]
+    pub fn storage(&self, name: &str) -> Option<&MemoryStorage> {
+        self.replicas.get(name).map(|r| &r.storage)
+    }
+
+    /// Returns the number of completed VSR [`VsrAction::Recovered`] transitions on `name`.
+    #[must_use]
+    pub fn recovery_count(&self, name: &str) -> u64 {
+        self.replicas.get(name).map_or(0, |r| r.recovery_count)
+    }
+
     /// Crashes `name` (stops processing ticks, packets, and persists).
     pub fn crash(&mut self, name: &str) {
         if let Some(rep) = self.replicas.get_mut(name) {
             rep.crashed = true;
+            rep.scheduled_wakeup = None;
+            rep.pending_persists.clear();
         }
+    }
+
+    /// Compacts committed entries on `name` up through `applied_op` and saves the snapshot to storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError`] if `name` is missing or snapshot persistence fails.
+    pub fn compact_replica(&mut self, name: &str) -> Result<bool, VsrError> {
+        let Some(rep) = self.replicas.get_mut(name) else {
+            return Err(VsrError::InvalidConfiguration(format!(
+                "unknown replica `{name}`"
+            )));
+        };
+        let Some(snap) = rep.engine.compact_now() else {
+            return Ok(false);
+        };
+        rep.storage.save_snapshot(&snap)?;
+        Ok(true)
+    }
+
+    /// Restarts crashed replica `name` cleanly from its persisted snapshot and WAL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError`] if `name` is unknown, storage is corrupt, or engine restore fails.
+    pub fn restart_durable(&mut self, name: &str, sm: S) -> Result<(), VsrError> {
+        let vsr_config = self.vsr_config.clone();
+        let group_id = self.group_id;
+        let now = self.now;
+        let Some(rep) = self.replicas.get_mut(name) else {
+            return Err(VsrError::InvalidConfiguration(format!(
+                "unknown replica `{name}`"
+            )));
+        };
+        let peer_id = rep.signer.peer_id();
+        let persisted = rep.storage.load()?;
+        let engine = match persisted {
+            Some(state) => {
+                VsrEngine::from_persisted(group_id, peer_id, vsr_config, sm, state, now)?
+            }
+            None => VsrEngine::new(
+                group_id,
+                peer_id,
+                rep.engine.config().clone(),
+                vsr_config,
+                sm,
+                now,
+            )?,
+        };
+        rep.engine = engine;
+        rep.crashed = false;
+        rep.scheduled_wakeup = None;
+        rep.pending_persists.clear();
+        self.drive_input(name, VsrInput::Tick);
+        self.schedule_wakeup(name, SimInstant(self.now.0.saturating_add(1)));
+        Ok(())
+    }
+
+    /// Restarts `name` with wiped durable storage using the VSR `Recovery` protocol.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError`] if `name` is unknown or engine construction fails.
+    pub fn restart_wiped(
+        &mut self,
+        name: &str,
+        known_config: Option<ReplicaConfig>,
+        nonce: Option<u64>,
+        sm: S,
+    ) -> Result<(), VsrError> {
+        let cfg = match known_config {
+            Some(c) => c,
+            None => self
+                .replicas
+                .values()
+                .filter(|r| !r.crashed && r.name != name)
+                .max_by_key(|r| (r.engine.epoch(), r.engine.view()))
+                .or_else(|| self.replicas.get(name))
+                .map(|r| r.engine.config().clone())
+                .ok_or_else(|| {
+                    VsrError::InvalidConfiguration(format!(
+                        "unknown replica `{name}` and no known config"
+                    ))
+                })?,
+        };
+        let recovery_nonce = nonce.unwrap_or_else(|| self.rng.random());
+        let vsr_config = self.vsr_config.clone();
+        let group_id = self.group_id;
+        let now = self.now;
+        let Some(rep) = self.replicas.get_mut(name) else {
+            return Err(VsrError::InvalidConfiguration(format!(
+                "unknown replica `{name}`"
+            )));
+        };
+        rep.storage.clear();
+        let peer_id = rep.signer.peer_id();
+        rep.engine =
+            VsrEngine::new_recovering(group_id, peer_id, cfg, vsr_config, sm, recovery_nonce, now)?;
+        rep.crashed = false;
+        rep.scheduled_wakeup = None;
+        rep.pending_persists.clear();
+        self.drive_input(name, VsrInput::Tick);
+        self.schedule_wakeup(name, SimInstant(self.now.0.saturating_add(1)));
+        Ok(())
     }
 
     /// Isolates `name` symmetrically from all other replicas.
@@ -388,10 +516,7 @@ impl<S: StateMachine> VsrSimCluster<S> {
                     }
                 }
                 SimEvent::FinishPersist { replica, id, .. } => {
-                    let alive = self.replicas.get(&replica).is_some_and(|r| !r.crashed);
-                    if alive {
-                        self.drive_input(&replica, VsrInput::Persisted { id });
-                    }
+                    self.complete_persist(&replica, id);
                 }
             }
             self.check_invariants()?;
@@ -447,9 +572,7 @@ impl<S: StateMachine> VsrSimCluster<S> {
                     }
                 }
                 SimEvent::FinishPersist { replica, id, .. } => {
-                    if self.replicas.get(&replica).is_some_and(|r| !r.crashed) {
-                        self.drive_input(&replica, VsrInput::Persisted { id });
-                    }
+                    self.complete_persist(&replica, id);
                 }
             }
             self.check_invariants()?;
@@ -469,6 +592,24 @@ impl<S: StateMachine> VsrSimCluster<S> {
                     SimEvent::Wakeup { .. } => false,
                 }
         })
+    }
+
+    fn complete_persist(&mut self, replica: &str, id: PersistId) {
+        let ok = {
+            let Some(rep) = self.replicas.get_mut(replica) else {
+                return;
+            };
+            if rep.crashed {
+                return;
+            }
+            let Some(req) = rep.pending_persists.remove(&id) else {
+                return;
+            };
+            rep.storage.persist(&req).is_ok()
+        };
+        if ok {
+            self.drive_input(replica, VsrInput::Persisted { id });
+        }
     }
 
     fn drive_input(&mut self, replica_name: &str, input: VsrInput) {
@@ -508,6 +649,10 @@ impl<S: StateMachine> VsrSimCluster<S> {
                     }
                 }
                 VsrAction::Persist(req) => {
+                    let id = req.id;
+                    if let Some(rep) = self.replicas.get_mut(replica_name) {
+                        rep.pending_persists.insert(id, *req);
+                    }
                     let delay = self
                         .rng
                         .random_range(self.faults.persist_min_ms..=self.faults.persist_max_ms);
@@ -515,7 +660,7 @@ impl<S: StateMachine> VsrSimCluster<S> {
                         SimInstant(self.now.0.saturating_add(delay)),
                         SimEvent::FinishPersist {
                             replica: replica_name.to_owned(),
-                            id: req.id,
+                            id,
                         },
                     );
                 }
@@ -567,6 +712,16 @@ impl<S: StateMachine> VsrSimCluster<S> {
                 }
                 VsrAction::ScheduleWakeup(at) => {
                     self.schedule_wakeup(replica_name, at);
+                }
+                VsrAction::Compact(snap) => {
+                    if let Some(rep) = self.replicas.get_mut(replica_name) {
+                        let _ = rep.storage.save_snapshot(&snap);
+                    }
+                }
+                VsrAction::Recovered { .. } => {
+                    if let Some(rep) = self.replicas.get_mut(replica_name) {
+                        rep.recovery_count = rep.recovery_count.saturating_add(1);
+                    }
                 }
                 VsrAction::LeaderChanged { .. }
                 | VsrAction::Reconfigured { .. }
@@ -678,6 +833,25 @@ impl<S: StateMachine> VsrSimCluster<S> {
                     ));
                 }
                 prev_tok = Some(tok);
+            }
+        }
+
+        // 4. Deterministic state-machine equivalence across live Normal replicas at equal `applied_op`.
+        let mut sm_by_op: BTreeMap<OpNumber, (String, Vec<u8>)> = BTreeMap::new();
+        for rep in self.replicas.values() {
+            if !rep.crashed && rep.engine.status() == ReplicaStatus::Normal {
+                let op = rep.engine.applied_op();
+                let snap = rep.engine.state_machine().snapshot();
+                if let Some((other_name, other_snap)) = sm_by_op.get(&op) {
+                    if other_snap != &snap {
+                        return Err(format!(
+                            "state machine divergence at applied_op {op}: {} vs {other_name}",
+                            rep.name
+                        ));
+                    }
+                } else {
+                    sm_by_op.insert(op, (rep.name.clone(), snap));
+                }
             }
         }
 

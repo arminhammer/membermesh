@@ -86,4 +86,12 @@ pub enum VsrError {
     /// Application [`crate::StateMachine`] failed during apply or snapshot restore.
     #[error("VSR state machine error: {0}")]
     StateMachine(String),
+
+    /// Durable storage I/O or serialization failure.
+    #[error("VSR storage I/O error: {0}")]
+    Storage(String),
+
+    /// Checksum, magic header, or frame integrity failure while loading durable storage.
+    #[error("corrupt VSR durable storage: {0}")]
+    CorruptStorage(String),
 }

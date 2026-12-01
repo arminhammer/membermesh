@@ -5,9 +5,10 @@ use tracing::{debug, info, warn};
 
 use crate::{
     ClientId, DoViewChangeMsg, EpochNumber, EpochTransitionMsg, FencingToken, GroupId,
-    LeaderAnnouncement, LogEntry, LogOperation, NewStateMsg, OpNumber, PersistId, PrepareMsg,
-    ReplicaConfig, ReplicaStatus, RequestId, SignedLeaderAnnouncement, SignedVsrEnvelope,
-    StartViewMsg, StateMachine, ViewNumber, VsrConfig, VsrError, VsrMessage,
+    LeaderAnnouncement, LogEntry, LogOperation, NewStateMsg, OpNumber, PersistId, PersistedState,
+    PrepareMsg, RecoveryPrimaryState, RecoveryResponseMsg, ReplicaConfig, ReplicaStatus, RequestId,
+    SignedLeaderAnnouncement, SignedVsrEnvelope, SnapshotRecord, StartViewMsg, StateMachine,
+    ViewNumber, VsrConfig, VsrError, VsrMessage,
 };
 
 /// Durable state write requested by [`VsrEngine`] before emitting corresponding protocol effects.
@@ -27,7 +28,11 @@ pub struct PersistRequest {
     pub config: ReplicaConfig,
     /// Log entries appended or replaced since the previous persisted frontier.
     pub entries: Vec<LogEntry>,
-    /// Optional serialized state-machine snapshot (set on epoch catch-up transitions).
+    /// When `true`, uncommitted entries at or above `commit_op + 1` in prior WAL records are replaced.
+    pub replace_uncommitted: bool,
+    /// Optional compacted snapshot horizon carried alongside `snapshot`.
+    pub snapshot_op: Option<OpNumber>,
+    /// Optional serialized state-machine snapshot (set on epoch/snapshot catch-up or recovery).
     pub snapshot: Option<Vec<u8>>,
 }
 
@@ -146,6 +151,15 @@ pub enum VsrAction<O> {
     },
     /// Signed leader announcement for distribution to non-voter mesh peers.
     AnnounceLeader(Box<SignedLeaderAnnouncement>),
+    /// Compact WAL up to `snapshot_op` by atomically storing a snapshot record.
+    Compact(Box<SnapshotRecord>),
+    /// Replica completed diskless/wiped VSR recovery against a quorum.
+    Recovered {
+        /// Active fencing token at the recovered point.
+        token: FencingToken,
+        /// Current deterministic primary replica.
+        primary: PeerId,
+    },
     /// Schedule the next [`VsrInput::Tick`] at or before the returned virtual timestamp.
     ScheduleWakeup(SimInstant),
 }
@@ -196,6 +210,34 @@ enum DeferredEvent<O> {
         config: ReplicaConfig,
     },
     AnnounceLeader(Box<SignedLeaderAnnouncement>),
+    Recovered {
+        token: FencingToken,
+        primary: PeerId,
+    },
+}
+
+struct PersistSpec<O> {
+    entries: Vec<LogEntry>,
+    replace_uncommitted: bool,
+    snapshot_op: Option<OpNumber>,
+    snapshot: Option<Vec<u8>>,
+    local_prepared_op: Option<OpNumber>,
+    sends: Vec<DeferredSend>,
+    events: Vec<DeferredEvent<O>>,
+}
+
+impl<O> Default for PersistSpec<O> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            replace_uncommitted: false,
+            snapshot_op: None,
+            snapshot: None,
+            local_prepared_op: None,
+            sends: Vec::new(),
+            events: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -223,6 +265,8 @@ pub struct VsrEngine<S: StateMachine> {
     op_number: OpNumber,
     commit_op: OpNumber,
     applied_op: OpNumber,
+    snapshot_op: OpNumber,
+    snapshot_bytes: Vec<u8>,
     log: BTreeMap<OpNumber, LogEntry>,
     state_machine: S,
     client_table: BTreeMap<ClientId, ClientRecord<S::Output>>,
@@ -241,6 +285,9 @@ pub struct VsrEngine<S: StateMachine> {
     last_heartbeat_sent: SimInstant,
     last_view_change_sent: SimInstant,
     view_change_started_at: SimInstant,
+    recovery_nonce: Option<u64>,
+    last_recovery_sent: Option<SimInstant>,
+    recovery_responses: BTreeMap<(EpochNumber, ViewNumber), BTreeMap<PeerId, RecoveryResponseMsg>>,
 }
 
 impl<S: StateMachine> VsrEngine<S> {
@@ -276,6 +323,8 @@ impl<S: StateMachine> VsrEngine<S> {
             op_number: OpNumber(0),
             commit_op: OpNumber(0),
             applied_op: OpNumber(0),
+            snapshot_op: OpNumber(0),
+            snapshot_bytes: Vec::new(),
             log: BTreeMap::new(),
             state_machine,
             client_table: BTreeMap::new(),
@@ -294,6 +343,9 @@ impl<S: StateMachine> VsrEngine<S> {
             last_heartbeat_sent: now,
             last_view_change_sent: now,
             view_change_started_at: now,
+            recovery_nonce: None,
+            last_recovery_sent: None,
+            recovery_responses: BTreeMap::new(),
         })
     }
 
@@ -326,6 +378,8 @@ impl<S: StateMachine> VsrEngine<S> {
             op_number: OpNumber(0),
             commit_op: OpNumber(0),
             applied_op: OpNumber(0),
+            snapshot_op: OpNumber(0),
+            snapshot_bytes: Vec::new(),
             log: BTreeMap::new(),
             state_machine,
             client_table: BTreeMap::new(),
@@ -344,7 +398,199 @@ impl<S: StateMachine> VsrEngine<S> {
             last_heartbeat_sent: now,
             last_view_change_sent: now,
             view_change_started_at: now,
+            recovery_nonce: None,
+            last_recovery_sent: None,
+            recovery_responses: BTreeMap::new(),
         })
+    }
+
+    /// Creates a replica restarting with wiped/empty durable storage using the VSR `Recovery` protocol.
+    ///
+    /// Until a quorum of `Normal` peers (including the active primary) responds with [`RecoveryResponseMsg`],
+    /// the replica refuses normal replication and view-change voting so it cannot double-vote.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError::InvalidConfiguration`] if `vsr_config` is invalid.
+    pub fn new_recovering(
+        group_id: GroupId,
+        local_id: PeerId,
+        known_config: ReplicaConfig,
+        vsr_config: VsrConfig,
+        state_machine: S,
+        nonce: u64,
+        now: SimInstant,
+    ) -> Result<Self, VsrError> {
+        let mut engine = Self::new_joining(
+            group_id,
+            local_id,
+            known_config,
+            vsr_config,
+            state_machine,
+            now,
+        )?;
+        engine.recovery_nonce = Some(nonce);
+        Ok(engine)
+    }
+
+    /// Restores a [`VsrEngine`] deterministically from [`PersistedState`] (snapshot + WAL tail).
+    ///
+    /// Restores the state-machine snapshot at `persisted.snapshot_op` and replays all committed
+    /// WAL entries in `(snapshot_op + 1 ..= commit_op)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError::InvalidConfiguration`] if `vsr_config` is invalid, or
+    /// [`VsrError::StateMachine`] if restoring `persisted.snapshot` fails.
+    pub fn from_persisted(
+        group_id: GroupId,
+        local_id: PeerId,
+        vsr_config: VsrConfig,
+        mut state_machine: S,
+        persisted: PersistedState,
+        now: SimInstant,
+    ) -> Result<Self, VsrError> {
+        vsr_config.validate()?;
+        if persisted.snapshot_op.0 > 0 || !persisted.snapshot.is_empty() {
+            state_machine.restore(&persisted.snapshot)?;
+        }
+
+        let mut applied_op = persisted.snapshot_op;
+        let mut log = BTreeMap::new();
+        let mut client_table = BTreeMap::new();
+        let mut pending_reconfig = None;
+
+        for entry in persisted.entries {
+            if entry.op <= persisted.snapshot_op {
+                continue;
+            }
+            if entry.op <= persisted.commit_op {
+                let token = FencingToken {
+                    epoch: persisted.epoch,
+                    view: persisted.view,
+                    commit_op: entry.op,
+                };
+                if let LogOperation::Command {
+                    client_id,
+                    request_id,
+                    payload,
+                } = &entry.operation
+                {
+                    let output = state_machine.apply(token, payload);
+                    client_table.insert(
+                        *client_id,
+                        ClientRecord {
+                            request_id: *request_id,
+                            op: entry.op,
+                            result: Some(output),
+                        },
+                    );
+                }
+                applied_op = entry.op;
+            } else if matches!(entry.operation, LogOperation::Reconfiguration { .. }) {
+                pending_reconfig = Some(entry.op);
+            }
+            log.insert(entry.op, entry);
+        }
+
+        let op_number = log
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(persisted.snapshot_op)
+            .max(persisted.commit_op);
+        let status = if persisted.config.contains(local_id) {
+            ReplicaStatus::Normal
+        } else {
+            ReplicaStatus::Recovering
+        };
+
+        Ok(Self {
+            group_id,
+            local_id,
+            vsr_config,
+            config: persisted.config,
+            epoch: persisted.epoch,
+            view: persisted.view,
+            last_normal_view: persisted.last_normal_view,
+            status,
+            op_number,
+            commit_op: persisted.commit_op,
+            applied_op,
+            snapshot_op: persisted.snapshot_op,
+            snapshot_bytes: persisted.snapshot,
+            log,
+            state_machine,
+            client_table,
+            next_persist_id: PersistId(1),
+            pending_persists: BTreeMap::new(),
+            prepare_oks: BTreeMap::new(),
+            prepare_last_sent: BTreeMap::new(),
+            start_view_change_votes: BTreeMap::new(),
+            do_view_change_msgs: BTreeMap::new(),
+            pending_reconfig,
+            next_read_seq: 0,
+            pending_reads: BTreeMap::new(),
+            lease_probes: BTreeMap::new(),
+            lease_valid_until: None,
+            last_primary_activity: now,
+            last_heartbeat_sent: now,
+            last_view_change_sent: now,
+            view_change_started_at: now,
+            recovery_nonce: None,
+            last_recovery_sent: None,
+            recovery_responses: BTreeMap::new(),
+        })
+    }
+
+    /// Compacts all applied log entries up through `applied_op` into a [`SnapshotRecord`].
+    ///
+    /// Returns `None` if no new operations have been applied since `snapshot_op`.
+    #[must_use]
+    pub fn compact_now(&mut self) -> Option<SnapshotRecord> {
+        if self.applied_op <= self.snapshot_op {
+            return None;
+        }
+        self.snapshot_op = self.applied_op;
+        self.snapshot_bytes = self.state_machine.snapshot();
+        self.log.retain(|&op, _| op > self.snapshot_op);
+        Some(SnapshotRecord {
+            epoch: self.epoch,
+            view: self.view,
+            last_normal_view: self.last_normal_view,
+            commit_op: self.commit_op,
+            config: self.config.clone(),
+            snapshot_op: self.snapshot_op,
+            snapshot: self.snapshot_bytes.clone(),
+        })
+    }
+
+    fn install_snapshot_if_newer(
+        &mut self,
+        msg_snapshot_op: OpNumber,
+        snap_bytes: &[u8],
+    ) -> Option<bool> {
+        if msg_snapshot_op <= self.snapshot_op {
+            return Some(false);
+        }
+        if self.applied_op < msg_snapshot_op {
+            if self.state_machine.restore(snap_bytes).is_err() {
+                return None;
+            }
+            self.applied_op = msg_snapshot_op;
+            self.commit_op = self.commit_op.max(msg_snapshot_op);
+            self.op_number = self.op_number.max(msg_snapshot_op);
+        }
+        self.snapshot_op = msg_snapshot_op;
+        self.snapshot_bytes = snap_bytes.to_vec();
+        self.log.retain(|&op, _| op > self.snapshot_op);
+        Some(true)
+    }
+
+    /// Returns the highest operation index compacted into the local snapshot (`0` if never compacted).
+    #[must_use]
+    pub const fn snapshot_op(&self) -> OpNumber {
+        self.snapshot_op
     }
 
     /// Returns the consensus [`GroupId`].
@@ -526,7 +772,19 @@ impl<S: StateMachine> VsrEngine<S> {
                     .max(now.0.saturating_add(1)),
             ),
             ReplicaStatus::Recovering => {
-                SimInstant(now.0.saturating_add(self.vsr_config.heartbeat_interval_ms))
+                if self.recovery_nonce.is_some() {
+                    if let Some(last) = self.last_recovery_sent {
+                        SimInstant(
+                            last.0
+                                .saturating_add(self.vsr_config.prepare_retransmit_ms)
+                                .max(now.0.saturating_add(1)),
+                        )
+                    } else {
+                        SimInstant(now.0.saturating_add(1))
+                    }
+                } else {
+                    SimInstant(now.0.saturating_add(self.vsr_config.heartbeat_interval_ms))
+                }
             }
         }
     }
@@ -537,6 +795,23 @@ impl<S: StateMachine> VsrEngine<S> {
         actions: &mut Vec<VsrAction<S::Output>>,
         signer: &impl ClaimSigner,
     ) {
+        if self.status == ReplicaStatus::Recovering {
+            if let Some(nonce) = self.recovery_nonce {
+                let due = self.last_recovery_sent.is_none_or(|last| {
+                    now.0.saturating_sub(last.0) >= self.vsr_config.prepare_retransmit_ms
+                });
+                if due {
+                    self.last_recovery_sent = Some(now);
+                    let msg = VsrMessage::Recovery {
+                        nonce,
+                        replica: self.local_id,
+                    };
+                    self.broadcast_to_backups_and_primary(&msg, actions, signer);
+                }
+            }
+            return;
+        }
+
         if !self.config.contains(self.local_id) {
             return;
         }
@@ -771,7 +1046,15 @@ impl<S: StateMachine> VsrEngine<S> {
             })
             .collect();
 
-        self.schedule_persist(vec![entry], None, Some(op), sends, Vec::new(), actions);
+        self.schedule_persist(
+            PersistSpec {
+                entries: vec![entry],
+                local_prepared_op: Some(op),
+                sends,
+                ..PersistSpec::default()
+            },
+            actions,
+        );
     }
 
     fn handle_propose_reconfiguration(
@@ -849,7 +1132,15 @@ impl<S: StateMachine> VsrEngine<S> {
             })
             .collect();
 
-        self.schedule_persist(vec![entry], None, Some(op), sends, Vec::new(), actions);
+        self.schedule_persist(
+            PersistSpec {
+                entries: vec![entry],
+                local_prepared_op: Some(op),
+                sends,
+                ..PersistSpec::default()
+            },
+            actions,
+        );
     }
 
     fn handle_linearizable_read(
@@ -978,13 +1269,21 @@ impl<S: StateMachine> VsrEngine<S> {
             self.on_epoch_transition(now, sender, *trans, actions);
             return;
         }
+        if let VsrMessage::RecoveryResponse(resp) = envelope.message {
+            self.on_recovery_response(now, sender, *resp, actions);
+            return;
+        }
+        if let VsrMessage::Recovery { nonce, replica } = envelope.message {
+            self.on_recovery(sender, nonce, replica, actions, signer);
+            return;
+        }
 
         if !self.config.contains(self.local_id) || !self.config.contains(sender) {
             return;
         }
 
         // If sender is lagging in an older epoch, help it catch up cleanly.
-        if msg_epoch(&envelope.message) < self.epoch {
+        if msg_epoch(&envelope.message).is_some_and(|e| e < self.epoch) {
             let sync_msg = VsrMessage::EpochTransition(Box::new(EpochTransitionMsg {
                 new_epoch: self.epoch,
                 new_config: self.config.clone(),
@@ -1037,7 +1336,9 @@ impl<S: StateMachine> VsrEngine<S> {
                 from_op,
             } => self.on_get_state(sender, epoch, view, from_op, actions, signer),
             VsrMessage::NewState(msg) => self.on_new_state(now, sender, *msg, actions),
-            VsrMessage::EpochTransition(_) => {}
+            VsrMessage::EpochTransition(_)
+            | VsrMessage::Recovery { .. }
+            | VsrMessage::RecoveryResponse(_) => {}
         }
     }
 
@@ -1112,7 +1413,15 @@ impl<S: StateMachine> VsrEngine<S> {
             },
             require_same_epoch_view: Some((self.epoch, self.view)),
         }];
-        self.schedule_persist(vec![msg.entry], None, None, sends, events, actions);
+        self.schedule_persist(
+            PersistSpec {
+                entries: vec![msg.entry],
+                sends,
+                events,
+                ..PersistSpec::default()
+            },
+            actions,
+        );
     }
 
     #[expect(
@@ -1237,8 +1546,14 @@ impl<S: StateMachine> VsrEngine<S> {
             }
         }
 
-        let snapshot = epoch_changed.then(|| self.state_machine.snapshot());
-        self.schedule_persist(Vec::new(), snapshot, None, sends, events, actions);
+        self.schedule_persist(
+            PersistSpec {
+                sends,
+                events,
+                ..PersistSpec::default()
+            },
+            actions,
+        );
     }
 
     fn commit_up_to(
@@ -1533,7 +1848,13 @@ impl<S: StateMachine> VsrEngine<S> {
         // Single-node edge case or pre-collected StartViewChange votes.
         self.maybe_emit_do_view_change(now, target_view, &mut sends, actions);
 
-        self.schedule_persist(Vec::new(), None, None, sends, Vec::new(), actions);
+        self.schedule_persist(
+            PersistSpec {
+                sends,
+                ..PersistSpec::default()
+            },
+            actions,
+        );
     }
 
     fn retransmit_view_change(
@@ -1595,7 +1916,13 @@ impl<S: StateMachine> VsrEngine<S> {
         let mut sends = Vec::new();
         self.maybe_emit_do_view_change(now, view, &mut sends, actions);
         if !sends.is_empty() {
-            self.schedule_persist(Vec::new(), None, None, sends, Vec::new(), actions);
+            self.schedule_persist(
+                PersistSpec {
+                    sends,
+                    ..PersistSpec::default()
+                },
+                actions,
+            );
         }
     }
 
@@ -1711,6 +2038,17 @@ impl<S: StateMachine> VsrEngine<S> {
             return;
         };
 
+        let mut restored_snap = false;
+        if best_dvc.snapshot_op > self.snapshot_op
+            && let Some(ref snap_bytes) = best_dvc.snapshot
+        {
+            let Some(changed) = self.install_snapshot_if_newer(best_dvc.snapshot_op, snap_bytes)
+            else {
+                return;
+            };
+            restored_snap = changed;
+        }
+
         self.install_log_entries(&best_dvc.entries, best_dvc.op_number);
         self.last_normal_view = view;
         self.status = ReplicaStatus::Normal;
@@ -1733,11 +2071,14 @@ impl<S: StateMachine> VsrEngine<S> {
             op_iter = op_iter.next();
         }
 
+        let start_view_snap = (self.snapshot_op.0 > 0).then(|| self.snapshot_bytes.clone());
         let start_view_msg = VsrMessage::StartView(Box::new(StartViewMsg {
             epoch: self.epoch,
             view,
             op_number: self.op_number,
             commit_op: max_commit.min(self.op_number),
+            snapshot_op: self.snapshot_op,
+            snapshot: start_view_snap,
             entries: self.log_entries(),
         }));
 
@@ -1788,8 +2129,20 @@ impl<S: StateMachine> VsrEngine<S> {
         }
 
         let persisted_entries = self.log_entries();
-        let snapshot = epoch_changed.then(|| self.state_machine.snapshot());
-        self.schedule_persist(persisted_entries, snapshot, None, sends, events, actions);
+        let persist_snap = restored_snap.then(|| self.snapshot_bytes.clone());
+        let persist_snap_op = restored_snap.then_some(self.snapshot_op);
+        self.schedule_persist(
+            PersistSpec {
+                entries: persisted_entries,
+                replace_uncommitted: true,
+                snapshot_op: persist_snap_op,
+                snapshot: persist_snap,
+                sends,
+                events,
+                ..PersistSpec::default()
+            },
+            actions,
+        );
     }
 
     fn on_start_view(
@@ -1814,6 +2167,16 @@ impl<S: StateMachine> VsrEngine<S> {
         }
         if sender == self.local_id {
             return;
+        }
+
+        let mut restored_snap = false;
+        if msg.snapshot_op > self.snapshot_op
+            && let Some(ref snap_bytes) = msg.snapshot
+        {
+            let Some(changed) = self.install_snapshot_if_newer(msg.snapshot_op, snap_bytes) else {
+                return;
+            };
+            restored_snap = changed;
         }
 
         self.view = msg.view;
@@ -1854,8 +2217,20 @@ impl<S: StateMachine> VsrEngine<S> {
         }
 
         let persisted_entries = self.log_entries();
-        let snapshot = epoch_changed.then(|| self.state_machine.snapshot());
-        self.schedule_persist(persisted_entries, snapshot, None, sends, events, actions);
+        let persist_snap = restored_snap.then(|| self.snapshot_bytes.clone());
+        let persist_snap_op = restored_snap.then_some(self.snapshot_op);
+        self.schedule_persist(
+            PersistSpec {
+                entries: persisted_entries,
+                replace_uncommitted: true,
+                snapshot_op: persist_snap_op,
+                snapshot: persist_snap,
+                sends,
+                events,
+                ..PersistSpec::default()
+            },
+            actions,
+        );
     }
 
     fn on_get_state(
@@ -1876,6 +2251,8 @@ impl<S: StateMachine> VsrEngine<S> {
                 view: self.view,
                 op_number: self.op_number,
                 commit_op: self.commit_op,
+                snapshot_op: self.snapshot_op,
+                snapshot: (self.snapshot_op.0 > 0).then(|| self.snapshot_bytes.clone()),
                 entries: self.log_entries(),
             }));
             self.push_send(sender, sv, actions, signer);
@@ -1885,15 +2262,26 @@ impl<S: StateMachine> VsrEngine<S> {
             return;
         }
 
+        let (snapshot_op, snapshot, tail_from) = if from_op < self.snapshot_op {
+            (
+                self.snapshot_op,
+                Some(self.snapshot_bytes.clone()),
+                self.snapshot_op,
+            )
+        } else {
+            (OpNumber(0), None, from_op)
+        };
         let entries: Vec<LogEntry> = self
             .log
-            .range(from_op.next()..)
+            .range(tail_from.next()..)
             .map(|(_, entry)| entry.clone())
             .collect();
         let ns = VsrMessage::NewState(Box::new(NewStateMsg {
             epoch: self.epoch,
             view: self.view,
             commit_op: self.commit_op,
+            snapshot_op,
+            snapshot,
             entries,
         }));
         self.push_send(sender, ns, actions, signer);
@@ -1922,6 +2310,16 @@ impl<S: StateMachine> VsrEngine<S> {
             return;
         }
 
+        let mut restored_snap = false;
+        if msg.snapshot_op > self.snapshot_op
+            && let Some(ref snap_bytes) = msg.snapshot
+        {
+            let Some(changed) = self.install_snapshot_if_newer(msg.snapshot_op, snap_bytes) else {
+                return;
+            };
+            restored_snap = changed;
+        }
+
         let mut appended = Vec::new();
         let mut sends = Vec::new();
         for entry in msg.entries {
@@ -1943,10 +2341,219 @@ impl<S: StateMachine> VsrEngine<S> {
         }
         let mut events = Vec::new();
         let epoch_changed = self.commit_up_to(msg.commit_op.min(self.op_number), &mut events);
-        if !appended.is_empty() || epoch_changed {
-            let snapshot = epoch_changed.then(|| self.state_machine.snapshot());
-            self.schedule_persist(appended, snapshot, None, sends, events, actions);
+        if restored_snap || !appended.is_empty() || epoch_changed {
+            let persist_snap = restored_snap.then(|| self.snapshot_bytes.clone());
+            let persist_snap_op = restored_snap.then_some(self.snapshot_op);
+            self.schedule_persist(
+                PersistSpec {
+                    entries: appended,
+                    replace_uncommitted: restored_snap,
+                    snapshot_op: persist_snap_op,
+                    snapshot: persist_snap,
+                    sends,
+                    events,
+                    ..PersistSpec::default()
+                },
+                actions,
+            );
         }
+    }
+
+    fn on_recovery(
+        &self,
+        sender: PeerId,
+        nonce: u64,
+        replica: PeerId,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        if replica != sender || self.status != ReplicaStatus::Normal {
+            return;
+        }
+        if !self.config.contains(self.local_id) || !self.config.contains(sender) {
+            return;
+        }
+        let primary_state = self.is_primary().then(|| RecoveryPrimaryState {
+            config: self.config.clone(),
+            op_number: self.op_number,
+            commit_op: self.commit_op,
+            snapshot_op: self.snapshot_op,
+            snapshot: self.snapshot_bytes.clone(),
+            entries: self.log_entries(),
+        });
+        let resp = VsrMessage::RecoveryResponse(Box::new(RecoveryResponseMsg {
+            epoch: self.epoch,
+            view: self.view,
+            nonce,
+            replica: self.local_id,
+            primary_state,
+        }));
+        self.push_send(sender, resp, actions, signer);
+    }
+
+    fn on_recovery_response(
+        &mut self,
+        now: SimInstant,
+        sender: PeerId,
+        msg: RecoveryResponseMsg,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        if self.status != ReplicaStatus::Recovering || msg.replica != sender {
+            return;
+        }
+        let Some(expected_nonce) = self.recovery_nonce else {
+            return;
+        };
+        if msg.nonce != expected_nonce {
+            return;
+        }
+
+        let key = (msg.epoch, msg.view);
+        self.recovery_responses
+            .entry(key)
+            .or_default()
+            .insert(sender, msg);
+
+        let mut selected: Option<(EpochNumber, ViewNumber, RecoveryPrimaryState)> = None;
+        for (&(epoch, view), resps) in self.recovery_responses.iter().rev() {
+            let primary_opt = resps.values().find_map(|r| {
+                r.primary_state
+                    .as_ref()
+                    .filter(|ps| ps.config.primary_for_view(view) == Some(r.replica))
+                    .cloned()
+            });
+            if let Some(ps) = primary_opt {
+                let quorum_ok = resps
+                    .keys()
+                    .filter(|peer| ps.config.contains(**peer))
+                    .count()
+                    >= ps.config.quorum();
+                if quorum_ok {
+                    selected = Some((epoch, view, ps));
+                    break;
+                }
+            }
+        }
+
+        let Some((epoch, view, ps)) = selected else {
+            return;
+        };
+
+        if ps.snapshot_op.0 > 0 && self.state_machine.restore(&ps.snapshot).is_err() {
+            return;
+        }
+
+        self.epoch = epoch;
+        self.view = view;
+        self.last_normal_view = view;
+        self.config = ps.config.clone();
+        self.status = if self.config.contains(self.local_id) {
+            ReplicaStatus::Normal
+        } else {
+            ReplicaStatus::Recovering
+        };
+        self.snapshot_op = ps.snapshot_op;
+        self.snapshot_bytes = if ps.snapshot_op.0 > 0 {
+            ps.snapshot.clone()
+        } else {
+            Vec::new()
+        };
+        self.commit_op = ps.commit_op;
+        self.applied_op = ps.snapshot_op;
+        self.log.clear();
+        self.client_table.clear();
+        self.prepare_oks.clear();
+        self.prepare_last_sent.clear();
+        self.start_view_change_votes.clear();
+        self.do_view_change_msgs.clear();
+        self.pending_reconfig = None;
+        self.lease_valid_until = None;
+        self.lease_probes.clear();
+        self.last_primary_activity = now;
+        self.recovery_nonce = None;
+        self.last_recovery_sent = None;
+        self.recovery_responses.clear();
+
+        for entry in ps.entries {
+            if entry.op <= self.snapshot_op {
+                continue;
+            }
+            if entry.op <= self.commit_op {
+                let token = FencingToken {
+                    epoch: self.epoch,
+                    view: self.view,
+                    commit_op: entry.op,
+                };
+                if let LogOperation::Command {
+                    client_id,
+                    request_id,
+                    payload,
+                } = &entry.operation
+                {
+                    let output = self.state_machine.apply(token, payload);
+                    self.client_table.insert(
+                        *client_id,
+                        ClientRecord {
+                            request_id: *request_id,
+                            op: entry.op,
+                            result: Some(output),
+                        },
+                    );
+                }
+                self.applied_op = entry.op;
+            } else if matches!(entry.operation, LogOperation::Reconfiguration { .. }) {
+                self.pending_reconfig = Some(entry.op);
+            }
+            self.log.insert(entry.op, entry);
+        }
+        self.op_number = self
+            .log
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(self.snapshot_op)
+            .max(ps.op_number)
+            .max(self.commit_op);
+
+        let Some(primary) = self.config.primary_for_view(self.view) else {
+            return;
+        };
+        let mut sends = Vec::new();
+        let mut op = self.commit_op.next();
+        while op <= self.op_number {
+            if primary != self.local_id {
+                sends.push(DeferredSend {
+                    to: primary,
+                    message: VsrMessage::PrepareOk {
+                        epoch: self.epoch,
+                        view: self.view,
+                        op,
+                        replica: self.local_id,
+                    },
+                    require_same_epoch_view: Some((self.epoch, self.view)),
+                });
+            }
+            op = op.next();
+        }
+
+        let token = self.fencing_token();
+        let events = vec![
+            DeferredEvent::Recovered { token, primary },
+            DeferredEvent::LeaderChanged { token, primary },
+        ];
+        let persisted_entries = self.log_entries();
+        self.schedule_persist(
+            PersistSpec {
+                entries: persisted_entries,
+                replace_uncommitted: true,
+                snapshot_op: (self.snapshot_op.0 > 0).then_some(self.snapshot_op),
+                snapshot: (self.snapshot_op.0 > 0).then(|| self.snapshot_bytes.clone()),
+                sends,
+                events,
+                ..PersistSpec::default()
+            },
+            actions,
+        );
     }
 
     fn on_epoch_transition(
@@ -2003,11 +2610,14 @@ impl<S: StateMachine> VsrEngine<S> {
         }
         let persisted_entries = self.log_entries();
         self.schedule_persist(
-            persisted_entries,
-            Some(msg.snapshot),
-            None,
-            Vec::new(),
-            events,
+            PersistSpec {
+                entries: persisted_entries,
+                replace_uncommitted: true,
+                snapshot_op: Some(self.snapshot_op),
+                snapshot: Some(msg.snapshot),
+                events,
+                ..PersistSpec::default()
+            },
             actions,
         );
     }
@@ -2049,6 +2659,9 @@ impl<S: StateMachine> VsrEngine<S> {
                 }
                 DeferredEvent::AnnounceLeader(ann) => {
                     actions.push(VsrAction::AnnounceLeader(ann));
+                }
+                DeferredEvent::Recovered { token, primary } => {
+                    actions.push(VsrAction::Recovered { token, primary });
                 }
             }
         }
@@ -2096,6 +2709,14 @@ impl<S: StateMachine> VsrEngine<S> {
         {
             actions.push(VsrAction::AnnounceLeader(Box::new(ann)));
         }
+
+        if self.vsr_config.snapshot_interval_ops > 0
+            && self.applied_op.0.saturating_sub(self.snapshot_op.0)
+                >= self.vsr_config.snapshot_interval_ops
+            && let Some(snap) = self.compact_now()
+        {
+            actions.push(VsrAction::Compact(Box::new(snap)));
+        }
     }
 
     fn build_do_view_change(&self, view: ViewNumber) -> DoViewChangeMsg {
@@ -2105,15 +2726,19 @@ impl<S: StateMachine> VsrEngine<S> {
             last_normal_view: self.last_normal_view,
             op_number: self.op_number,
             commit_op: self.commit_op,
+            snapshot_op: self.snapshot_op,
+            snapshot: (self.snapshot_op.0 > 0).then(|| self.snapshot_bytes.clone()),
             entries: self.log_entries(),
             replica: self.local_id,
         }
     }
 
     fn install_log_entries(&mut self, entries: &[LogEntry], target_op: OpNumber) {
-        self.log.retain(|&op, _| op <= self.commit_op);
+        let floor = self.commit_op.max(self.snapshot_op);
+        self.log.retain(|&op, _| op <= floor);
         for entry in entries {
-            if (entry.op > self.commit_op || !self.log.contains_key(&entry.op))
+            if entry.op > self.snapshot_op
+                && (entry.op > self.commit_op || !self.log.contains_key(&entry.op))
                 && entry.op <= target_op
             {
                 self.log.insert(entry.op, entry.clone());
@@ -2124,7 +2749,8 @@ impl<S: StateMachine> VsrEngine<S> {
             .keys()
             .next_back()
             .copied()
-            .unwrap_or(self.commit_op);
+            .unwrap_or(floor)
+            .max(self.snapshot_op);
     }
 
     fn find_uncommitted_reconfig(&self, commit_op: OpNumber) -> Option<OpNumber> {
@@ -2135,11 +2761,7 @@ impl<S: StateMachine> VsrEngine<S> {
 
     fn schedule_persist(
         &mut self,
-        entries: Vec<LogEntry>,
-        snapshot: Option<Vec<u8>>,
-        local_prepared_op: Option<OpNumber>,
-        sends: Vec<DeferredSend>,
-        events: Vec<DeferredEvent<S::Output>>,
+        spec: PersistSpec<S::Output>,
         actions: &mut Vec<VsrAction<S::Output>>,
     ) {
         let id = self.next_persist_id;
@@ -2149,9 +2771,9 @@ impl<S: StateMachine> VsrEngine<S> {
             PendingPersist {
                 epoch: self.epoch,
                 view: self.view,
-                local_prepared_op,
-                sends,
-                events,
+                local_prepared_op: spec.local_prepared_op,
+                sends: spec.sends,
+                events: spec.events,
             },
         );
         actions.push(VsrAction::Persist(Box::new(PersistRequest {
@@ -2161,8 +2783,10 @@ impl<S: StateMachine> VsrEngine<S> {
             last_normal_view: self.last_normal_view,
             commit_op: self.commit_op,
             config: self.config.clone(),
-            entries,
-            snapshot,
+            entries: spec.entries,
+            replace_uncommitted: spec.replace_uncommitted,
+            snapshot_op: spec.snapshot_op,
+            snapshot: spec.snapshot,
         })));
     }
 
@@ -2228,19 +2852,20 @@ impl<O> PendingPersist<O> {
     }
 }
 
-const fn msg_epoch(msg: &VsrMessage) -> EpochNumber {
+const fn msg_epoch(msg: &VsrMessage) -> Option<EpochNumber> {
     match msg {
-        VsrMessage::Prepare(m) => m.epoch,
+        VsrMessage::Prepare(m) => Some(m.epoch),
         VsrMessage::PrepareOk { epoch, .. }
         | VsrMessage::Commit { epoch, .. }
         | VsrMessage::StartViewChange { epoch, .. }
         | VsrMessage::Heartbeat { epoch, .. }
         | VsrMessage::HeartbeatAck { epoch, .. }
-        | VsrMessage::GetState { epoch, .. } => *epoch,
-        VsrMessage::DoViewChange(m) => m.epoch,
-        VsrMessage::StartView(m) => m.epoch,
-        VsrMessage::NewState(m) => m.epoch,
-        VsrMessage::EpochTransition(m) => m.new_epoch,
+        | VsrMessage::GetState { epoch, .. } => Some(*epoch),
+        VsrMessage::DoViewChange(m) => Some(m.epoch),
+        VsrMessage::StartView(m) => Some(m.epoch),
+        VsrMessage::NewState(m) => Some(m.epoch),
+        VsrMessage::EpochTransition(m) => Some(m.new_epoch),
+        VsrMessage::Recovery { .. } | VsrMessage::RecoveryResponse(_) => None,
     }
 }
 
