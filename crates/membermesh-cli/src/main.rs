@@ -1,4 +1,6 @@
-//! Demo CLI for running local and multi-host `membermesh` clusters over `iroh`.
+//! Demo CLI for running local and multi-host `membermesh` SWIM and VSR clusters over `iroh`.
+
+mod vsr;
 
 use std::{fmt::Write as _, sync::Arc, time::Duration};
 
@@ -27,8 +29,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Start a membermesh node and join a cluster topic.
+    /// Start a membermesh SWIM node and join a cluster topic.
     Start(StartArgs),
+    /// Start an interactive persistent VSR + redb MVCC KV node over SWIM and iroh.
+    Vsr(vsr::VsrArgs),
 }
 
 #[derive(Debug, Args)]
@@ -63,7 +67,7 @@ struct StartArgs {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum Profile {
+pub(crate) enum Profile {
     Lan,
     Wan,
     Relay,
@@ -85,6 +89,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Start(args) => run_start(args).await,
+        Command::Vsr(args) => vsr::run_vsr(args).await,
     }
 }
 
@@ -221,12 +226,12 @@ async fn print_member_row(
     );
 }
 
-fn encode_ticket(addr: &EndpointAddr) -> Result<String> {
+pub(crate) fn encode_ticket(addr: &EndpointAddr) -> Result<String> {
     let bytes = postcard::to_allocvec(addr).context("postcard serialize EndpointAddr")?;
     Ok(bytes_to_hex(&bytes))
 }
 
-fn decode_ticket(hex: &str) -> Result<EndpointAddr> {
+pub(crate) fn decode_ticket(hex: &str) -> Result<EndpointAddr> {
     let trimmed = hex.trim();
     if trimmed.is_empty() {
         bail!("bootstrap ticket is empty");
@@ -266,11 +271,15 @@ fn decode_nibble(byte: u8) -> Result<u8> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::path::PathBuf;
+
     use iroh::SecretKey;
+    use membermesh_vsr::CasCondition;
 
     use super::*;
+    use crate::vsr::{ReplCommand, load_secret_key, parse_repl_command, save_secret_key};
 
     #[test]
     fn ticket_roundtrip_preserves_endpoint_addr() {
@@ -299,7 +308,9 @@ mod tests {
             "--auto-discover",
         ])
         .expect("parse --auto-discover");
-        let Command::Start(args) = auto_only.command;
+        let Command::Start(args) = auto_only.command else {
+            panic!("expected start command");
+        };
         assert!(args.auto_discover);
         assert_eq!(args.bootstrap, Vec::<String>::new());
 
@@ -312,7 +323,9 @@ mod tests {
             "deadbeef",
         ])
         .expect("parse --bootstrap");
-        let Command::Start(args) = ticket_only.command;
+        let Command::Start(args) = ticket_only.command else {
+            panic!("expected start command");
+        };
         assert!(!args.auto_discover);
         assert_eq!(args.bootstrap, vec!["deadbeef"]);
 
@@ -326,8 +339,152 @@ mod tests {
             "--auto-discover",
         ])
         .expect("parse combined flags");
-        let Command::Start(args) = both.command;
+        let Command::Start(args) = both.command else {
+            panic!("expected start command");
+        };
         assert!(args.auto_discover);
         assert_eq!(args.bootstrap, vec!["deadbeef"]);
+    }
+
+    #[test]
+    fn cli_parses_vsr_flags() {
+        let parsed = Cli::try_parse_from([
+            "membermesh-cli",
+            "vsr",
+            "--topic",
+            "kv-prod",
+            "--data-dir",
+            "/tmp/vsr-node0",
+            "--founder",
+            "--auto-discover",
+            "--bootstrap",
+            "deadbeef",
+            "--target-voters",
+            "5",
+            "--min-quorum",
+            "2",
+            "--no-relay",
+            "--secret",
+            "cluster-pass",
+        ])
+        .expect("parse vsr flags");
+        let Command::Vsr(args) = parsed.command else {
+            panic!("expected vsr command");
+        };
+        assert_eq!(args.topic, "kv-prod");
+        assert_eq!(args.data_dir, PathBuf::from("/tmp/vsr-node0"));
+        assert!(args.founder);
+        assert!(args.auto_discover);
+        assert_eq!(args.bootstrap, vec!["deadbeef"]);
+        assert_eq!(args.target_voters, 5);
+        assert_eq!(args.min_quorum, 2);
+        assert!(args.no_relay);
+        assert_eq!(args.secret.as_deref(), Some("cluster-pass"));
+    }
+
+    #[test]
+    fn repl_parser_covers_all_commands_and_errors() {
+        assert_eq!(parse_repl_command("   ").unwrap(), None);
+        assert_eq!(parse_repl_command("help").unwrap(), Some(ReplCommand::Help));
+        assert_eq!(
+            parse_repl_command("status").unwrap(),
+            Some(ReplCommand::Status)
+        );
+        assert_eq!(
+            parse_repl_command("put service/db 10.0.0.1:5432 primary").unwrap(),
+            Some(ReplCommand::Put {
+                key: "service/db".to_owned(),
+                value: "10.0.0.1:5432 primary".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_repl_command("del service/db").unwrap(),
+            Some(ReplCommand::Delete {
+                key: "service/db".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_repl_command("cas lock none owner-1").unwrap(),
+            Some(ReplCommand::Cas {
+                key: "lock".to_owned(),
+                expected: CasCondition::MustNotExist,
+                value: "owner-1".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_repl_command("cas lock 7 owner-2").unwrap(),
+            Some(ReplCommand::Cas {
+                key: "lock".to_owned(),
+                expected: CasCondition::ModRevision(7),
+                value: "owner-2".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_repl_command("get service/db").unwrap(),
+            Some(ReplCommand::Get {
+                key: "service/db".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_repl_command("get-lin service/db").unwrap(),
+            Some(ReplCommand::GetLinearizable {
+                key: "service/db".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_repl_command("get-at service/db 3").unwrap(),
+            Some(ReplCommand::GetAt {
+                key: "service/db".to_owned(),
+                revision: 3,
+            })
+        );
+        assert_eq!(
+            parse_repl_command("scan config/").unwrap(),
+            Some(ReplCommand::Scan {
+                prefix: "config/".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_repl_command("scan").unwrap(),
+            Some(ReplCommand::Scan {
+                prefix: String::new(),
+            })
+        );
+        assert_eq!(
+            parse_repl_command("compact 4").unwrap(),
+            Some(ReplCommand::Compact { revision: 4 })
+        );
+        assert_eq!(parse_repl_command("quit").unwrap(), Some(ReplCommand::Quit));
+        assert_eq!(parse_repl_command("exit").unwrap(), Some(ReplCommand::Quit));
+
+        assert!(parse_repl_command("put only-key").is_err());
+        assert!(parse_repl_command("cas lock badrev val").is_err());
+        assert!(parse_repl_command("get-at k notanumber").is_err());
+        assert!(parse_repl_command("compact").is_err());
+        assert!(parse_repl_command("unknowncmd").is_err());
+    }
+
+    #[test]
+    fn secret_key_file_roundtrip_and_rejects_bad_length() {
+        let path = std::env::temp_dir().join(format!(
+            "membermesh-cli-key-test-{}-{:?}.key",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(load_secret_key(&path).unwrap().is_none());
+
+        let key = SecretKey::from_bytes(&[0x5Au8; 32]);
+        save_secret_key(&path, &key).expect("save secret key");
+        let loaded = load_secret_key(&path)
+            .expect("load secret key")
+            .expect("present key");
+        assert_eq!(loaded.to_bytes(), key.to_bytes());
+
+        std::fs::write(&path, [1u8; 12]).expect("write bad key");
+        assert!(load_secret_key(&path).is_err());
+
+        let _ = std::fs::remove_file(&path);
     }
 }

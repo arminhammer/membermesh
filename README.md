@@ -1,32 +1,47 @@
 # membermesh
 
-Peer-to-peer cluster membership, deterministic join ordering, and advisory leader election built on [`iroh`](https://crates.io/crates/iroh) and [`iroh-gossip`](https://crates.io/crates/iroh-gossip), inspired by HashiCorp's `memberlist` (SWIM + Lifeguard + Push/Pull anti-entropy).
+Peer-to-peer cluster membership, deterministic join ordering, and **Viewstamped Replication Revisited (VSR)** strong consensus built natively on [`iroh`](https://crates.io/crates/iroh) and [`iroh-gossip`](https://crates.io/crates/iroh-gossip).
+
+## Workspace Crates
+
+| Crate | Purpose |
+|---|---|
+| [`membermesh`](crates/membermesh) | SWIM + Lifeguard + CRDT peer-to-peer membership, advisory leader election, cryptographic admission, LAN multicast auto-discovery, and `membermesh::core` Sans-I/O engine |
+| [`membermesh-vsr`](crates/membermesh-vsr) | Viewstamped Replication Revisited (VSR) consensus, monotonic fencing tokens, durable `FileWalStorage`, streaming snapshots, embedded `redb` MVCC replicated KV store (`RedbKvStateMachine`, `VsrKvStore`), and SWIM Autopilot |
+| [`membermesh-cli`](crates/membermesh-cli) | Interactive demo CLI with SWIM cluster mode (`start`) and persistent replicated VSR + `redb` MVCC KV shell (`vsr`) |
+| [`membermesh-testkit`](crates/membermesh-testkit) | Offline `LocalIrohCluster` + `PartitionMatrix`, virtual-clock `SimCluster`, `iroh-gossip` co-simulation, and `TraceRecorder` invariant checker |
 
 ## Core Guarantees
 
-- **Dynamic Membership**: Peers join and leave dynamically via `iroh-gossip` dissemination plus direct QUIC `/membermesh/1` failure detection and anti-entropy sync.
-- **Deterministic Ordering & Age**: Active members are sorted by immutable Lamport `(join_seq, peer_id)` rather than wall clocks, alongside informational `joined_at_unix_ms` and local monotonic `observed_alive_for`.
-- **Advisory Leader Election**: Every converged node agrees on the oldest active (`Alive | Suspect`) member via `leader()`, with optional quorum gating via `leader_with_quorum(min_alive)`.
-- **Cryptographic Claim Integrity & Pluggable Admission**: Self-claims and indirect alerts are Ed25519-signed and verified against each peer's key (`EndpointId`), with `OpenAdmission`, `AllowListAdmission`, and `SharedSecretAdmission`.
-- **Rejoin vs. Partition Refutation**: Ephemeral `SessionId` per startup lets partitioned nodes refute `Suspect`/`Dead` while keeping their `join_seq`, while restarts/rejoins obtain a fresh higher `join_seq`.
+- **Dynamic Membership (`membermesh`)**: Peers join and leave dynamically via `iroh-gossip` dissemination plus direct `/membermesh/1` QUIC failure detection and Push/Pull anti-entropy sync.
+- **Deterministic Ordering & Advisory Leader**: Active members sort by immutable Lamport `(join_seq, peer_id)` rather than wall clocks, with quorum-gated advisory leadership via `leader_with_quorum(min_alive)`.
+- **Cryptographic Claim Integrity & Pluggable Admission**: Self-claims and indirect alerts are Ed25519-signed against `EndpointId` with `OpenAdmission`, `AllowListAdmission`, and `SharedSecretAdmission`.
+- **Strong VSR Consensus (`membermesh-vsr`)**: Linearizable quorum writes, deterministic view changes, wiped-node recovery, monotonic `FencingToken(epoch, view, commit_op)`, `ReadIndex` / lease-backed reads, chunked/streaming `/membermesh/vsr/1` snapshot transfer, embedded `redb` MVCC KV state, and SWIM Autopilot single-step voter reconfiguration.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    Caller["Application Caller"] --> MeshAPI["MemberMesh / MemberMeshBuilder / EventStream"]
-    MeshAPI --> Actor["MeshActor Runtime (tokio + Semaphore RPCs)"]
-    Actor --> Engine["membermesh::core::Engine (Pure Sans-I/O SWIM + Lifeguard)"]
-    Engine --> CRDT["MembershipTable (Join-Semilattice CRDT)"]
-    Actor --> GossipBridge["GossipBridge (iroh-gossip Topic / PlumTree)"]
-    Actor --> Sync["ControlProtocol (/membermesh/1 QUIC RPC & Push/Pull Sync)"]
+    Caller["Application Caller"] --> MeshAPI["MemberMesh / EventStream"]
+    Caller --> VsrAPI["VsrRuntime / VsrKvStore / KvReadHandle"]
+    MeshAPI --> Actor["MeshActor Runtime (tokio)"]
+    Actor --> Engine["membermesh::core::Engine (Sans-I/O SWIM + Lifeguard + CRDT)"]
+    VsrAPI --> VsrRT["VsrRuntime Actor + SWIM Autopilot"]
+    VsrRT --> VsrEng["VsrEngine (Sans-I/O VSR + WAL + RedbKvStateMachine)"]
+    VsrRT --> Wal["FileWalStorage (MVW1 WAL + MVS1 Snapshots)"]
+    Actor --> GossipBridge["GossipBridge (iroh-gossip / PlumTree)"]
+    Actor --> Sync["ControlProtocol (/membermesh/1 QUIC)"]
+    VsrRT --> VsrProto["VsrProtocol (/membermesh/vsr/1 QUIC)"]
     GossipBridge --> Router["iroh Endpoint + Protocol Router"]
     Sync --> Router
+    VsrProto --> Router
 ```
+
+See [docs/vsr-architecture.md](docs/vsr-architecture.md) for details on AP vs. CP design boundaries, persist-before-send safety invariants, `redb` MVCC tables, streaming snapshots, and SWIM Autopilot.
 
 ## Quickstart (Library)
 
-### Standalone Cluster Node
+### Standalone SWIM Membership Node
 
 ```rust,no_run
 use std::sync::Arc;
@@ -53,15 +68,14 @@ node.shutdown().await;
 # }
 ```
 
-### Composable Router Attachment
+### Composable Router Attachment (`MemberMesh` + Custom Protocols)
 
-Apps already managing an `iroh::Endpoint` and `Router` can attach `membermesh` alongside custom ALPN handlers using `MemberMesh::prepare_attach`:
+Apps managing their own `iroh::Endpoint` and `Router` can multiplex `iroh_gossip::ALPN`, `SYNC_ALPN` (`/membermesh/1`), and `VSR_ALPN` (`/membermesh/vsr/1`) on one `Router`:
 
 ```rust,no_run
 # use iroh::{Endpoint, protocol::Router};
 # use iroh_gossip::{Gossip, TopicId};
-# use membermesh::{MemberMesh, SYNC_ALPN};
-# use membermesh::{MemberMetadata, ProtocolConfig};
+# use membermesh::{MemberMesh, MemberMetadata, ProtocolConfig, SYNC_ALPN};
 # async fn attach_example(endpoint: Endpoint, topic: TopicId) -> Result<(), membermesh::MemberMeshError> {
 let gossip = Gossip::builder().spawn(endpoint.clone());
 let (prepared, control) = MemberMesh::prepare_attach(
@@ -83,25 +97,23 @@ let mesh = prepared.start(vec![]).await?;
 # }
 ```
 
-## CLI Demo (2-Terminal Cluster)
+### Strong Consensus & Replicated MVCC KV (`membermesh-vsr`)
 
-### Option 1: Explicit Ticket Bootstrap (Default)
-
-Terminal 1 (founder):
+Run the two included offline 3-node `iroh` examples directly from the workspace:
 
 ```bash
-cargo run -p membermesh-cli -- start --topic demo --no-relay
+# 3-node persistent FileWalStorage + RedbKvStateMachine MVCC cluster (Put, CAS, Batch, Forward, ReadIndex, Compact)
+cargo run -p membermesh-vsr --example vsr_redb_kv_cluster --locked
+
+# 1-voter founder + 2 SWIM joining spares auto-promoted by Autopilot + signed leader discovery
+cargo run -p membermesh-vsr --example vsr_swim_autopilot --locked
 ```
 
-Copy the printed `--bootstrap <HEX_TICKET>` into Terminal 2:
+## CLI Demos
 
-```bash
-cargo run -p membermesh-cli -- start --topic demo --no-relay --bootstrap <HEX_TICKET>
-```
+### 1. SWIM Cluster Membership Demo (`start`)
 
-### Option 2: Local Test with Auto-Discovery (`--auto-discover`)
-
-Run a zero-ticket local cluster across two (or more) terminals on the same machine or LAN using UDP multicast discovery (`239.255.42.99:5354`):
+Run a zero-ticket LAN cluster across terminals using UDP multicast discovery (`239.255.42.99:5354`) or explicit `--bootstrap` tickets:
 
 Terminal 1:
 
@@ -109,27 +121,56 @@ Terminal 1:
 cargo run -p membermesh-cli -- start --topic demo --no-relay --auto-discover --metadata node-a
 ```
 
-Terminal 2 (no `--bootstrap` ticket needed):
+Terminal 2:
 
 ```bash
 cargo run -p membermesh-cli -- start --topic demo --no-relay --auto-discover --metadata node-b
 ```
 
-You should see `Discovery: enabled (UDP multicast 239.255.42.99:5354)` at startup, followed within a few seconds by both terminals converging on a 2-node membership table with a shared `LEADER`.
+* **Explicit tickets**: Omit `--auto-discover` and copy the printed `--bootstrap <HEX_TICKET>` from Terminal 1 into Terminal 2.
+* **Admission enforcement**: Add `--secret my-cluster-secret` to both commands to enforce `SharedSecretAdmission`.
+* **Failover**: Press `Ctrl+C` in the `LEADER` terminal to observe graceful leave and promotion.
 
-* **Observe failover**: Press `Ctrl+C` in the `LEADER` terminal to trigger a graceful leave and watch the remaining node promote itself.
-* **Verify admission enforcement**: Add `--secret my-cluster-secret` to both commands; a third terminal without `--secret` (or with a mismatched secret) will be ignored even if it shares the same `--topic`.
-* **Hybrid mode**: Combine `--auto-discover` with `--bootstrap <HEX_TICKET>` to discover LAN peers automatically while still dialing remote/explicit peers by ticket.
-* **Verbose discovery logs**: Prefix the command with `RUST_LOG=membermesh=debug` to inspect multicast interface fallback and beacon send/receive activity.
+### 2. Persistent Replicated VSR + `redb` MVCC KV Demo (`vsr`)
 
-Use `--secret <passphrase>` on both nodes to enforce `SharedSecretAdmission`, or omit `--no-relay` for cross-NAT peers over `iroh` relays. Press `Ctrl+C` on the leader to observe deterministic leadership handoff.
+Start a 3-node SWIM + VSR + `redb` cluster with Autopilot auto-promotion and an interactive KV shell:
+
+Terminal 1 (1-voter founder):
+
+```bash
+cargo run -p membermesh-cli -- vsr --topic kv-demo --data-dir /tmp/vsr-node0 --founder --no-relay --auto-discover
+```
+
+Terminal 2 & Terminal 3 (joining spares promoted automatically into a 3-voter quorum):
+
+```bash
+cargo run -p membermesh-cli -- vsr --topic kv-demo --data-dir /tmp/vsr-node1 --no-relay --auto-discover
+cargo run -p membermesh-cli -- vsr --topic kv-demo --data-dir /tmp/vsr-node2 --no-relay --auto-discover
+```
+
+Inside any node's `vsr>` prompt (even a non-primary follower, which forwards writes over `/membermesh/vsr/1`):
+
+```text
+vsr> status
+vsr> put service/db 10.0.0.1:5432
+vsr> put service/db 10.0.0.2:5432
+vsr> get service/db
+vsr> get-at service/db 1
+vsr> cas lock/leader none worker-alpha
+vsr> scan service/
+vsr> compact 1
+```
+
+Stop and restart any node with the same `--data-dir` to resume cleanly from its persisted `node.key`, `wal/`, and `state.redb`.
 
 ## Observability (OpenTelemetry Metrics & Tracing)
 
-The default `otel` feature instruments `membermesh` with OpenTelemetry metrics (`opentelemetry` `0.33`) and structured `tracing` spans (`membermesh.actor.*`, `membermesh.rpc.*`, `membermesh.engine.*`) compatible with `tracing-opentelemetry`.
+OpenTelemetry (`opentelemetry` `0.33`) metrics and structured `tracing` spans (`membermesh.actor.*`, `membermesh.rpc.*`, `membermesh.engine.*`, `membermesh.vsr.*`) are built directly into both `membermesh` and `membermesh-vsr` (meter name `"membermesh"`). Pass a custom `opentelemetry::metrics::Meter` via `MemberMesh::builder(topic).meter(meter)`, `PreparedMemberMesh::with_meter(meter)`, or `PreparedVsrRuntime::with_meter(meter)` (or configure a global `opentelemetry::global::set_meter_provider`).
+
+### `membermesh` Metrics
 
 | Metric | Type | Attributes |
-|--------|------|------------|
+|---|---|---|
 | `membermesh.members.active`, `.alive`, `.suspect` | `Gauge<u64>` | `topic` |
 | `membermesh.cluster.epoch`, `.lha.score`, `.is_leader` | `Gauge<u64>` | `topic` |
 | `membermesh.events.total` | `Counter<u64>` | `topic`, `event` |
@@ -140,24 +181,42 @@ The default `otel` feature instruments `membermesh` with OpenTelemetry metrics (
 | `membermesh.rpc.received.total` | `Counter<u64>` | `method` |
 | `membermesh.admission.checks.total` | `Counter<u64>` | `topic`, `outcome` |
 
-Pass a custom `opentelemetry::metrics::Meter` via `MemberMesh::builder(topic).meter(meter)` or `PreparedMemberMesh::with_meter(meter)` (or set a global `opentelemetry::global::set_meter_provider`), and disable default features (`default-features = false`) to compile `membermesh` without OpenTelemetry dependencies.
+### `membermesh-vsr` Metrics
+
+| Metric | Type | Attributes |
+|---|---|---|
+| `membermesh.vsr.epoch`, `.view`, `.commit_op`, `.snapshot_op` | `Gauge<u64>` | `group` |
+| `membermesh.vsr.is_primary`, `.voters` | `Gauge<u64>` | `group` |
+| `membermesh.vsr.commits.total`, `.view_changes.total`, `.recoveries.total`, `.compactions.total` | `Counter<u64>` | `group` |
+| `membermesh.vsr.rpc.sent.total` | `Counter<u64>` | `group`, `kind`, `outcome` |
+| `membermesh.vsr.rpc.received.total` | `Counter<u64>` | `group`, `kind` |
+| `membermesh.vsr.commit.duration`, `.persist.duration` | `Histogram<f64>` | `group` |
+| `membermesh.vsr.snapshot.transfers.total`, `.bytes.total` | `Counter<u64>` | `group`, `direction`, `outcome` |
+| `membermesh.vsr.snapshot.transfer.duration` | `Histogram<f64>` | `group`, `direction`, `outcome` |
 
 ## Verification & Testing
 
-- **Standard suite** (unit tests, `proptest` fuzzing, `stateright` model checks, offline `iroh` + `iroh-gossip` BDD scenarios, live trace invariant checker, doc tests):
+- **Full workspace suite** (unit tests, `proptest` fuzzing, `stateright` model checks across SWIM & VSR, deterministic simulation `dst_vsr`, live offline `iroh` + `redb` BDD scenarios, doc tests):
   ```bash
   cargo test --workspace --locked
   ```
-- **LAN auto-discovery tests** (beacon codec unit tests + Cucumber BDD scenarios for auto-discovery, topic isolation, ticket coexistence, and admission rejection):
+- **Targeted `membermesh-vsr` checks**:
+  ```bash
+  cargo test -p membermesh-vsr --test model_check_vsr --locked
+  cargo test -p membermesh-vsr --test dst_vsr --locked
+  cargo test -p membermesh-vsr --test features --locked
+  ```
+- **LAN auto-discovery tests**:
   ```bash
   cargo test -p membermesh --lib discovery --locked
   cargo test -p membermesh --test features --locked
   ```
-- **Long-horizon soak & scale BDD suite** (20-node virtual churn/partition storm + 8-node live rolling restart):
+- **Long-horizon soak & scale BDD suite**:
   ```bash
   BDD_SLOW=1 cargo test -p membermesh --test features --locked
+  BDD_SLOW=1 cargo test -p membermesh-vsr --test features --locked
   ```
-- **Full quality gate**:
+- **Workspace quality gate**:
   ```bash
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -171,4 +230,5 @@ Pass a custom `opentelemetry::metrics::Meter` via `MemberMesh::builder(topic).me
 
 ## Pain Points & Protocol Notes
 
-See [docs/pain-points.md](docs/pain-points.md) for documented `iroh`/`iroh-gossip` integration edge cases (PlumTree 90s content deduplication, 4096-byte broadcast limits, non-transitive `Gossip::join_peers`, `EndpointAddr` hints, and `Stateright`-verified `Alive | Suspect` leadership stability).
+- [docs/vsr-architecture.md](docs/vsr-architecture.md) — `membermesh-vsr` consensus, WAL, streaming snapshots, `redb` MVCC schema, and Autopilot architecture.
+- [docs/pain-points.md](docs/pain-points.md) — Documented `iroh`, `iroh-gossip`, VSR durability, streaming snapshot, and `redb` integration edge cases and mitigations.

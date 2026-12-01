@@ -1,6 +1,22 @@
 #![deny(missing_docs)]
-//! Pure Sans-I/O Viewstamped Replication Revisited (VSR) consensus, deterministic simulation,
-//! and monotonic fencing tokens for `membermesh`.
+//! Pure Sans-I/O Viewstamped Replication Revisited (VSR) consensus, durable WAL/snapshot
+//! persistence, embedded `redb` MVCC storage, and monotonic fencing tokens for `membermesh`.
+//!
+//! # Key Components
+//!
+//! - **Sans-I/O Consensus**: [`VsrEngine`] drives replication, view changes, wiped-node quorum
+//!   recovery, single-step epoch reconfiguration, linearizable `ReadIndex` / lease reads, and
+//!   monotonic [`FencingToken`] issuance behind a pluggable [`StateMachine`].
+//! - **Async `iroh` Runtime**: [`VsrRuntime`] and [`VsrProtocol`] multiplex `/membermesh/vsr/1`
+//!   RPCs and streaming snapshot transfers onto any `iroh` `Router`, backed by
+//!   [`FileWalStorage`].
+//! - **Embedded `redb` MVCC KV**: [`RedbKvStateMachine`] provides ACID versioned state with
+//!   lock-free [`KvReadHandle`] snapshots and ergonomic [`VsrKvStore`] read/write/CAS/batch calls.
+//! - **SWIM Autopilot & Discovery**: [`AutopilotConfig`] automates single-step voter promotion
+//!   and demotion from [`membermesh`] health observations, while [`discover_vsr_leader`] queries
+//!   signed leader announcements from SWIM metadata.
+//! - **Deterministic Simulation**: [`VsrSimCluster`] verifies multi-node fault, partition, and
+//!   snapshot catch-up scenarios under deterministic virtual time.
 //!
 //! # Example
 //!
