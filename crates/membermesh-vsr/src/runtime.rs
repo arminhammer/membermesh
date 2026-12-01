@@ -217,7 +217,10 @@ enum InternalVsrMsg<O> {
 
 enum StorageOp {
     Persist(Box<PersistRequest>),
-    Compact(Box<SnapshotRecord>),
+    Compact {
+        snap: Box<SnapshotRecord>,
+        done: Option<oneshot::Sender<Result<Option<OpNumber>, VsrError>>>,
+    },
 }
 
 #[derive(Debug)]
@@ -288,7 +291,6 @@ pub struct PreparedVsrRuntime<S: StateMachine> {
     handler_slot: Arc<OnceLock<Arc<dyn VsrRpcHandler>>>,
     metrics: VsrMetrics,
     mesh: Option<MemberMesh>,
-    #[cfg(feature = "otel")]
     meter: Option<opentelemetry::metrics::Meter>,
 }
 
@@ -310,7 +312,6 @@ impl<S: StateMachine> PreparedVsrRuntime<S> {
     }
 
     /// Attaches a custom OpenTelemetry [`opentelemetry::metrics::Meter`] to this VSR runtime.
-    #[cfg(feature = "otel")]
     #[must_use]
     pub fn with_meter(mut self, meter: opentelemetry::metrics::Meter) -> Self {
         self.meter = Some(meter);
@@ -319,7 +320,6 @@ impl<S: StateMachine> PreparedVsrRuntime<S> {
 
     /// Spawns the sequential WAL worker and VSR consensus actor task, returning a live [`VsrRuntime`].
     pub fn start(self) -> VsrRuntime<S> {
-        #[cfg(feature = "otel")]
         self.metrics
             .init_with_optional_meter(self.meter.as_ref(), self.config.group_id);
 
@@ -437,7 +437,6 @@ impl<S: StateMachine> VsrRuntime<S> {
             handler_slot,
             metrics,
             mesh: None,
-            #[cfg(feature = "otel")]
             meter: None,
         };
         Ok((prepared, proto))
@@ -760,7 +759,7 @@ async fn run_storage_worker<O: Send + 'static>(
                     break;
                 }
             }
-            StorageOp::Compact(snap) => {
+            StorageOp::Compact { snap, done } => {
                 let snapshot_op = snap.snapshot_op;
                 let span = debug_span!("membermesh.vsr.persist", compact_op = snapshot_op.0);
                 let storage_ref = Arc::clone(&storage);
@@ -772,13 +771,23 @@ async fn run_storage_worker<O: Send + 'static>(
                 })
                 .instrument(span)
                 .await;
-                match res {
+                let outcome = match res {
                     Ok(Ok(())) => {
                         metrics.record_compaction();
                         let _ = events_tx.send(VsrEvent::Compacted { snapshot_op });
+                        Ok(Some(snapshot_op))
                     }
-                    Ok(Err(err)) => debug!("vsr compaction save failed: {err}"),
-                    Err(err) => debug!("vsr compaction task panicked: {err}"),
+                    Ok(Err(err)) => {
+                        debug!("vsr compaction save failed: {err}");
+                        Err(VsrError::Storage(err))
+                    }
+                    Err(err) => {
+                        debug!("vsr compaction task panicked: {err}");
+                        Err(VsrError::Storage(err.to_string()))
+                    }
+                };
+                if let Some(tx) = done {
+                    let _ = tx.send(outcome);
                 }
             }
         }
@@ -907,7 +916,9 @@ impl<S: StateMachine> ActorCtx<S> {
                     let _ = self.storage_tx.send(StorageOp::Persist(req));
                 }
                 VsrAction::Compact(snap) => {
-                    let _ = self.storage_tx.send(StorageOp::Compact(snap));
+                    let _ = self
+                        .storage_tx
+                        .send(StorageOp::Compact { snap, done: None });
                 }
                 VsrAction::Committed {
                     op,
@@ -1110,10 +1121,16 @@ impl<S: StateMachine> ActorCtx<S> {
             }
             RuntimeCmd::Compact { reply } => {
                 if let Some(snap) = self.engine.compact_now() {
-                    let op = snap.snapshot_op;
-                    let _ = self.storage_tx.send(StorageOp::Compact(Box::new(snap)));
                     self.record_metrics();
-                    let _ = reply.send(Ok(Some(op)));
+                    if let Err(mpsc::error::SendError(StorageOp::Compact {
+                        done: Some(reply),
+                        ..
+                    })) = self.storage_tx.send(StorageOp::Compact {
+                        snap: Box::new(snap),
+                        done: Some(reply),
+                    }) {
+                        let _ = reply.send(Err(VsrError::Closed));
+                    }
                 } else {
                     let _ = reply.send(Ok(None));
                 }

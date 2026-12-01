@@ -27,7 +27,6 @@ fn enabled(var: &str) -> bool {
 
 fn skipped(tags: &[String]) -> bool {
     has_tag(tags, "todo")
-        || (has_tag(tags, "iroh") && !cfg!(feature = "iroh"))
         || (has_tag(tags, "slow") && !enabled("BDD_SLOW"))
         || (has_tag(tags, "network") && !enabled("BDD_NETWORK"))
 }

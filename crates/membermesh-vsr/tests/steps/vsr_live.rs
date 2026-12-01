@@ -681,7 +681,6 @@ async fn run_isolated_otel_vsr_cluster(world: &mut VsrWorld) {
 
                 let compacted = runtimes["r0"].compact_now().await.expect("compact_now");
                 assert_eq!(compacted, Some(OpNumber(3)));
-                tokio::time::sleep(Duration::from_millis(80)).await;
 
                 for (_, r) in runtimes {
                     r.shutdown().await;

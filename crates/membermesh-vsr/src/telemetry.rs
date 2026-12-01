@@ -1,8 +1,11 @@
 //! OpenTelemetry metric descriptors and internal instrumentation helpers for `membermesh-vsr`.
 
-#[cfg(feature = "otel")]
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use opentelemetry::{KeyValue, metrics::Meter};
 
 /// OpenTelemetry meter name shared across `membermesh` crates.
 pub const METER_NAME: &str = "membermesh";
@@ -36,20 +39,16 @@ pub const METRIC_VSR_COMMIT_DURATION_SECS: &str = "membermesh.vsr.commit.duratio
 /// Histogram tracking durable WAL/snapshot persistence duration in seconds.
 pub const METRIC_VSR_PERSIST_DURATION_SECS: &str = "membermesh.vsr.persist.duration";
 
-#[cfg(feature = "otel")]
 fn format_group_short(group_id: crate::GroupId) -> String {
     let [b0, b1, b2, b3, ..] = *group_id.as_bytes();
     format!("{b0:02x}{b1:02x}{b2:02x}{b3:02x}")
 }
 
-#[cfg_attr(not(feature = "iroh"), allow(dead_code))]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VsrMetrics {
-    #[cfg(feature = "otel")]
     cell: Arc<OnceLock<Option<VsrOtelInstruments>>>,
 }
 
-#[cfg(feature = "otel")]
 #[derive(Clone, Debug)]
 struct VsrOtelInstruments {
     group_label: String,
@@ -69,9 +68,8 @@ struct VsrOtelInstruments {
     persist_duration_secs: opentelemetry::metrics::Histogram<f64>,
 }
 
-#[cfg(feature = "otel")]
 impl VsrOtelInstruments {
-    fn new(meter: &opentelemetry::metrics::Meter, group_label: String) -> Self {
+    fn new(meter: &Meter, group_label: String) -> Self {
         Self {
             group_label,
             epoch: meter
@@ -136,18 +134,12 @@ impl VsrOtelInstruments {
     }
 }
 
-#[cfg_attr(not(feature = "iroh"), allow(dead_code))]
 impl VsrMetrics {
     pub(crate) fn lazy() -> Self {
         Self::default()
     }
 
-    #[cfg(feature = "otel")]
-    pub(crate) fn init_with_optional_meter(
-        &self,
-        meter: Option<&opentelemetry::metrics::Meter>,
-        group_id: crate::GroupId,
-    ) {
+    pub(crate) fn init_with_optional_meter(&self, meter: Option<&Meter>, group_id: crate::GroupId) {
         let fallback;
         let active_meter = if let Some(m) = meter {
             m
@@ -161,7 +153,6 @@ impl VsrMetrics {
         )));
     }
 
-    #[cfg(feature = "otel")]
     fn instruments(&self) -> Option<&VsrOtelInstruments> {
         self.cell.get().and_then(Option::as_ref)
     }
@@ -175,10 +166,7 @@ impl VsrMetrics {
         is_primary: bool,
         voters: usize,
     ) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
-            use opentelemetry::KeyValue;
-
             let attrs = [KeyValue::new("group", inst.group_label.clone())];
             inst.epoch.record(epoch, &attrs);
             inst.view.record(view, &attrs);
@@ -188,80 +176,50 @@ impl VsrMetrics {
             inst.voters
                 .record(u64::try_from(voters).unwrap_or(u64::MAX), &attrs);
         }
-        #[cfg(not(feature = "otel"))]
-        {
-            let _ = (epoch, view, commit_op, snapshot_op, is_primary, voters);
-        }
     }
 
     pub(crate) fn record_commit(&self, dur: Option<Duration>) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
-            use opentelemetry::KeyValue;
-
             let attrs = [KeyValue::new("group", inst.group_label.clone())];
             inst.commits_total.add(1, &attrs);
             if let Some(d) = dur {
                 inst.commit_duration_secs.record(d.as_secs_f64(), &attrs);
             }
         }
-        #[cfg(not(feature = "otel"))]
-        {
-            let _ = dur;
-        }
     }
 
     pub(crate) fn record_view_change(&self) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
-            use opentelemetry::KeyValue;
-
             inst.view_changes_total
                 .add(1, &[KeyValue::new("group", inst.group_label.clone())]);
         }
     }
 
     pub(crate) fn record_recovery(&self) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
-            use opentelemetry::KeyValue;
-
             inst.recoveries_total
                 .add(1, &[KeyValue::new("group", inst.group_label.clone())]);
         }
     }
 
     pub(crate) fn record_compaction(&self) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
-            use opentelemetry::KeyValue;
-
             inst.compactions_total
                 .add(1, &[KeyValue::new("group", inst.group_label.clone())]);
         }
     }
 
     pub(crate) fn record_persist(&self, dur: Duration) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
-            use opentelemetry::KeyValue;
-
             inst.persist_duration_secs.record(
                 dur.as_secs_f64(),
                 &[KeyValue::new("group", inst.group_label.clone())],
             );
         }
-        #[cfg(not(feature = "otel"))]
-        {
-            let _ = dur;
-        }
     }
 
     pub(crate) fn record_rpc_sent(&self, kind: &'static str, outcome: &'static str) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
-            use opentelemetry::KeyValue;
-
             inst.rpc_sent_total.add(
                 1,
                 &[
@@ -271,17 +229,10 @@ impl VsrMetrics {
                 ],
             );
         }
-        #[cfg(not(feature = "otel"))]
-        {
-            let _ = (kind, outcome);
-        }
     }
 
     pub(crate) fn record_rpc_received(&self, kind: &'static str) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
-            use opentelemetry::KeyValue;
-
             inst.rpc_received_total.add(
                 1,
                 &[
@@ -289,10 +240,6 @@ impl VsrMetrics {
                     KeyValue::new("kind", kind),
                 ],
             );
-        }
-        #[cfg(not(feature = "otel"))]
-        {
-            let _ = kind;
         }
     }
 }
