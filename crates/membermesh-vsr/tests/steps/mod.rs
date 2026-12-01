@@ -7,6 +7,9 @@
 )]
 
 mod storage_recovery;
+mod vsr_live;
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use cucumber::{World, given, then, when};
 use membermesh_core::{ClaimSigner as _, PeerId};
@@ -33,6 +36,17 @@ pub struct VsrWorld {
     pub wal_dir: Option<storage_recovery::BddTempDir>,
     pub wal_storage: Option<FileWalStorage>,
     pub reloaded_state: Option<PersistedState>,
+    pub live_cluster: Option<membermesh_testkit::cluster::LocalIrohCluster>,
+    pub meshes: BTreeMap<String, membermesh::MemberMesh>,
+    pub vsr_runtimes: BTreeMap<String, membermesh_vsr::VsrRuntime<LeaderOnlyStateMachine>>,
+    pub live_dirs: Vec<vsr_live::LiveWalTempDir>,
+    pub live_group_id: Option<GroupId>,
+    pub live_initial_config: Option<ReplicaConfig>,
+    pub live_order: Vec<String>,
+    pub live_crashed: Vec<String>,
+    pub live_tokens: Vec<membermesh_vsr::FencingToken>,
+    pub captured_vsr_metric_names: BTreeSet<String>,
+    pub captured_span_names: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for VsrWorld {

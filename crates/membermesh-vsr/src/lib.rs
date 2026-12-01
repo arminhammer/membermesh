@@ -30,22 +30,35 @@
 //! );
 //! ```
 
+mod autopilot;
 mod engine;
 mod error;
+mod runtime;
 /// Deterministic virtual-clock simulator and safety invariant checker for VSR clusters.
 pub mod sim;
 mod state_machine;
 mod storage;
+pub mod telemetry;
+mod transport;
 mod types;
 mod wire;
 
+pub use autopilot::{
+    AutopilotConfig, compute_autopilot_step, decode_leader_announcement_metadata,
+    discover_vsr_leader, encode_leader_announcement_metadata,
+};
 pub use engine::{PersistRequest, VsrAction, VsrEngine, VsrInput};
 pub use error::VsrError;
+pub use runtime::{
+    PreparedVsrRuntime, VsrCommitResult, VsrEvent, VsrForwardedCommit, VsrRuntime,
+    VsrRuntimeConfig, VsrStatusSnapshot,
+};
 pub use sim::{VsrFaultProfile, VsrSimCluster};
 pub use state_machine::{LeaderOnlyStateMachine, StateMachine};
 pub use storage::{
     FileWalStorage, MemoryStorage, PersistedState, SnapshotRecord, VsrStorage, WalLoadMode,
 };
+pub use transport::{VSR_ALPN, VsrProtocol, VsrTransportClient};
 pub use types::{
     ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, EpochNumber, FencingToken, GroupId, LogEntry,
     LogOperation, OpNumber, PersistId, ReplicaConfig, ReplicaStatus, RequestId, ViewNumber,
