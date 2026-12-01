@@ -221,6 +221,7 @@ impl VsrModel {
                 | VsrAction::AnnounceLeader(_)
                 | VsrAction::ScheduleWakeup(_)
                 | VsrAction::Compact(_)
+                | VsrAction::SnapshotNeeded { .. }
                 | VsrAction::Recovered { .. } => {}
             }
         }

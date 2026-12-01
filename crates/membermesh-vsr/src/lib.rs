@@ -36,6 +36,7 @@ mod error;
 mod runtime;
 /// Deterministic virtual-clock simulator and safety invariant checker for VSR clusters.
 pub mod sim;
+mod snapshot;
 mod state_machine;
 mod storage;
 pub mod telemetry;
@@ -60,12 +61,14 @@ pub use storage::{
 };
 pub use transport::{VSR_ALPN, VsrProtocol, VsrTransportClient};
 pub use types::{
-    ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, EpochNumber, FencingToken, GroupId, LogEntry,
-    LogOperation, OpNumber, PersistId, ReplicaConfig, ReplicaStatus, RequestId, ViewNumber,
-    VsrConfig,
+    ClientId, DEFAULT_INLINE_SNAPSHOT_THRESHOLD_BYTES, DEFAULT_MAX_SNAPSHOT_BYTES,
+    DEFAULT_MAX_VSR_FRAME_BYTES, DEFAULT_SNAPSHOT_CHUNK_BYTES, EpochNumber, FencingToken, GroupId,
+    LogEntry, LogOperation, OpNumber, PersistId, ReplicaConfig, ReplicaStatus, RequestId,
+    SnapshotDescriptor, ViewNumber, VsrConfig,
 };
 pub use wire::{
-    DoViewChangeMsg, Ed25519Signer, Ed25519Verifier, EpochTransitionMsg, LeaderAnnouncement,
-    NewStateMsg, PrepareMsg, RecoveryPrimaryState, RecoveryResponseMsg, SignedLeaderAnnouncement,
-    SignedVsrEnvelope, StartViewMsg, VSR_WIRE_VERSION, VsrMessage,
+    DoViewChangeMsg, Ed25519Signer, Ed25519Verifier, EpochTransitionMsg, GetSnapshotChunkMsg,
+    LeaderAnnouncement, NewStateMsg, PrepareMsg, RecoveryPrimaryState, RecoveryResponseMsg,
+    SignedLeaderAnnouncement, SignedVsrEnvelope, SnapshotChunkMsg, StartViewMsg, VSR_WIRE_VERSION,
+    VsrMessage,
 };

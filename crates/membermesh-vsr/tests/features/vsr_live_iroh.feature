@@ -25,3 +25,9 @@ Feature: Live iroh VSR consensus transport, SWIM Autopilot, and OpenTelemetry
     Given an isolated 3-node live iroh VSR cluster "r0,r1,r2" wired with an OpenTelemetry meter and tracer
     When the live OpenTelemetry VSR cluster commits 3 writes and compacts a snapshot
     Then the OpenTelemetry reader captures VSR metrics and tracing spans
+
+  @implemented
+  Scenario: Live iroh VSR cluster streams a large snapshot exceeding max_frame_bytes and exports snapshot OTel telemetry
+    Given an isolated 3-node live blob iroh VSR cluster "r0,r1,r2" wired with FileWalStorage and OpenTelemetry
+    When live VSR node "r2" is partitioned, primary "r0" commits 600 KiB across 4 ops, compacts, heals, and commits a tail op
+    Then live node "r2" converges via QUIC snapshot streaming and captures snapshot OTel telemetry

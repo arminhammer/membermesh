@@ -2,7 +2,10 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use membermesh::core::{ClaimSigner, ClaimVerifier, CoreError, PeerId};
 use serde::{Deserialize, Serialize};
 
-use crate::{EpochNumber, GroupId, LogEntry, OpNumber, ReplicaConfig, ViewNumber, VsrError};
+use crate::{
+    EpochNumber, GroupId, LogEntry, OpNumber, ReplicaConfig, SnapshotDescriptor, ViewNumber,
+    VsrError,
+};
 
 /// Wire format version for VSR protocol frames and announcements.
 pub const VSR_WIRE_VERSION: u8 = 1;
@@ -110,8 +113,10 @@ pub struct DoViewChangeMsg {
     pub commit_op: OpNumber,
     /// Highest compacted operation included in `snapshot` (`0` if uncompacted).
     pub snapshot_op: OpNumber,
-    /// Optional serialized [`crate::StateMachine`] snapshot when `snapshot_op > 0`.
+    /// Optional serialized [`crate::StateMachine`] snapshot when inline transfer applies.
     pub snapshot: Option<Vec<u8>>,
+    /// Content-addressed metadata for chunked/streaming snapshot transfer when `snapshot_op > 0`.
+    pub snapshot_descriptor: Option<SnapshotDescriptor>,
     /// Log entries held by `replica` strictly after `snapshot_op`.
     pub entries: Vec<LogEntry>,
     /// Originating replica identity.
@@ -131,8 +136,10 @@ pub struct StartViewMsg {
     pub commit_op: OpNumber,
     /// Highest compacted operation included in `snapshot` (`0` if uncompacted).
     pub snapshot_op: OpNumber,
-    /// Optional serialized [`crate::StateMachine`] snapshot when `snapshot_op > 0`.
+    /// Optional serialized [`crate::StateMachine`] snapshot when inline transfer applies.
     pub snapshot: Option<Vec<u8>>,
+    /// Content-addressed metadata for chunked/streaming snapshot transfer when `snapshot_op > 0`.
+    pub snapshot_descriptor: Option<SnapshotDescriptor>,
     /// Authoritative log entries installed strictly after `snapshot_op`.
     pub entries: Vec<LogEntry>,
 }
@@ -146,10 +153,12 @@ pub struct NewStateMsg {
     pub view: ViewNumber,
     /// Highest committed operation on the primary.
     pub commit_op: OpNumber,
-    /// Snapshot horizon included in `snapshot` (`0` when only tail entries are sent).
+    /// Snapshot horizon included in `snapshot` or `snapshot_descriptor` (`0` when only tail entries are sent).
     pub snapshot_op: OpNumber,
-    /// Serialized [`crate::StateMachine`] snapshot when the requester fell behind `snapshot_op`.
+    /// Serialized [`crate::StateMachine`] snapshot when inline transfer applies.
     pub snapshot: Option<Vec<u8>>,
+    /// Content-addressed metadata when the snapshot exceeds inline frame thresholds.
+    pub snapshot_descriptor: Option<SnapshotDescriptor>,
     /// Contiguous suffix of log entries starting after `max(from_op, snapshot_op)`.
     pub entries: Vec<LogEntry>,
 }
@@ -165,8 +174,10 @@ pub struct RecoveryPrimaryState {
     pub commit_op: OpNumber,
     /// Snapshot horizon included in `snapshot`.
     pub snapshot_op: OpNumber,
-    /// Serialized deterministic [`crate::StateMachine`] snapshot at `snapshot_op`.
+    /// Serialized deterministic [`crate::StateMachine`] snapshot when inline transfer applies (empty if out-of-band).
     pub snapshot: Vec<u8>,
+    /// Content-addressed metadata for chunked/streaming snapshot transfer when `snapshot_op > 0`.
+    pub snapshot_descriptor: Option<SnapshotDescriptor>,
     /// Log entries strictly after `snapshot_op`.
     pub entries: Vec<LogEntry>,
 }
@@ -195,10 +206,44 @@ pub struct EpochTransitionMsg {
     pub new_config: ReplicaConfig,
     /// Committed operation number at the reconfiguration point.
     pub commit_op: OpNumber,
-    /// Serialized deterministic [`crate::StateMachine`] snapshot at `commit_op`.
+    /// Serialized deterministic [`crate::StateMachine`] snapshot at `commit_op` (empty if out-of-band).
     pub snapshot: Vec<u8>,
+    /// Content-addressed metadata for chunked/streaming snapshot transfer when non-inline.
+    pub snapshot_descriptor: Option<SnapshotDescriptor>,
     /// Committed log entries for auditability and replay in simulation/epoch catch-up.
     pub entries: Vec<LogEntry>,
+}
+
+/// Request for a single indexed chunk of a content-addressed snapshot.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct GetSnapshotChunkMsg {
+    /// Responder's configuration epoch.
+    pub epoch: EpochNumber,
+    /// Responder's view number.
+    pub view: ViewNumber,
+    /// Snapshot operation horizon being requested.
+    pub snapshot_op: OpNumber,
+    /// Content-addressed BLAKE3 hash identifying the snapshot payload.
+    pub blake3_hash: [u8; 32],
+    /// Zero-based chunk index to fetch.
+    pub chunk_index: u32,
+}
+
+/// Response carrying one verified chunk of a content-addressed snapshot.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SnapshotChunkMsg {
+    /// Sender's configuration epoch.
+    pub epoch: EpochNumber,
+    /// Sender's view number.
+    pub view: ViewNumber,
+    /// Descriptor of the full snapshot this chunk belongs to.
+    pub descriptor: SnapshotDescriptor,
+    /// Zero-based chunk index.
+    pub chunk_index: u32,
+    /// BLAKE3 digest of `data`.
+    pub chunk_blake3: [u8; 32],
+    /// Raw chunk payload bytes.
+    pub data: Vec<u8>,
 }
 
 /// All VSR protocol RPC payloads exchanged between replicas.
@@ -286,6 +331,10 @@ pub enum VsrMessage {
     },
     /// Quorum recovery confirmation (plus primary state snapshot) from a [`crate::ReplicaStatus::Normal`] replica.
     RecoveryResponse(Box<RecoveryResponseMsg>),
+    /// Indexed chunk request for a content-addressed snapshot that exceeded inline frame size.
+    GetSnapshotChunk(GetSnapshotChunkMsg),
+    /// Indexed snapshot chunk payload carrying per-chunk and full-snapshot integrity metadata.
+    SnapshotChunk(Box<SnapshotChunkMsg>),
 }
 
 #[derive(Serialize)]
@@ -702,5 +751,54 @@ mod tests {
             let _ = SignedVsrEnvelope::decode_and_verify(&garbage, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier);
             let _ = SignedLeaderAnnouncement::decode_and_verify(&garbage, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier);
         }
+    }
+
+    #[test]
+    fn snapshot_chunk_messages_roundtrip_and_verify() {
+        let alice = Ed25519Signer::from_seed([5u8; 32]);
+        let verifier = Ed25519Verifier;
+        let group = GroupId::from_label(b"snap-wire");
+        let payload = vec![0x42_u8; 700];
+        let desc = SnapshotDescriptor::from_bytes(OpNumber(9), EpochNumber(2), &payload, 512);
+
+        let get_msg = VsrMessage::GetSnapshotChunk(GetSnapshotChunkMsg {
+            epoch: EpochNumber(2),
+            view: ViewNumber(1),
+            snapshot_op: OpNumber(9),
+            blake3_hash: desc.blake3_hash,
+            chunk_index: 1,
+        });
+        let get_env = SignedVsrEnvelope::sign(group, get_msg, &alice).expect("sign get");
+        let get_bytes = get_env
+            .encode(DEFAULT_MAX_VSR_FRAME_BYTES)
+            .expect("encode get");
+        let decoded_get = SignedVsrEnvelope::decode_and_verify(
+            &get_bytes,
+            DEFAULT_MAX_VSR_FRAME_BYTES,
+            &verifier,
+        )
+        .expect("decode get");
+        assert_eq!(decoded_get, get_env);
+
+        let chunk_slice = payload.get(512..).expect("chunk slice").to_vec();
+        let chunk_msg = VsrMessage::SnapshotChunk(Box::new(SnapshotChunkMsg {
+            epoch: EpochNumber(2),
+            view: ViewNumber(1),
+            descriptor: desc,
+            chunk_index: 1,
+            chunk_blake3: *blake3::hash(&chunk_slice).as_bytes(),
+            data: chunk_slice,
+        }));
+        let chunk_env = SignedVsrEnvelope::sign(group, chunk_msg, &alice).expect("sign chunk");
+        let chunk_bytes = chunk_env
+            .encode(DEFAULT_MAX_VSR_FRAME_BYTES)
+            .expect("encode chunk");
+        let decoded_chunk = SignedVsrEnvelope::decode_and_verify(
+            &chunk_bytes,
+            DEFAULT_MAX_VSR_FRAME_BYTES,
+            &verifier,
+        )
+        .expect("decode chunk");
+        assert_eq!(decoded_chunk, chunk_env);
     }
 }

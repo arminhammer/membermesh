@@ -15,13 +15,14 @@ use tracing::{Instrument as _, debug, debug_span, info_span};
 use crate::{
     AutopilotConfig, ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, EpochNumber, FencingToken, GroupId,
     LeaderAnnouncement, OpNumber, PersistId, PersistRequest, ReplicaConfig, ReplicaStatus,
-    RequestId, SignedLeaderAnnouncement, SignedVsrEnvelope, SnapshotRecord, StateMachine,
-    ViewNumber, VsrAction, VsrEngine, VsrError, VsrInput, VsrStorage, compute_autopilot_step,
-    discover_vsr_leader, encode_leader_announcement_metadata,
+    RequestId, SignedLeaderAnnouncement, SignedVsrEnvelope, SnapshotDescriptor, SnapshotRecord,
+    StateMachine, ViewNumber, VsrAction, VsrEngine, VsrError, VsrInput, VsrStorage,
+    compute_autopilot_step, discover_vsr_leader, encode_leader_announcement_metadata,
+    snapshot::SnapshotAssembler,
     telemetry::VsrMetrics,
     transport::{
         ForwardProposeFuture, ForwardProposeReply, ForwardReadFuture, ForwardReadReply,
-        VsrProtocol, VsrRpcHandler, VsrTransportClient,
+        StreamSnapshotFuture, VsrProtocol, VsrRpcHandler, VsrTransportClient,
     },
 };
 
@@ -213,6 +214,16 @@ enum InternalVsrMsg<O> {
         members: Vec<MemberView>,
         ages: BTreeMap<PeerId, PeerAge>,
     },
+    ServeSnapshot {
+        from: PeerId,
+        group_id: GroupId,
+        blake3_hash: [u8; 32],
+        reply: oneshot::Sender<Option<(SnapshotDescriptor, Arc<[u8]>)>>,
+    },
+    SnapshotDownloaded {
+        descriptor: SnapshotDescriptor,
+        result: Result<Vec<u8>, VsrError>,
+    },
 }
 
 enum StorageOp {
@@ -278,6 +289,31 @@ impl<O: Send + Sync + std::fmt::Debug + 'static> VsrRpcHandler for ActorVsrHandl
             reply_rx
                 .await
                 .unwrap_or_else(|_| ForwardReadReply::Failed("vsr runtime closed".to_owned()))
+        })
+    }
+
+    fn on_stream_snapshot(
+        &self,
+        from: PeerId,
+        group_id: GroupId,
+        _snapshot_op: OpNumber,
+        blake3_hash: [u8; 32],
+    ) -> StreamSnapshotFuture {
+        let tx = self.tx.clone();
+        Box::pin(async move {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(InternalVsrMsg::ServeSnapshot {
+                    from,
+                    group_id,
+                    blake3_hash,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return None;
+            }
+            reply_rx.await.ok().flatten()
         })
     }
 }
@@ -351,8 +387,11 @@ impl<S: StateMachine> PreparedVsrRuntime<S> {
             storage_events,
         ));
 
+        let mut engine = self.engine;
+        engine.set_streaming_transport(true);
+
         let actor_handle = tokio::spawn(run_vsr_actor(VsrActorInit {
-            engine: self.engine,
+            engine,
             signer,
             local_id,
             config: self.config.clone(),
@@ -839,6 +878,7 @@ struct ActorCtx<S: StateMachine> {
     autopilot_inflight: bool,
     autopilot_reconfig_inflight: bool,
     published_initial_leader: bool,
+    active_snapshot_pull: Option<[u8; 32]>,
 }
 
 impl<S: StateMachine> ActorCtx<S> {
@@ -919,6 +959,9 @@ impl<S: StateMachine> ActorCtx<S> {
                     let _ = self
                         .storage_tx
                         .send(StorageOp::Compact { snap, done: None });
+                }
+                VsrAction::SnapshotNeeded { from, descriptor } => {
+                    self.spawn_snapshot_pull(from, descriptor);
                 }
                 VsrAction::Committed {
                     op,
@@ -1241,6 +1284,50 @@ impl<S: StateMachine> ActorCtx<S> {
             let _ = tx.send(InternalVsrMsg::AutopilotSample { members, ages });
         });
     }
+
+    fn spawn_snapshot_pull(&mut self, from: PeerId, descriptor: SnapshotDescriptor) {
+        if self.active_snapshot_pull == Some(descriptor.blake3_hash) {
+            return;
+        }
+        let max_snapshot_bytes = self.engine.vsr_config().max_snapshot_bytes;
+        let max_chunk_bytes = self.engine.vsr_config().snapshot_chunk_bytes;
+        let Ok(mut assembler) =
+            SnapshotAssembler::new(descriptor.clone(), max_snapshot_bytes, max_chunk_bytes)
+        else {
+            return;
+        };
+
+        self.active_snapshot_pull = Some(descriptor.blake3_hash);
+        let transport = self.transport.clone();
+        let group_id = self.config.group_id;
+        let actor_tx = self.actor_tx.clone();
+        tokio::spawn(async move {
+            let mut last_err: Option<VsrError> = None;
+            let mut completed = false;
+            for _attempt in 0..3_u8 {
+                match transport
+                    .pull_snapshot_stream_into(from, group_id, &mut assembler)
+                    .await
+                {
+                    Ok(()) => {
+                        completed = true;
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+            let result = if completed {
+                assembler.finish()
+            } else {
+                Err(last_err.unwrap_or_else(|| {
+                    VsrError::Transport("snapshot stream failed without details".to_owned())
+                }))
+            };
+            let _ = actor_tx.send(InternalVsrMsg::SnapshotDownloaded { descriptor, result });
+        });
+    }
 }
 
 async fn run_vsr_actor<S: StateMachine>(mut init: VsrActorInit<S>) {
@@ -1273,6 +1360,7 @@ async fn run_vsr_actor<S: StateMachine>(mut init: VsrActorInit<S>) {
         autopilot_inflight: false,
         autopilot_reconfig_inflight: false,
         published_initial_leader: false,
+        active_snapshot_pull: None,
     };
     ctx.record_metrics();
     ctx.maybe_publish_initial_leader();
@@ -1304,6 +1392,34 @@ async fn run_vsr_actor<S: StateMachine>(mut init: VsrActorInit<S>) {
                     }
                     InternalVsrMsg::AutopilotSample { members, ages } => {
                         ctx.handle_autopilot_sample(&members, &ages);
+                    }
+                    InternalVsrMsg::ServeSnapshot {
+                        from,
+                        group_id,
+                        blake3_hash,
+                        reply,
+                    } => {
+                        let res = if group_id == ctx.config.group_id
+                            && ctx.engine.config().contains(from)
+                        {
+                            ctx.engine.cached_snapshot(&blake3_hash)
+                        } else {
+                            None
+                        };
+                        let _ = reply.send(res);
+                    }
+                    InternalVsrMsg::SnapshotDownloaded { descriptor, result } => {
+                        if ctx.active_snapshot_pull == Some(descriptor.blake3_hash) {
+                            ctx.active_snapshot_pull = None;
+                        }
+                        match result {
+                            Ok(bytes) => {
+                                ctx.drive(VsrInput::SnapshotReceived { descriptor, bytes });
+                            }
+                            Err(err) => {
+                                debug!("streaming snapshot pull failed (chunk fallback active): {err}");
+                            }
+                        }
                     }
                 }
             }

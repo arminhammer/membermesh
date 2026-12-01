@@ -8,6 +8,15 @@ use crate::VsrError;
 /// Default maximum encoded VSR frame size in bytes (256 KiB).
 pub const DEFAULT_MAX_VSR_FRAME_BYTES: usize = 256 * 1024;
 
+/// Default chunk payload size in bytes for chunked/streaming VSR snapshot transfers (64 KiB).
+pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Default byte threshold above which snapshots switch from inline envelopes to out-of-band/chunked transfer (64 KiB).
+pub const DEFAULT_INLINE_SNAPSHOT_THRESHOLD_BYTES: usize = 64 * 1024;
+
+/// Default upper bound on accepted serialized state-machine snapshot size in bytes (64 MiB).
+pub const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Consensus group identifier allowing multiple independent VSR groups over one transport.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct GroupId([u8; 32]);
@@ -329,6 +338,73 @@ pub struct LogEntry {
     pub operation: LogOperation,
 }
 
+/// Content-addressed metadata describing a VSR state-machine snapshot for chunked/streaming transfer.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+pub struct SnapshotDescriptor {
+    /// Highest applied operation index reflected by this snapshot.
+    pub snapshot_op: OpNumber,
+    /// Configuration epoch in which this snapshot was produced.
+    pub epoch: EpochNumber,
+    /// Exact uncompressed snapshot payload size in bytes.
+    pub total_bytes: u64,
+    /// Full-payload BLAKE3 digest verifying complete reassembly.
+    pub blake3_hash: [u8; 32],
+    /// Fixed chunk size in bytes used for indexed slicing (final chunk may be shorter).
+    pub chunk_size: u32,
+}
+
+impl SnapshotDescriptor {
+    /// Builds a content-addressed [`SnapshotDescriptor`] from serialized snapshot bytes.
+    #[must_use]
+    pub fn from_bytes(
+        snapshot_op: OpNumber,
+        epoch: EpochNumber,
+        bytes: &[u8],
+        chunk_size: u32,
+    ) -> Self {
+        Self {
+            snapshot_op,
+            epoch,
+            total_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            blake3_hash: *blake3::hash(bytes).as_bytes(),
+            chunk_size,
+        }
+    }
+
+    /// Returns the total number of chunks required to transfer `total_bytes`, or `None` if invalid.
+    #[must_use]
+    pub fn chunk_count(&self) -> Option<u32> {
+        if self.chunk_size == 0 {
+            return None;
+        }
+        if self.total_bytes == 0 {
+            return Some(0);
+        }
+        let chunks = self.total_bytes.div_ceil(u64::from(self.chunk_size));
+        u32::try_from(chunks).ok()
+    }
+
+    /// Returns the expected payload length in bytes of `chunk_index`, or `None` if out of range.
+    #[must_use]
+    pub fn expected_chunk_len(&self, chunk_index: u32) -> Option<usize> {
+        let count = self.chunk_count()?;
+        if chunk_index >= count {
+            return None;
+        }
+        let start = u64::from(chunk_index).checked_mul(u64::from(self.chunk_size))?;
+        let remaining = self.total_bytes.checked_sub(start)?;
+        let len = remaining.min(u64::from(self.chunk_size));
+        usize::try_from(len).ok()
+    }
+
+    /// Returns `true` iff `bytes` matches both `total_bytes` and `blake3_hash`.
+    #[must_use]
+    pub fn verify_bytes(&self, bytes: &[u8]) -> bool {
+        u64::try_from(bytes.len()).ok() == Some(self.total_bytes)
+            && *blake3::hash(bytes).as_bytes() == self.blake3_hash
+    }
+}
+
 /// Timing and framing configuration parameters for [`crate::VsrEngine`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VsrConfig {
@@ -346,6 +422,12 @@ pub struct VsrConfig {
     pub max_inflight_prepares: usize,
     /// Automatic state-machine snapshot & WAL compaction interval in applied ops (`0` disables auto-compaction).
     pub snapshot_interval_ops: u64,
+    /// Fixed chunk payload size in bytes for chunked/streaming snapshot transfer.
+    pub snapshot_chunk_bytes: usize,
+    /// Snapshots up to this byte size are sent inline inside protocol envelopes; larger snapshots transfer out-of-band.
+    pub inline_snapshot_threshold_bytes: usize,
+    /// Maximum serialized snapshot byte size accepted from peers or during compaction.
+    pub max_snapshot_bytes: u64,
 }
 
 impl Default for VsrConfig {
@@ -366,6 +448,9 @@ impl VsrConfig {
             max_frame_bytes: DEFAULT_MAX_VSR_FRAME_BYTES,
             max_inflight_prepares: 256,
             snapshot_interval_ops: 0,
+            snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
+            inline_snapshot_threshold_bytes: DEFAULT_INLINE_SNAPSHOT_THRESHOLD_BYTES,
+            max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
         }
     }
 
@@ -380,6 +465,9 @@ impl VsrConfig {
             max_frame_bytes: DEFAULT_MAX_VSR_FRAME_BYTES,
             max_inflight_prepares: 512,
             snapshot_interval_ops: 0,
+            snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
+            inline_snapshot_threshold_bytes: DEFAULT_INLINE_SNAPSHOT_THRESHOLD_BYTES,
+            max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
         }
     }
 
@@ -387,6 +475,27 @@ impl VsrConfig {
     #[must_use]
     pub const fn with_snapshot_interval(mut self, ops: u64) -> Self {
         self.snapshot_interval_ops = ops;
+        self
+    }
+
+    /// Configures fixed chunk payload size in bytes for chunked/streaming snapshot transfer.
+    #[must_use]
+    pub const fn with_snapshot_chunk_bytes(mut self, bytes: usize) -> Self {
+        self.snapshot_chunk_bytes = bytes;
+        self
+    }
+
+    /// Configures byte threshold above which snapshots transfer via chunked/streaming RPC instead of inline envelopes.
+    #[must_use]
+    pub const fn with_inline_snapshot_threshold(mut self, bytes: usize) -> Self {
+        self.inline_snapshot_threshold_bytes = bytes;
+        self
+    }
+
+    /// Configures the maximum accepted snapshot byte size.
+    #[must_use]
+    pub const fn with_max_snapshot_bytes(mut self, bytes: u64) -> Self {
+        self.max_snapshot_bytes = bytes;
         self
     }
 
@@ -419,6 +528,22 @@ impl VsrConfig {
         if self.max_inflight_prepares == 0 {
             return Err(VsrError::InvalidConfiguration(
                 "max_inflight_prepares must be greater than zero".to_owned(),
+            ));
+        }
+        if self.snapshot_chunk_bytes < 256 {
+            return Err(VsrError::InvalidConfiguration(
+                "snapshot_chunk_bytes must be at least 256 bytes".to_owned(),
+            ));
+        }
+        if self.snapshot_chunk_bytes.saturating_add(512) > self.max_frame_bytes {
+            return Err(VsrError::InvalidConfiguration(
+                "snapshot_chunk_bytes plus framing overhead must not exceed max_frame_bytes"
+                    .to_owned(),
+            ));
+        }
+        if self.max_snapshot_bytes < u64::try_from(self.snapshot_chunk_bytes).unwrap_or(u64::MAX) {
+            return Err(VsrError::InvalidConfiguration(
+                "max_snapshot_bytes must be at least snapshot_chunk_bytes".to_owned(),
             ));
         }
         Ok(())
