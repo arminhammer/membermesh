@@ -6,6 +6,7 @@
     clippy::needless_pass_by_value
 )]
 
+mod redb_kv;
 mod storage_recovery;
 mod vsr_live;
 
@@ -47,6 +48,10 @@ pub struct VsrWorld {
     pub live_tokens: Vec<membermesh_vsr::FencingToken>,
     pub captured_vsr_metric_names: BTreeSet<String>,
     pub captured_span_names: BTreeSet<String>,
+    pub kv_runtimes:
+        BTreeMap<String, membermesh_vsr::VsrRuntime<membermesh_vsr::RedbKvStateMachine>>,
+    pub kv_stores: BTreeMap<String, membermesh_vsr::VsrKvStore>,
+    pub kv_dirs: BTreeMap<String, redb_kv::KvNodeTempDir>,
 }
 
 impl std::fmt::Debug for VsrWorld {
