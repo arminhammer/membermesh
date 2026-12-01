@@ -380,3 +380,209 @@ fn dst_compacted_primary_catches_up_lagging_backup_via_snapshot() {
         assert_eq!(r2.state_machine().snapshot(), r0_snap);
     }
 }
+
+fn large_kv_command(idx: usize, value_len: usize) -> Vec<u8> {
+    let mut val = String::with_capacity(value_len);
+    for pos in 0..value_len {
+        let ch = char::from(b'a' + u8::try_from((idx + pos) % 26).unwrap());
+        val.push(ch);
+    }
+    format!("big-{idx:02}={val}").into_bytes()
+}
+
+#[test]
+fn dst_chunked_snapshot_catchup_under_packet_loss_and_reordering() {
+    let vsr_cfg = VsrConfig::lan()
+        .with_snapshot_chunk_bytes(512)
+        .with_inline_snapshot_threshold(256);
+
+    for seed in 50..=53 {
+        let mut cluster = VsrSimCluster::new(
+            &["r0", "r1", "r2"],
+            GroupId::from_label(b"dst-chunked-catchup"),
+            vsr_cfg.clone(),
+            |_| KvStateMachine::default(),
+            seed,
+        )
+        .expect("init cluster");
+
+        cluster.isolate("r2");
+        for i in 1..=8_usize {
+            cluster.propose(
+                "r0",
+                ClientId(1),
+                RequestId(u64::try_from(i).unwrap()),
+                large_kv_command(i, 2048),
+            );
+        }
+        cluster
+            .run_until_quiescent(2_500)
+            .expect("commit 8 large ops on majority");
+        assert!(cluster.compact_replica("r0").expect("compact r0"));
+        assert!(cluster.compact_replica("r1").expect("compact r1"));
+        assert!(
+            cluster
+                .engine("r0")
+                .unwrap()
+                .state_machine()
+                .snapshot()
+                .len()
+                > 16 * 1024
+        );
+
+        cluster.set_fault_profile(VsrFaultProfile {
+            drop_pct: 20,
+            net_min_ms: 1,
+            net_max_ms: 25,
+            persist_min_ms: 1,
+            persist_max_ms: 5,
+        });
+        cluster.heal_all();
+        cluster
+            .advance_by(1_500)
+            .expect("advance chunked catchup under packet loss");
+        let primary = cluster.primary_name().expect("active primary");
+        cluster.propose(&primary, ClientId(1), RequestId(9), b"tail=done".to_vec());
+        cluster
+            .advance_by(1_500)
+            .expect("advance post-catchup tail commit under packet loss");
+        cluster
+            .run_until_quiescent(5_000)
+            .expect("r2 finishes multi-chunk snapshot catchup");
+
+        let primary = cluster.primary_name().expect("active primary");
+        let p_eng = cluster.engine(&primary).unwrap();
+        let ref_snap = p_eng.state_machine().snapshot();
+        let r2 = cluster.engine("r2").unwrap();
+        assert!(
+            r2.snapshot_op() >= OpNumber(8),
+            "seed {seed}: r2 snap={} primary={primary} p_commit={} p_view={}",
+            r2.snapshot_op(),
+            p_eng.commit_op(),
+            p_eng.view()
+        );
+        assert_eq!(r2.commit_op(), p_eng.commit_op(), "seed {seed}");
+        assert!(r2.commit_op() >= OpNumber(9), "seed {seed}");
+        assert_eq!(r2.state_machine().snapshot(), ref_snap, "seed {seed}");
+    }
+}
+
+#[test]
+fn dst_chunked_snapshot_wiped_recovery_and_epoch_reconfiguration() {
+    let vsr_cfg = VsrConfig::lan()
+        .with_snapshot_chunk_bytes(512)
+        .with_inline_snapshot_threshold(256);
+
+    let mut cluster = VsrSimCluster::new(
+        &["r0", "r1", "r2"],
+        GroupId::from_label(b"dst-chunked-rec-reconfig"),
+        vsr_cfg,
+        |_| KvStateMachine::default(),
+        61,
+    )
+    .expect("init cluster");
+
+    for i in 1..=6_usize {
+        cluster.propose(
+            "r0",
+            ClientId(1),
+            RequestId(u64::try_from(i).unwrap()),
+            large_kv_command(i, 2048),
+        );
+    }
+    cluster.run_until_quiescent(2_500).expect("commit initial");
+    assert!(cluster.compact_replica("r0").expect("compact r0"));
+    assert!(
+        cluster
+            .engine("r0")
+            .unwrap()
+            .state_machine()
+            .snapshot()
+            .len()
+            > 12 * 1024
+    );
+
+    // 1. Wiped replica recovery over multi-chunk transfer.
+    cluster.crash("r1");
+    cluster
+        .restart_wiped("r1", None, Some(4242), KvStateMachine::default())
+        .expect("restart wiped r1");
+    cluster
+        .run_until_quiescent(5_000)
+        .expect("r1 multi-chunk recovery");
+
+    let r0_snap = cluster.engine("r0").unwrap().state_machine().snapshot();
+    let r1 = cluster.engine("r1").unwrap();
+    assert_eq!(r1.status(), ReplicaStatus::Normal);
+    assert_eq!(r1.snapshot_op(), OpNumber(6));
+    assert_eq!(r1.commit_op(), OpNumber(6));
+    assert_eq!(r1.state_machine().snapshot(), r0_snap);
+
+    // 2. Epoch reconfiguration adding 4th voter over multi-chunk EpochTransition transfer.
+    let r3_id = cluster
+        .add_joining_replica("r3", KvStateMachine::default())
+        .expect("join r3");
+    let mut v4: Vec<_> = cluster.engine("r0").unwrap().config().voters().to_vec();
+    v4.push(r3_id);
+    cluster.propose_reconfiguration("r0", ReplicaConfig::new(v4).unwrap());
+    cluster
+        .run_until_quiescent(5_000)
+        .expect("r3 multi-chunk epoch transition");
+
+    let r3 = cluster.engine("r3").unwrap();
+    assert_eq!(r3.epoch().0, 1);
+    assert_eq!(r3.status(), ReplicaStatus::Normal);
+    assert_eq!(r3.commit_op(), OpNumber(7));
+    assert_eq!(r3.state_machine().snapshot(), r0_snap);
+}
+
+#[test]
+fn dst_chunked_snapshot_view_change_start_view() {
+    let vsr_cfg = VsrConfig::lan()
+        .with_snapshot_chunk_bytes(512)
+        .with_inline_snapshot_threshold(256);
+
+    let mut cluster = VsrSimCluster::new(
+        &["r0", "r1", "r2"],
+        GroupId::from_label(b"dst-chunked-start-view"),
+        vsr_cfg,
+        |_| KvStateMachine::default(),
+        72,
+    )
+    .expect("init cluster");
+
+    cluster.isolate("r2");
+    for i in 1..=6_usize {
+        cluster.propose(
+            "r0",
+            ClientId(1),
+            RequestId(u64::try_from(i).unwrap()),
+            large_kv_command(i, 2048),
+        );
+    }
+    cluster
+        .run_until_quiescent(2_500)
+        .expect("commit 6 on r0+r1");
+    assert!(cluster.compact_replica("r0").expect("compact r0"));
+    assert!(cluster.compact_replica("r1").expect("compact r1"));
+
+    // Crash r0, heal r2, and let view change elect r1 in view 1 (StartView transfers chunked snapshot to r2).
+    cluster.crash("r0");
+    cluster.heal_all();
+    cluster.advance_by(1_000).expect("view change to r1");
+    cluster
+        .run_until_quiescent(5_000)
+        .expect("r2 catches up via chunked StartView");
+
+    assert_eq!(cluster.primary_name().as_deref(), Some("r1"));
+    cluster.propose("r1", ClientId(1), RequestId(7), b"after=vc".to_vec());
+    cluster
+        .run_until_quiescent(2_000)
+        .expect("commit in view 1");
+
+    let r1_snap = cluster.engine("r1").unwrap().state_machine().snapshot();
+    let r2 = cluster.engine("r2").unwrap();
+    assert!(r2.snapshot_op() >= OpNumber(6));
+    assert_eq!(r2.commit_op(), OpNumber(7));
+    assert_eq!(r2.state_machine().snapshot(), r1_snap);
+}

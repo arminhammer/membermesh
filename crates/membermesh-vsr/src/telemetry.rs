@@ -38,6 +38,13 @@ pub const METRIC_VSR_RPC_RECEIVED_TOTAL: &str = "membermesh.vsr.rpc.received.tot
 pub const METRIC_VSR_COMMIT_DURATION_SECS: &str = "membermesh.vsr.commit.duration";
 /// Histogram tracking durable WAL/snapshot persistence duration in seconds.
 pub const METRIC_VSR_PERSIST_DURATION_SECS: &str = "membermesh.vsr.persist.duration";
+/// Monotonic counter tracking streaming/chunked snapshot transfers completed or attempted.
+pub const METRIC_VSR_SNAPSHOT_TRANSFERS_TOTAL: &str = "membermesh.vsr.snapshot.transfers.total";
+/// Monotonic counter tracking total snapshot bytes transferred over streaming RPCs.
+pub const METRIC_VSR_SNAPSHOT_BYTES_TOTAL: &str = "membermesh.vsr.snapshot.bytes.total";
+/// Histogram tracking streaming snapshot transfer duration in seconds.
+pub const METRIC_VSR_SNAPSHOT_TRANSFER_DURATION_SECS: &str =
+    "membermesh.vsr.snapshot.transfer.duration";
 
 fn format_group_short(group_id: crate::GroupId) -> String {
     let [b0, b1, b2, b3, ..] = *group_id.as_bytes();
@@ -66,6 +73,9 @@ struct VsrOtelInstruments {
     rpc_received_total: opentelemetry::metrics::Counter<u64>,
     commit_duration_secs: opentelemetry::metrics::Histogram<f64>,
     persist_duration_secs: opentelemetry::metrics::Histogram<f64>,
+    snapshot_transfers_total: opentelemetry::metrics::Counter<u64>,
+    snapshot_bytes_total: opentelemetry::metrics::Counter<u64>,
+    snapshot_transfer_duration_secs: opentelemetry::metrics::Histogram<f64>,
 }
 
 impl VsrOtelInstruments {
@@ -128,6 +138,20 @@ impl VsrOtelInstruments {
             persist_duration_secs: meter
                 .f64_histogram(METRIC_VSR_PERSIST_DURATION_SECS)
                 .with_description("Durable WAL/snapshot persist duration in seconds")
+                .with_unit("s")
+                .build(),
+            snapshot_transfers_total: meter
+                .u64_counter(METRIC_VSR_SNAPSHOT_TRANSFERS_TOTAL)
+                .with_description("Total streaming VSR snapshot transfers")
+                .build(),
+            snapshot_bytes_total: meter
+                .u64_counter(METRIC_VSR_SNAPSHOT_BYTES_TOTAL)
+                .with_description("Total bytes moved by streaming VSR snapshot transfers")
+                .with_unit("By")
+                .build(),
+            snapshot_transfer_duration_secs: meter
+                .f64_histogram(METRIC_VSR_SNAPSHOT_TRANSFER_DURATION_SECS)
+                .with_description("Streaming VSR snapshot transfer duration in seconds")
                 .with_unit("s")
                 .build(),
         }
@@ -240,6 +264,28 @@ impl VsrMetrics {
                     KeyValue::new("kind", kind),
                 ],
             );
+        }
+    }
+
+    pub(crate) fn record_snapshot_transfer(
+        &self,
+        direction: &'static str,
+        outcome: &'static str,
+        bytes: u64,
+        dur: Duration,
+    ) {
+        if let Some(inst) = self.instruments() {
+            let attrs = [
+                KeyValue::new("group", inst.group_label.clone()),
+                KeyValue::new("direction", direction),
+                KeyValue::new("outcome", outcome),
+            ];
+            inst.snapshot_transfers_total.add(1, &attrs);
+            if bytes > 0 {
+                inst.snapshot_bytes_total.add(bytes, &attrs);
+            }
+            inst.snapshot_transfer_duration_secs
+                .record(dur.as_secs_f64(), &attrs);
         }
     }
 }

@@ -87,6 +87,10 @@ pub enum VsrError {
     #[error("VSR state machine error: {0}")]
     StateMachine(String),
 
+    /// Snapshot transfer failed size, chunk, or BLAKE3 integrity validation.
+    #[error("corrupt VSR snapshot payload or checksum mismatch: {0}")]
+    CorruptSnapshot(String),
+
     /// Durable storage I/O or serialization failure.
     #[error("VSR storage I/O error: {0}")]
     Storage(String),

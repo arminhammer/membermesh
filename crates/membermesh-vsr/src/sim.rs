@@ -725,7 +725,8 @@ impl<S: StateMachine> VsrSimCluster<S> {
                 }
                 VsrAction::LeaderChanged { .. }
                 | VsrAction::Reconfigured { .. }
-                | VsrAction::ReconfigurationRejected { .. } => {}
+                | VsrAction::ReconfigurationRejected { .. }
+                | VsrAction::SnapshotNeeded { .. } => {}
             }
         }
     }

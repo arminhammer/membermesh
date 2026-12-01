@@ -1,15 +1,22 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use membermesh::core::{ClaimSigner, ClaimVerifier, PeerId, SimInstant};
 use tracing::{debug, info, warn};
 
 use crate::{
-    ClientId, DoViewChangeMsg, EpochNumber, EpochTransitionMsg, FencingToken, GroupId,
-    LeaderAnnouncement, LogEntry, LogOperation, NewStateMsg, OpNumber, PersistId, PersistedState,
-    PrepareMsg, RecoveryPrimaryState, RecoveryResponseMsg, ReplicaConfig, ReplicaStatus, RequestId,
-    SignedLeaderAnnouncement, SignedVsrEnvelope, SnapshotRecord, StartViewMsg, StateMachine,
-    ViewNumber, VsrConfig, VsrError, VsrMessage,
+    ClientId, DoViewChangeMsg, EpochNumber, EpochTransitionMsg, FencingToken, GetSnapshotChunkMsg,
+    GroupId, LeaderAnnouncement, LogEntry, LogOperation, NewStateMsg, OpNumber, PersistId,
+    PersistedState, PrepareMsg, RecoveryPrimaryState, RecoveryResponseMsg, ReplicaConfig,
+    ReplicaStatus, RequestId, SignedLeaderAnnouncement, SignedVsrEnvelope, SnapshotChunkMsg,
+    SnapshotDescriptor, SnapshotRecord, StartViewMsg, StateMachine, ViewNumber, VsrConfig,
+    VsrError, VsrMessage,
+    snapshot::{SnapshotAssembler, SnapshotCache},
 };
+
+const SNAPSHOT_PIPELINE_WINDOW: usize = 4;
 
 /// Durable state write requested by [`VsrEngine`] before emitting corresponding protocol effects.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -71,6 +78,13 @@ pub enum VsrInput {
     RequestLeasedRead {
         /// Caller-supplied read correlation identifier.
         read_id: u64,
+    },
+    /// Completed out-of-band/streaming snapshot transfer matching a prior [`VsrAction::SnapshotNeeded`].
+    SnapshotReceived {
+        /// Descriptor of the transferred snapshot.
+        descriptor: SnapshotDescriptor,
+        /// Full serialized state-machine snapshot payload verified against `descriptor`.
+        bytes: Vec<u8>,
     },
 }
 
@@ -153,6 +167,13 @@ pub enum VsrAction<O> {
     AnnounceLeader(Box<SignedLeaderAnnouncement>),
     /// Compact WAL up to `snapshot_op` by atomically storing a snapshot record.
     Compact(Box<SnapshotRecord>),
+    /// Requests the async runtime to pull an out-of-band streaming snapshot from `from`.
+    SnapshotNeeded {
+        /// Preferred replica hosting the content-addressed snapshot.
+        from: PeerId,
+        /// Content-addressed metadata describing size, chunking, and BLAKE3 digest.
+        descriptor: SnapshotDescriptor,
+    },
     /// Replica completed diskless/wiped VSR recovery against a quorum.
     Recovered {
         /// Active fencing token at the recovered point.
@@ -249,6 +270,37 @@ struct PendingPersist<O> {
     events: Vec<DeferredEvent<O>>,
 }
 
+#[derive(Clone, Debug)]
+enum PendingSnapshotInstall {
+    NewState {
+        epoch: EpochNumber,
+        view: ViewNumber,
+        commit_op: OpNumber,
+        entries: Vec<LogEntry>,
+    },
+    StartView(StartViewMsg),
+    DoViewChange {
+        view: ViewNumber,
+        max_commit: OpNumber,
+        best_dvc: DoViewChangeMsg,
+    },
+    Recovery {
+        epoch: EpochNumber,
+        view: ViewNumber,
+        ps: RecoveryPrimaryState,
+    },
+    EpochTransition {
+        msg: EpochTransitionMsg,
+    },
+}
+
+struct IncomingSnapshot {
+    source: PeerId,
+    assembler: SnapshotAssembler,
+    fallback_after: Option<SimInstant>,
+    pending: PendingSnapshotInstall,
+}
+
 /// Pure Sans-I/O Viewstamped Replication Revisited (VSR) consensus state machine.
 ///
 /// Replicas advance through deterministic `Tick`, inbound `SignedVsrEnvelope`, `Persisted`,
@@ -266,7 +318,11 @@ pub struct VsrEngine<S: StateMachine> {
     commit_op: OpNumber,
     applied_op: OpNumber,
     snapshot_op: OpNumber,
-    snapshot_bytes: Vec<u8>,
+    snapshot_bytes: Arc<[u8]>,
+    snapshot_descriptor: Option<SnapshotDescriptor>,
+    snapshot_cache: SnapshotCache,
+    incoming_snapshot: Option<IncomingSnapshot>,
+    streaming_transport: bool,
     log: BTreeMap<OpNumber, LogEntry>,
     state_machine: S,
     client_table: BTreeMap<ClientId, ClientRecord<S::Output>>,
@@ -324,7 +380,11 @@ impl<S: StateMachine> VsrEngine<S> {
             commit_op: OpNumber(0),
             applied_op: OpNumber(0),
             snapshot_op: OpNumber(0),
-            snapshot_bytes: Vec::new(),
+            snapshot_bytes: Arc::from([]),
+            snapshot_descriptor: None,
+            snapshot_cache: SnapshotCache::default(),
+            incoming_snapshot: None,
+            streaming_transport: false,
             log: BTreeMap::new(),
             state_machine,
             client_table: BTreeMap::new(),
@@ -379,7 +439,11 @@ impl<S: StateMachine> VsrEngine<S> {
             commit_op: OpNumber(0),
             applied_op: OpNumber(0),
             snapshot_op: OpNumber(0),
-            snapshot_bytes: Vec::new(),
+            snapshot_bytes: Arc::from([]),
+            snapshot_descriptor: None,
+            snapshot_cache: SnapshotCache::default(),
+            incoming_snapshot: None,
+            streaming_transport: false,
             log: BTreeMap::new(),
             state_machine,
             client_table: BTreeMap::new(),
@@ -505,6 +569,22 @@ impl<S: StateMachine> VsrEngine<S> {
             ReplicaStatus::Recovering
         };
 
+        let mut snapshot_cache = SnapshotCache::default();
+        let chunk_size = u32::try_from(vsr_config.snapshot_chunk_bytes).unwrap_or(u32::MAX);
+        let snapshot_bytes: Arc<[u8]> = Arc::from(persisted.snapshot);
+        let snapshot_descriptor = if persisted.snapshot_op.0 > 0 {
+            let desc = SnapshotDescriptor::from_bytes(
+                persisted.snapshot_op,
+                persisted.epoch,
+                &snapshot_bytes,
+                chunk_size,
+            );
+            snapshot_cache.insert(desc.clone(), Arc::clone(&snapshot_bytes));
+            Some(desc)
+        } else {
+            None
+        };
+
         Ok(Self {
             group_id,
             local_id,
@@ -518,7 +598,11 @@ impl<S: StateMachine> VsrEngine<S> {
             commit_op: persisted.commit_op,
             applied_op,
             snapshot_op: persisted.snapshot_op,
-            snapshot_bytes: persisted.snapshot,
+            snapshot_bytes,
+            snapshot_descriptor,
+            snapshot_cache,
+            incoming_snapshot: None,
+            streaming_transport: false,
             log,
             state_machine,
             client_table,
@@ -543,6 +627,26 @@ impl<S: StateMachine> VsrEngine<S> {
         })
     }
 
+    /// Enables or disables external QUIC streaming transport priority over chunk-envelope pulling.
+    ///
+    /// When `true` (default in [`crate::VsrRuntime`]), the engine emits [`VsrAction::SnapshotNeeded`]
+    /// and delays `GetSnapshotChunk` fallback until stream timeout. When `false` (default in [`crate::VsrSimCluster`]),
+    /// it immediately pipelines indexed `GetSnapshotChunk` requests over protocol envelopes.
+    pub fn set_streaming_transport(&mut self, enabled: bool) {
+        self.streaming_transport = enabled;
+    }
+
+    /// Returns a cached content-addressed `(SnapshotDescriptor, Arc<[u8]>)` pair for `blake3_hash`, if present.
+    #[must_use]
+    pub fn cached_snapshot(
+        &self,
+        blake3_hash: &[u8; 32],
+    ) -> Option<(SnapshotDescriptor, Arc<[u8]>)> {
+        self.snapshot_cache
+            .get(blake3_hash)
+            .map(|(desc, bytes)| (desc.clone(), Arc::clone(bytes)))
+    }
+
     /// Compacts all applied log entries up through `applied_op` into a [`SnapshotRecord`].
     ///
     /// Returns `None` if no new operations have been applied since `snapshot_op`.
@@ -552,7 +656,14 @@ impl<S: StateMachine> VsrEngine<S> {
             return None;
         }
         self.snapshot_op = self.applied_op;
-        self.snapshot_bytes = self.state_machine.snapshot();
+        let raw = self.state_machine.snapshot();
+        let chunk_size = u32::try_from(self.vsr_config.snapshot_chunk_bytes).unwrap_or(u32::MAX);
+        let desc = SnapshotDescriptor::from_bytes(self.snapshot_op, self.epoch, &raw, chunk_size);
+        let arc_bytes: Arc<[u8]> = Arc::from(raw.clone());
+        self.snapshot_cache
+            .insert(desc.clone(), Arc::clone(&arc_bytes));
+        self.snapshot_bytes = arc_bytes;
+        self.snapshot_descriptor = Some(desc);
         self.log.retain(|&op, _| op > self.snapshot_op);
         Some(SnapshotRecord {
             epoch: self.epoch,
@@ -561,8 +672,55 @@ impl<S: StateMachine> VsrEngine<S> {
             commit_op: self.commit_op,
             config: self.config.clone(),
             snapshot_op: self.snapshot_op,
-            snapshot: self.snapshot_bytes.clone(),
+            snapshot: raw,
         })
+    }
+
+    fn snapshot_wire_payload(&self) -> (Option<Vec<u8>>, Option<SnapshotDescriptor>) {
+        if self.snapshot_op.0 == 0 {
+            return (None, None);
+        }
+        let desc = self.snapshot_descriptor.clone().unwrap_or_else(|| {
+            let chunk_size =
+                u32::try_from(self.vsr_config.snapshot_chunk_bytes).unwrap_or(u32::MAX);
+            SnapshotDescriptor::from_bytes(
+                self.snapshot_op,
+                self.epoch,
+                &self.snapshot_bytes,
+                chunk_size,
+            )
+        });
+        if self.snapshot_bytes.is_empty()
+            || self.snapshot_bytes.len() <= self.vsr_config.inline_snapshot_threshold_bytes
+        {
+            (Some(self.snapshot_bytes.to_vec()), Some(desc))
+        } else {
+            (None, Some(desc))
+        }
+    }
+
+    fn build_epoch_transition_msg(&mut self) -> EpochTransitionMsg {
+        let raw = self.state_machine.snapshot();
+        let chunk_size = u32::try_from(self.vsr_config.snapshot_chunk_bytes).unwrap_or(u32::MAX);
+        let desc = SnapshotDescriptor::from_bytes(self.commit_op, self.epoch, &raw, chunk_size);
+        let arc_bytes: Arc<[u8]> = Arc::from(raw.clone());
+        self.snapshot_cache
+            .insert(desc.clone(), Arc::clone(&arc_bytes));
+
+        let inline_ok =
+            raw.is_empty() || raw.len() <= self.vsr_config.inline_snapshot_threshold_bytes;
+        let snapshot = if inline_ok { raw } else { Vec::new() };
+        let entries =
+            cap_entries_to_budget(self.log_entries(), self.vsr_config.max_frame_bytes / 2);
+
+        EpochTransitionMsg {
+            new_epoch: self.epoch,
+            new_config: self.config.clone(),
+            commit_op: self.commit_op,
+            snapshot,
+            snapshot_descriptor: Some(desc),
+            entries,
+        }
     }
 
     fn install_snapshot_if_newer(
@@ -582,7 +740,14 @@ impl<S: StateMachine> VsrEngine<S> {
             self.op_number = self.op_number.max(msg_snapshot_op);
         }
         self.snapshot_op = msg_snapshot_op;
-        self.snapshot_bytes = snap_bytes.to_vec();
+        let chunk_size = u32::try_from(self.vsr_config.snapshot_chunk_bytes).unwrap_or(u32::MAX);
+        let desc =
+            SnapshotDescriptor::from_bytes(msg_snapshot_op, self.epoch, snap_bytes, chunk_size);
+        let arc_bytes: Arc<[u8]> = Arc::from(snap_bytes.to_vec());
+        self.snapshot_cache
+            .insert(desc.clone(), Arc::clone(&arc_bytes));
+        self.snapshot_bytes = arc_bytes;
+        self.snapshot_descriptor = Some(desc);
         self.log.retain(|&op, _| op > self.snapshot_op);
         Some(true)
     }
@@ -736,13 +901,16 @@ impl<S: StateMachine> VsrEngine<S> {
             VsrInput::RequestLeasedRead { read_id } => {
                 self.handle_leased_read(now, read_id, &mut actions);
             }
+            VsrInput::SnapshotReceived { descriptor, bytes } => {
+                self.handle_snapshot_received(now, &descriptor, bytes, &mut actions, signer);
+            }
         }
         actions.push(VsrAction::ScheduleWakeup(self.compute_next_wakeup(now)));
         actions
     }
 
     fn compute_next_wakeup(&self, now: SimInstant) -> SimInstant {
-        match self.status {
+        let base = match self.status {
             ReplicaStatus::Normal => {
                 if self.is_primary() {
                     SimInstant(
@@ -786,6 +954,15 @@ impl<S: StateMachine> VsrEngine<S> {
                     SimInstant(now.0.saturating_add(self.vsr_config.heartbeat_interval_ms))
                 }
             }
+        };
+        if let Some(ref inc) = self.incoming_snapshot {
+            let snap_due = inc.fallback_after.map_or_else(
+                || now.0.saturating_add(self.vsr_config.prepare_retransmit_ms),
+                |at| at.0.max(now.0.saturating_add(1)),
+            );
+            SimInstant(base.0.min(snap_due))
+        } else {
+            base
         }
     }
 
@@ -795,8 +972,14 @@ impl<S: StateMachine> VsrEngine<S> {
         actions: &mut Vec<VsrAction<S::Output>>,
         signer: &impl ClaimSigner,
     ) {
+        if self.incoming_snapshot.is_some() {
+            self.pump_snapshot_requests(now, actions, signer);
+        }
+
         if self.status == ReplicaStatus::Recovering {
-            if let Some(nonce) = self.recovery_nonce {
+            if self.incoming_snapshot.is_none()
+                && let Some(nonce) = self.recovery_nonce
+            {
                 let due = self.last_recovery_sent.is_none_or(|last| {
                     now.0.saturating_sub(last.0) >= self.vsr_config.prepare_retransmit_ms
                 });
@@ -824,7 +1007,7 @@ impl<S: StateMachine> VsrEngine<S> {
                     >= self.vsr_config.view_change_timeout_ms
                 {
                     let next_view = self.view.next();
-                    self.enter_view_change(now, next_view, actions);
+                    self.enter_view_change(now, next_view, actions, signer);
                 }
             }
             ReplicaStatus::ViewChange => {
@@ -832,7 +1015,7 @@ impl<S: StateMachine> VsrEngine<S> {
                     >= self.vsr_config.view_change_timeout_ms
                 {
                     let next_view = self.view.next();
-                    self.enter_view_change(now, next_view, actions);
+                    self.enter_view_change(now, next_view, actions, signer);
                 } else if now.0.saturating_sub(self.last_view_change_sent.0)
                     >= self.vsr_config.prepare_retransmit_ms
                 {
@@ -1264,17 +1447,25 @@ impl<S: StateMachine> VsrEngine<S> {
             return;
         }
 
-        // Allow EpochTransition for recovering/joining nodes or stale epochs before voter check.
+        // Allow EpochTransition, Recovery, and snapshot chunk transfers before the voter & epoch checks.
         if let VsrMessage::EpochTransition(trans) = envelope.message {
-            self.on_epoch_transition(now, sender, *trans, actions);
+            self.on_epoch_transition(now, sender, *trans, actions, signer);
             return;
         }
         if let VsrMessage::RecoveryResponse(resp) = envelope.message {
-            self.on_recovery_response(now, sender, *resp, actions);
+            self.on_recovery_response(now, sender, *resp, actions, signer);
             return;
         }
         if let VsrMessage::Recovery { nonce, replica } = envelope.message {
             self.on_recovery(sender, nonce, replica, actions, signer);
+            return;
+        }
+        if let VsrMessage::GetSnapshotChunk(msg) = envelope.message {
+            self.on_get_snapshot_chunk(sender, &msg, actions, signer);
+            return;
+        }
+        if let VsrMessage::SnapshotChunk(msg) = envelope.message {
+            self.on_snapshot_chunk(now, sender, *msg, actions, signer);
             return;
         }
 
@@ -1284,13 +1475,7 @@ impl<S: StateMachine> VsrEngine<S> {
 
         // If sender is lagging in an older epoch, help it catch up cleanly.
         if msg_epoch(&envelope.message).is_some_and(|e| e < self.epoch) {
-            let sync_msg = VsrMessage::EpochTransition(Box::new(EpochTransitionMsg {
-                new_epoch: self.epoch,
-                new_config: self.config.clone(),
-                commit_op: self.commit_op,
-                snapshot: self.state_machine.snapshot(),
-                entries: self.log_entries(),
-            }));
+            let sync_msg = VsrMessage::EpochTransition(Box::new(self.build_epoch_transition_msg()));
             self.push_send(sender, sync_msg, actions, signer);
             return;
         }
@@ -1312,9 +1497,11 @@ impl<S: StateMachine> VsrEngine<S> {
                 epoch,
                 view,
                 replica,
-            } => self.on_start_view_change(now, sender, epoch, view, replica, actions),
-            VsrMessage::DoViewChange(msg) => self.on_do_view_change(now, sender, *msg, actions),
-            VsrMessage::StartView(msg) => self.on_start_view(now, sender, &msg, actions),
+            } => self.on_start_view_change(now, sender, epoch, view, replica, actions, signer),
+            VsrMessage::DoViewChange(msg) => {
+                self.on_do_view_change(now, sender, *msg, actions, signer);
+            }
+            VsrMessage::StartView(msg) => self.on_start_view(now, sender, &msg, actions, signer),
             VsrMessage::Heartbeat {
                 epoch,
                 view,
@@ -1335,10 +1522,12 @@ impl<S: StateMachine> VsrEngine<S> {
                 view,
                 from_op,
             } => self.on_get_state(sender, epoch, view, from_op, actions, signer),
-            VsrMessage::NewState(msg) => self.on_new_state(now, sender, *msg, actions),
+            VsrMessage::NewState(msg) => self.on_new_state(now, sender, *msg, actions, signer),
             VsrMessage::EpochTransition(_)
             | VsrMessage::Recovery { .. }
-            | VsrMessage::RecoveryResponse(_) => {}
+            | VsrMessage::RecoveryResponse(_)
+            | VsrMessage::GetSnapshotChunk(_)
+            | VsrMessage::SnapshotChunk(_) => {}
         }
     }
 
@@ -1511,13 +1700,8 @@ impl<S: StateMachine> VsrEngine<S> {
                 }
             }
             if epoch_changed {
-                let trans_msg = VsrMessage::EpochTransition(Box::new(EpochTransitionMsg {
-                    new_epoch: self.epoch,
-                    new_config: self.config.clone(),
-                    commit_op: self.commit_op,
-                    snapshot: self.state_machine.snapshot(),
-                    entries: self.log_entries(),
-                }));
+                let trans_msg =
+                    VsrMessage::EpochTransition(Box::new(self.build_epoch_transition_msg()));
                 for &peer in self.config.voters() {
                     if peer != self.local_id {
                         sends.push(DeferredSend {
@@ -1805,6 +1989,7 @@ impl<S: StateMachine> VsrEngine<S> {
         now: SimInstant,
         target_view: ViewNumber,
         actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
     ) {
         if target_view <= self.view && self.status == ReplicaStatus::ViewChange {
             return;
@@ -1846,7 +2031,7 @@ impl<S: StateMachine> VsrEngine<S> {
             .collect();
 
         // Single-node edge case or pre-collected StartViewChange votes.
-        self.maybe_emit_do_view_change(now, target_view, &mut sends, actions);
+        self.maybe_emit_do_view_change(now, target_view, &mut sends, actions, signer);
 
         self.schedule_persist(
             PersistSpec {
@@ -1888,6 +2073,10 @@ impl<S: StateMachine> VsrEngine<S> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "VSR StartViewChange handler unpacks verified envelope metadata and replica state"
+    )]
     fn on_start_view_change(
         &mut self,
         now: SimInstant,
@@ -1896,6 +2085,7 @@ impl<S: StateMachine> VsrEngine<S> {
         view: ViewNumber,
         replica: PeerId,
         actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
     ) {
         if replica != sender || epoch != self.epoch {
             return;
@@ -1904,7 +2094,7 @@ impl<S: StateMachine> VsrEngine<S> {
             return;
         }
         if view > self.view {
-            self.enter_view_change(now, view, actions);
+            self.enter_view_change(now, view, actions, signer);
         }
         if self.status != ReplicaStatus::ViewChange {
             return;
@@ -1914,7 +2104,7 @@ impl<S: StateMachine> VsrEngine<S> {
         votes.insert(replica);
 
         let mut sends = Vec::new();
-        self.maybe_emit_do_view_change(now, view, &mut sends, actions);
+        self.maybe_emit_do_view_change(now, view, &mut sends, actions, signer);
         if !sends.is_empty() {
             self.schedule_persist(
                 PersistSpec {
@@ -1932,6 +2122,7 @@ impl<S: StateMachine> VsrEngine<S> {
         view: ViewNumber,
         sends: &mut Vec<DeferredSend>,
         actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
     ) {
         let quorum = self.config.quorum();
         let svc_count = self
@@ -1949,7 +2140,7 @@ impl<S: StateMachine> VsrEngine<S> {
         if target_primary == self.local_id {
             let map = self.do_view_change_msgs.entry(view).or_default();
             map.insert(self.local_id, dvc);
-            self.try_complete_view_change_as_primary(now, view, actions);
+            self.try_complete_view_change_as_primary(now, view, actions, signer);
         } else {
             sends.push(DeferredSend {
                 to: target_primary,
@@ -1965,6 +2156,7 @@ impl<S: StateMachine> VsrEngine<S> {
         sender: PeerId,
         msg: DoViewChangeMsg,
         actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
     ) {
         if msg.replica != sender || msg.epoch != self.epoch {
             return;
@@ -1976,7 +2168,7 @@ impl<S: StateMachine> VsrEngine<S> {
             return;
         }
         if msg.view > self.view {
-            self.enter_view_change(now, msg.view, actions);
+            self.enter_view_change(now, msg.view, actions, signer);
         }
         if self.status != ReplicaStatus::ViewChange || msg.view != self.view {
             return;
@@ -1993,7 +2185,7 @@ impl<S: StateMachine> VsrEngine<S> {
         // Ensure our own state is always included in the DoViewChange set.
         dvc_map.entry(self.local_id).or_insert(local_dvc);
 
-        self.try_complete_view_change_as_primary(now, view, actions);
+        self.try_complete_view_change_as_primary(now, view, actions, signer);
     }
 
     fn try_complete_view_change_as_primary(
@@ -2001,6 +2193,7 @@ impl<S: StateMachine> VsrEngine<S> {
         now: SimInstant,
         view: ViewNumber,
         actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
     ) {
         if self.status != ReplicaStatus::ViewChange
             || self.view != view
@@ -2026,7 +2219,8 @@ impl<S: StateMachine> VsrEngine<S> {
             let replace = match best {
                 None => true,
                 Some(cur) => {
-                    (dvc.last_normal_view, dvc.op_number) > (cur.last_normal_view, cur.op_number)
+                    (dvc.last_normal_view, dvc.op_number, dvc.snapshot_op)
+                        > (cur.last_normal_view, cur.op_number, cur.snapshot_op)
                 }
             };
             if replace {
@@ -2039,16 +2233,53 @@ impl<S: StateMachine> VsrEngine<S> {
         };
 
         let mut restored_snap = false;
-        if best_dvc.snapshot_op > self.snapshot_op
-            && let Some(ref snap_bytes) = best_dvc.snapshot
-        {
-            let Some(changed) = self.install_snapshot_if_newer(best_dvc.snapshot_op, snap_bytes)
-            else {
+        if best_dvc.snapshot_op > self.snapshot_op {
+            if let Some(ref snap_bytes) = best_dvc.snapshot {
+                if let Some(ref desc) = best_dvc.snapshot_descriptor
+                    && !desc.verify_bytes(snap_bytes)
+                {
+                    return;
+                }
+                let Some(changed) =
+                    self.install_snapshot_if_newer(best_dvc.snapshot_op, snap_bytes)
+                else {
+                    return;
+                };
+                restored_snap = changed;
+            } else if let Some(desc) = best_dvc.snapshot_descriptor.clone()
+                && desc.total_bytes > 0
+            {
+                let source = best_dvc.replica;
+                self.begin_snapshot_download(
+                    now,
+                    source,
+                    desc,
+                    PendingSnapshotInstall::DoViewChange {
+                        view,
+                        max_commit,
+                        best_dvc,
+                    },
+                    actions,
+                    signer,
+                );
                 return;
-            };
-            restored_snap = changed;
+            } else {
+                return;
+            }
         }
 
+        self.finish_do_view_change(now, view, max_commit, &best_dvc, restored_snap, actions);
+    }
+
+    fn finish_do_view_change(
+        &mut self,
+        now: SimInstant,
+        view: ViewNumber,
+        max_commit: OpNumber,
+        best_dvc: &DoViewChangeMsg,
+        restored_snap: bool,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
         self.install_log_entries(&best_dvc.entries, best_dvc.op_number);
         self.last_normal_view = view;
         self.status = ReplicaStatus::Normal;
@@ -2071,7 +2302,7 @@ impl<S: StateMachine> VsrEngine<S> {
             op_iter = op_iter.next();
         }
 
-        let start_view_snap = (self.snapshot_op.0 > 0).then(|| self.snapshot_bytes.clone());
+        let (start_view_snap, start_view_desc) = self.snapshot_wire_payload();
         let start_view_msg = VsrMessage::StartView(Box::new(StartViewMsg {
             epoch: self.epoch,
             view,
@@ -2079,6 +2310,7 @@ impl<S: StateMachine> VsrEngine<S> {
             commit_op: max_commit.min(self.op_number),
             snapshot_op: self.snapshot_op,
             snapshot: start_view_snap,
+            snapshot_descriptor: start_view_desc,
             entries: self.log_entries(),
         }));
 
@@ -2106,13 +2338,7 @@ impl<S: StateMachine> VsrEngine<S> {
             .collect();
 
         if epoch_changed {
-            let trans = VsrMessage::EpochTransition(Box::new(EpochTransitionMsg {
-                new_epoch: self.epoch,
-                new_config: self.config.clone(),
-                commit_op: self.commit_op,
-                snapshot: self.state_machine.snapshot(),
-                entries: self.log_entries(),
-            }));
+            let trans = VsrMessage::EpochTransition(Box::new(self.build_epoch_transition_msg()));
             for &peer in self.config.voters() {
                 if peer != self.local_id {
                     sends.push(DeferredSend {
@@ -2129,7 +2355,7 @@ impl<S: StateMachine> VsrEngine<S> {
         }
 
         let persisted_entries = self.log_entries();
-        let persist_snap = restored_snap.then(|| self.snapshot_bytes.clone());
+        let persist_snap = restored_snap.then(|| self.snapshot_bytes.to_vec());
         let persist_snap_op = restored_snap.then_some(self.snapshot_op);
         self.schedule_persist(
             PersistSpec {
@@ -2151,6 +2377,7 @@ impl<S: StateMachine> VsrEngine<S> {
         sender: PeerId,
         msg: &StartViewMsg,
         actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
     ) {
         if msg.epoch != self.epoch {
             return;
@@ -2170,15 +2397,47 @@ impl<S: StateMachine> VsrEngine<S> {
         }
 
         let mut restored_snap = false;
-        if msg.snapshot_op > self.snapshot_op
-            && let Some(ref snap_bytes) = msg.snapshot
-        {
-            let Some(changed) = self.install_snapshot_if_newer(msg.snapshot_op, snap_bytes) else {
+        if msg.snapshot_op > self.snapshot_op {
+            if let Some(ref snap_bytes) = msg.snapshot {
+                if let Some(ref desc) = msg.snapshot_descriptor
+                    && !desc.verify_bytes(snap_bytes)
+                {
+                    return;
+                }
+                let Some(changed) = self.install_snapshot_if_newer(msg.snapshot_op, snap_bytes)
+                else {
+                    return;
+                };
+                restored_snap = changed;
+            } else if let Some(desc) = msg.snapshot_descriptor.clone()
+                && desc.total_bytes > 0
+            {
+                self.last_primary_activity = now;
+                self.begin_snapshot_download(
+                    now,
+                    sender,
+                    desc,
+                    PendingSnapshotInstall::StartView(msg.clone()),
+                    actions,
+                    signer,
+                );
                 return;
-            };
-            restored_snap = changed;
+            } else {
+                return;
+            }
         }
 
+        self.finish_start_view(now, sender, msg, restored_snap, actions);
+    }
+
+    fn finish_start_view(
+        &mut self,
+        now: SimInstant,
+        sender: PeerId,
+        msg: &StartViewMsg,
+        restored_snap: bool,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
         self.view = msg.view;
         self.last_normal_view = msg.view;
         self.status = ReplicaStatus::Normal;
@@ -2217,7 +2476,7 @@ impl<S: StateMachine> VsrEngine<S> {
         }
 
         let persisted_entries = self.log_entries();
-        let persist_snap = restored_snap.then(|| self.snapshot_bytes.clone());
+        let persist_snap = restored_snap.then(|| self.snapshot_bytes.to_vec());
         let persist_snap_op = restored_snap.then_some(self.snapshot_op);
         self.schedule_persist(
             PersistSpec {
@@ -2246,13 +2505,15 @@ impl<S: StateMachine> VsrEngine<S> {
             return;
         }
         if view < self.view && self.config.primary_for_view(self.view) == Some(self.local_id) {
+            let (snapshot, snapshot_descriptor) = self.snapshot_wire_payload();
             let sv = VsrMessage::StartView(Box::new(StartViewMsg {
                 epoch: self.epoch,
                 view: self.view,
                 op_number: self.op_number,
                 commit_op: self.commit_op,
                 snapshot_op: self.snapshot_op,
-                snapshot: (self.snapshot_op.0 > 0).then(|| self.snapshot_bytes.clone()),
+                snapshot,
+                snapshot_descriptor,
                 entries: self.log_entries(),
             }));
             self.push_send(sender, sv, actions, signer);
@@ -2262,26 +2523,26 @@ impl<S: StateMachine> VsrEngine<S> {
             return;
         }
 
-        let (snapshot_op, snapshot, tail_from) = if from_op < self.snapshot_op {
-            (
-                self.snapshot_op,
-                Some(self.snapshot_bytes.clone()),
-                self.snapshot_op,
-            )
+        let (snapshot_op, snapshot, snapshot_descriptor, tail_from) = if from_op < self.snapshot_op
+        {
+            let (snap, desc) = self.snapshot_wire_payload();
+            (self.snapshot_op, snap, desc, self.snapshot_op)
         } else {
-            (OpNumber(0), None, from_op)
+            (OpNumber(0), None, None, from_op)
         };
-        let entries: Vec<LogEntry> = self
+        let raw_entries: Vec<LogEntry> = self
             .log
             .range(tail_from.next()..)
             .map(|(_, entry)| entry.clone())
             .collect();
+        let entries = cap_entries_to_budget(raw_entries, self.vsr_config.max_frame_bytes / 2);
         let ns = VsrMessage::NewState(Box::new(NewStateMsg {
             epoch: self.epoch,
             view: self.view,
             commit_op: self.commit_op,
             snapshot_op,
             snapshot,
+            snapshot_descriptor,
             entries,
         }));
         self.push_send(sender, ns, actions, signer);
@@ -2293,6 +2554,7 @@ impl<S: StateMachine> VsrEngine<S> {
         sender: PeerId,
         msg: NewStateMsg,
         actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
     ) {
         if msg.epoch != self.epoch || msg.view < self.view {
             return;
@@ -2301,6 +2563,49 @@ impl<S: StateMachine> VsrEngine<S> {
             return;
         }
         self.last_primary_activity = now;
+
+        if msg.snapshot_op > self.snapshot_op {
+            if let Some(ref snap_bytes) = msg.snapshot {
+                if msg.view > self.view {
+                    self.view = msg.view;
+                    self.last_normal_view = msg.view;
+                    self.status = ReplicaStatus::Normal;
+                }
+                if self.status != ReplicaStatus::Normal {
+                    return;
+                }
+                if let Some(ref desc) = msg.snapshot_descriptor
+                    && !desc.verify_bytes(snap_bytes)
+                {
+                    return;
+                }
+                let Some(changed) = self.install_snapshot_if_newer(msg.snapshot_op, snap_bytes)
+                else {
+                    return;
+                };
+                self.finish_new_state(sender, msg.commit_op, msg.entries, changed, actions, signer);
+                return;
+            }
+            if let Some(desc) = msg.snapshot_descriptor
+                && desc.total_bytes > 0
+            {
+                self.begin_snapshot_download(
+                    now,
+                    sender,
+                    desc,
+                    PendingSnapshotInstall::NewState {
+                        epoch: msg.epoch,
+                        view: msg.view,
+                        commit_op: msg.commit_op,
+                        entries: msg.entries,
+                    },
+                    actions,
+                    signer,
+                );
+            }
+            return;
+        }
+
         if msg.view > self.view {
             self.view = msg.view;
             self.last_normal_view = msg.view;
@@ -2309,20 +2614,21 @@ impl<S: StateMachine> VsrEngine<S> {
         if self.status != ReplicaStatus::Normal {
             return;
         }
+        self.finish_new_state(sender, msg.commit_op, msg.entries, false, actions, signer);
+    }
 
-        let mut restored_snap = false;
-        if msg.snapshot_op > self.snapshot_op
-            && let Some(ref snap_bytes) = msg.snapshot
-        {
-            let Some(changed) = self.install_snapshot_if_newer(msg.snapshot_op, snap_bytes) else {
-                return;
-            };
-            restored_snap = changed;
-        }
-
+    fn finish_new_state(
+        &mut self,
+        sender: PeerId,
+        commit_op: OpNumber,
+        entries: Vec<LogEntry>,
+        restored_snap: bool,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
         let mut appended = Vec::new();
         let mut sends = Vec::new();
-        for entry in msg.entries {
+        for entry in entries {
             if entry.op == self.op_number.next() {
                 self.op_number = entry.op;
                 self.log.insert(entry.op, entry.clone());
@@ -2340,9 +2646,9 @@ impl<S: StateMachine> VsrEngine<S> {
             }
         }
         let mut events = Vec::new();
-        let epoch_changed = self.commit_up_to(msg.commit_op.min(self.op_number), &mut events);
+        let epoch_changed = self.commit_up_to(commit_op.min(self.op_number), &mut events);
         if restored_snap || !appended.is_empty() || epoch_changed {
-            let persist_snap = restored_snap.then(|| self.snapshot_bytes.clone());
+            let persist_snap = restored_snap.then(|| self.snapshot_bytes.to_vec());
             let persist_snap_op = restored_snap.then_some(self.snapshot_op);
             self.schedule_persist(
                 PersistSpec {
@@ -2356,6 +2662,14 @@ impl<S: StateMachine> VsrEngine<S> {
                 },
                 actions,
             );
+        }
+        if !epoch_changed && self.op_number < commit_op {
+            let get_state = VsrMessage::GetState {
+                epoch: self.epoch,
+                view: self.view,
+                from_op: self.op_number,
+            };
+            self.push_send(sender, get_state, actions, signer);
         }
     }
 
@@ -2373,13 +2687,17 @@ impl<S: StateMachine> VsrEngine<S> {
         if !self.config.contains(self.local_id) || !self.config.contains(sender) {
             return;
         }
-        let primary_state = self.is_primary().then(|| RecoveryPrimaryState {
-            config: self.config.clone(),
-            op_number: self.op_number,
-            commit_op: self.commit_op,
-            snapshot_op: self.snapshot_op,
-            snapshot: self.snapshot_bytes.clone(),
-            entries: self.log_entries(),
+        let primary_state = self.is_primary().then(|| {
+            let (snap, desc) = self.snapshot_wire_payload();
+            RecoveryPrimaryState {
+                config: self.config.clone(),
+                op_number: self.op_number,
+                commit_op: self.commit_op,
+                snapshot_op: self.snapshot_op,
+                snapshot: snap.unwrap_or_default(),
+                snapshot_descriptor: desc,
+                entries: self.log_entries(),
+            }
         });
         let resp = VsrMessage::RecoveryResponse(Box::new(RecoveryResponseMsg {
             epoch: self.epoch,
@@ -2397,6 +2715,7 @@ impl<S: StateMachine> VsrEngine<S> {
         sender: PeerId,
         msg: RecoveryResponseMsg,
         actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
     ) {
         if self.status != ReplicaStatus::Recovering || msg.replica != sender {
             return;
@@ -2414,50 +2733,93 @@ impl<S: StateMachine> VsrEngine<S> {
             .or_default()
             .insert(sender, msg);
 
-        let mut selected: Option<(EpochNumber, ViewNumber, RecoveryPrimaryState)> = None;
+        let mut selected: Option<(EpochNumber, ViewNumber, PeerId, RecoveryPrimaryState)> = None;
         for (&(epoch, view), resps) in self.recovery_responses.iter().rev() {
             let primary_opt = resps.values().find_map(|r| {
                 r.primary_state
                     .as_ref()
                     .filter(|ps| ps.config.primary_for_view(view) == Some(r.replica))
-                    .cloned()
+                    .map(|ps| (r.replica, ps.clone()))
             });
-            if let Some(ps) = primary_opt {
+            if let Some((primary_peer, ps)) = primary_opt {
                 let quorum_ok = resps
                     .keys()
                     .filter(|peer| ps.config.contains(**peer))
                     .count()
                     >= ps.config.quorum();
                 if quorum_ok {
-                    selected = Some((epoch, view, ps));
+                    selected = Some((epoch, view, primary_peer, ps));
                     break;
                 }
             }
         }
 
-        let Some((epoch, view, ps)) = selected else {
+        let Some((epoch, view, primary_source, ps)) = selected else {
             return;
         };
 
-        if ps.snapshot_op.0 > 0 && self.state_machine.restore(&ps.snapshot).is_err() {
+        if ps.snapshot_op.0 > 0 && ps.snapshot.is_empty() {
+            if let Some(desc) = ps.snapshot_descriptor.clone()
+                && desc.total_bytes > 0
+            {
+                self.begin_snapshot_download(
+                    now,
+                    primary_source,
+                    desc,
+                    PendingSnapshotInstall::Recovery { epoch, view, ps },
+                    actions,
+                    signer,
+                );
+                return;
+            }
+        } else if ps.snapshot_op.0 > 0
+            && let Some(ref desc) = ps.snapshot_descriptor
+            && !desc.verify_bytes(&ps.snapshot)
+        {
+            return;
+        }
+
+        self.finish_recovery(now, epoch, view, ps, None, actions);
+    }
+
+    fn finish_recovery(
+        &mut self,
+        now: SimInstant,
+        epoch: EpochNumber,
+        view: ViewNumber,
+        ps: RecoveryPrimaryState,
+        override_snapshot: Option<Vec<u8>>,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        let snap_bytes = override_snapshot.unwrap_or(ps.snapshot);
+        if ps.snapshot_op.0 > 0 && self.state_machine.restore(&snap_bytes).is_err() {
             return;
         }
 
         self.epoch = epoch;
         self.view = view;
         self.last_normal_view = view;
-        self.config = ps.config.clone();
+        self.config = ps.config;
         self.status = if self.config.contains(self.local_id) {
             ReplicaStatus::Normal
         } else {
             ReplicaStatus::Recovering
         };
         self.snapshot_op = ps.snapshot_op;
-        self.snapshot_bytes = if ps.snapshot_op.0 > 0 {
-            ps.snapshot.clone()
+        if ps.snapshot_op.0 > 0 {
+            let chunk_size =
+                u32::try_from(self.vsr_config.snapshot_chunk_bytes).unwrap_or(u32::MAX);
+            let desc =
+                SnapshotDescriptor::from_bytes(ps.snapshot_op, self.epoch, &snap_bytes, chunk_size);
+            let arc_bytes: Arc<[u8]> = Arc::from(snap_bytes);
+            self.snapshot_cache
+                .insert(desc.clone(), Arc::clone(&arc_bytes));
+            self.snapshot_bytes = arc_bytes;
+            self.snapshot_descriptor = Some(desc);
         } else {
-            Vec::new()
-        };
+            self.snapshot_bytes = Arc::from([]);
+            self.snapshot_descriptor = None;
+        }
         self.commit_op = ps.commit_op;
         self.applied_op = ps.snapshot_op;
         self.log.clear();
@@ -2547,7 +2909,7 @@ impl<S: StateMachine> VsrEngine<S> {
                 entries: persisted_entries,
                 replace_uncommitted: true,
                 snapshot_op: (self.snapshot_op.0 > 0).then_some(self.snapshot_op),
-                snapshot: (self.snapshot_op.0 > 0).then(|| self.snapshot_bytes.clone()),
+                snapshot: (self.snapshot_op.0 > 0).then(|| self.snapshot_bytes.to_vec()),
                 sends,
                 events,
                 ..PersistSpec::default()
@@ -2562,6 +2924,7 @@ impl<S: StateMachine> VsrEngine<S> {
         sender: PeerId,
         msg: EpochTransitionMsg,
         actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
     ) {
         if msg.new_epoch <= self.epoch {
             return;
@@ -2570,7 +2933,39 @@ impl<S: StateMachine> VsrEngine<S> {
         if !sender_authorized || !msg.new_config.contains(self.local_id) {
             return;
         }
-        if self.state_machine.restore(&msg.snapshot).is_err() {
+        if msg.snapshot.is_empty()
+            && let Some(desc) = msg.snapshot_descriptor.clone()
+            && desc.total_bytes > 0
+        {
+            self.begin_snapshot_download(
+                now,
+                sender,
+                desc,
+                PendingSnapshotInstall::EpochTransition { msg },
+                actions,
+                signer,
+            );
+            return;
+        }
+        if !msg.snapshot.is_empty()
+            && let Some(ref desc) = msg.snapshot_descriptor
+            && !desc.verify_bytes(&msg.snapshot)
+        {
+            return;
+        }
+
+        self.finish_epoch_transition(now, msg, None, actions);
+    }
+
+    fn finish_epoch_transition(
+        &mut self,
+        now: SimInstant,
+        msg: EpochTransitionMsg,
+        override_snapshot: Option<Vec<u8>>,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        let snap_bytes = override_snapshot.unwrap_or(msg.snapshot);
+        if self.state_machine.restore(&snap_bytes).is_err() {
             return;
         }
 
@@ -2582,6 +2977,15 @@ impl<S: StateMachine> VsrEngine<S> {
         self.op_number = msg.commit_op;
         self.commit_op = msg.commit_op;
         self.applied_op = msg.commit_op;
+        self.snapshot_op = msg.commit_op;
+        let chunk_size = u32::try_from(self.vsr_config.snapshot_chunk_bytes).unwrap_or(u32::MAX);
+        let desc =
+            SnapshotDescriptor::from_bytes(self.snapshot_op, self.epoch, &snap_bytes, chunk_size);
+        let arc_bytes: Arc<[u8]> = Arc::from(snap_bytes.clone());
+        self.snapshot_cache
+            .insert(desc.clone(), Arc::clone(&arc_bytes));
+        self.snapshot_bytes = arc_bytes;
+        self.snapshot_descriptor = Some(desc);
         self.log.clear();
         for entry in msg.entries {
             if entry.op <= msg.commit_op {
@@ -2614,12 +3018,345 @@ impl<S: StateMachine> VsrEngine<S> {
                 entries: persisted_entries,
                 replace_uncommitted: true,
                 snapshot_op: Some(self.snapshot_op),
-                snapshot: Some(msg.snapshot),
+                snapshot: Some(snap_bytes),
                 events,
                 ..PersistSpec::default()
             },
             actions,
         );
+    }
+
+    fn handle_snapshot_received(
+        &mut self,
+        now: SimInstant,
+        descriptor: &SnapshotDescriptor,
+        bytes: Vec<u8>,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        let Some(ref incoming) = self.incoming_snapshot else {
+            return;
+        };
+        if incoming.assembler.descriptor() != descriptor {
+            return;
+        }
+        if descriptor.total_bytes > self.vsr_config.max_snapshot_bytes
+            || !descriptor.verify_bytes(&bytes)
+        {
+            return;
+        }
+        let Some(incoming) = self.incoming_snapshot.take() else {
+            return;
+        };
+        self.complete_pending_snapshot_install(
+            now,
+            incoming.source,
+            incoming.pending,
+            descriptor,
+            bytes,
+            actions,
+            signer,
+        );
+    }
+
+    fn begin_snapshot_download(
+        &mut self,
+        now: SimInstant,
+        source: PeerId,
+        descriptor: SnapshotDescriptor,
+        pending: PendingSnapshotInstall,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        if let Some((_, cached)) = self.snapshot_cache.get(&descriptor.blake3_hash) {
+            let bytes = cached.to_vec();
+            self.complete_pending_snapshot_install(
+                now,
+                source,
+                pending,
+                &descriptor,
+                bytes,
+                actions,
+                signer,
+            );
+            return;
+        }
+
+        if let Some(ref mut existing) = self.incoming_snapshot
+            && existing.assembler.descriptor().blake3_hash == descriptor.blake3_hash
+        {
+            let source_changed = existing.source != source;
+            existing.source = source;
+            existing.pending = pending;
+            if source_changed {
+                actions.push(VsrAction::SnapshotNeeded {
+                    from: source,
+                    descriptor,
+                });
+                if !self.streaming_transport {
+                    self.pump_snapshot_requests(now, actions, signer);
+                }
+            }
+            return;
+        }
+
+        let assembler = match SnapshotAssembler::new(
+            descriptor.clone(),
+            self.vsr_config.max_snapshot_bytes,
+            self.vsr_config.snapshot_chunk_bytes,
+        ) {
+            Ok(asm) => asm,
+            Err(err) => {
+                warn!(from = %source.fmt_short(), "rejected snapshot descriptor: {err}");
+                return;
+            }
+        };
+
+        let fallback_after = self.streaming_transport.then(|| {
+            SimInstant(
+                now.0
+                    .saturating_add(self.vsr_config.view_change_timeout_ms.saturating_mul(2)),
+            )
+        });
+        self.incoming_snapshot = Some(IncomingSnapshot {
+            source,
+            assembler,
+            fallback_after,
+            pending,
+        });
+        actions.push(VsrAction::SnapshotNeeded {
+            from: source,
+            descriptor,
+        });
+        if !self.streaming_transport {
+            self.pump_snapshot_requests(now, actions, signer);
+        }
+    }
+
+    fn pump_snapshot_requests(
+        &mut self,
+        now: SimInstant,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        let (source, snap_op, hash, chunk_indices) = {
+            let Some(ref mut incoming) = self.incoming_snapshot else {
+                return;
+            };
+            if let Some(at) = incoming.fallback_after
+                && now.0 < at.0
+            {
+                return;
+            }
+            incoming.fallback_after = None;
+            let indices = incoming.assembler.next_chunks_to_request(
+                now,
+                SNAPSHOT_PIPELINE_WINDOW,
+                self.vsr_config.prepare_retransmit_ms,
+            );
+            let desc = incoming.assembler.descriptor();
+            (incoming.source, desc.snapshot_op, desc.blake3_hash, indices)
+        };
+
+        for chunk_index in chunk_indices {
+            let req = VsrMessage::GetSnapshotChunk(GetSnapshotChunkMsg {
+                epoch: self.epoch,
+                view: self.view,
+                snapshot_op: snap_op,
+                blake3_hash: hash,
+                chunk_index,
+            });
+            self.push_send(source, req, actions, signer);
+        }
+    }
+
+    fn on_get_snapshot_chunk(
+        &self,
+        sender: PeerId,
+        msg: &GetSnapshotChunkMsg,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        if !self.config.contains(self.local_id) || !self.config.contains(sender) {
+            return;
+        }
+        let Some((descriptor, chunk_blake3, data)) = self
+            .snapshot_cache
+            .slice_chunk(&msg.blake3_hash, msg.chunk_index)
+        else {
+            return;
+        };
+        let resp = VsrMessage::SnapshotChunk(Box::new(SnapshotChunkMsg {
+            epoch: self.epoch,
+            view: self.view,
+            descriptor,
+            chunk_index: msg.chunk_index,
+            chunk_blake3,
+            data,
+        }));
+        self.push_send(sender, resp, actions, signer);
+    }
+
+    fn on_snapshot_chunk(
+        &mut self,
+        now: SimInstant,
+        sender: PeerId,
+        msg: SnapshotChunkMsg,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        let authorized = {
+            let Some(ref incoming) = self.incoming_snapshot else {
+                return;
+            };
+            (sender == incoming.source || self.config.contains(sender))
+                && msg.descriptor.blake3_hash == incoming.assembler.descriptor().blake3_hash
+        };
+        if !authorized {
+            return;
+        }
+
+        if self.status == ReplicaStatus::Normal || self.primary() == Some(sender) {
+            self.last_primary_activity = now;
+        }
+        if self.status == ReplicaStatus::ViewChange {
+            self.view_change_started_at = now;
+        }
+
+        let complete = {
+            let Some(ref mut incoming) = self.incoming_snapshot else {
+                return;
+            };
+            if let Err(err) =
+                incoming
+                    .assembler
+                    .insert_chunk(msg.chunk_index, msg.chunk_blake3, msg.data)
+            {
+                warn!(
+                    sender = %sender.fmt_short(),
+                    chunk = msg.chunk_index,
+                    "discarded invalid snapshot chunk: {err}"
+                );
+                return;
+            }
+            incoming.assembler.is_complete()
+        };
+
+        if complete {
+            let Some(incoming) = self.incoming_snapshot.take() else {
+                return;
+            };
+            let source = incoming.source;
+            let pending = incoming.pending;
+            let descriptor = incoming.assembler.descriptor().clone();
+            let Ok(bytes) = incoming.assembler.finish() else {
+                return;
+            };
+            self.complete_pending_snapshot_install(
+                now,
+                source,
+                pending,
+                &descriptor,
+                bytes,
+                actions,
+                signer,
+            );
+        } else if !self.streaming_transport {
+            self.pump_snapshot_requests(now, actions, signer);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "completes deferred consensus state transitions once out-of-band snapshot assembly finishes"
+    )]
+    fn complete_pending_snapshot_install(
+        &mut self,
+        now: SimInstant,
+        source: PeerId,
+        pending: PendingSnapshotInstall,
+        descriptor: &SnapshotDescriptor,
+        bytes: Vec<u8>,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        match pending {
+            PendingSnapshotInstall::NewState {
+                epoch,
+                view,
+                commit_op,
+                entries,
+            } => {
+                if epoch != self.epoch
+                    || view < self.view
+                    || self.status == ReplicaStatus::Recovering
+                {
+                    return;
+                }
+                if self.config.primary_for_view(view) != Some(source) {
+                    return;
+                }
+                if view > self.view {
+                    self.view = view;
+                    self.last_normal_view = view;
+                    self.status = ReplicaStatus::Normal;
+                }
+                if self.status != ReplicaStatus::Normal {
+                    return;
+                }
+                let Some(restored) = self.install_snapshot_if_newer(descriptor.snapshot_op, &bytes)
+                else {
+                    return;
+                };
+                self.finish_new_state(source, commit_op, entries, restored, actions, signer);
+            }
+            PendingSnapshotInstall::StartView(msg) => {
+                if msg.epoch != self.epoch
+                    || msg.view < self.view
+                    || (msg.view == self.view
+                        && self.status == ReplicaStatus::Normal
+                        && self.op_number >= msg.op_number)
+                {
+                    return;
+                }
+                let Some(primary) = self.config.primary_for_view(msg.view) else {
+                    return;
+                };
+                let Some(restored) = self.install_snapshot_if_newer(msg.snapshot_op, &bytes) else {
+                    return;
+                };
+                self.finish_start_view(now, primary, &msg, restored, actions);
+            }
+            PendingSnapshotInstall::DoViewChange {
+                view,
+                max_commit,
+                best_dvc,
+            } => {
+                if self.status != ReplicaStatus::ViewChange
+                    || self.view != view
+                    || self.config.primary_for_view(view) != Some(self.local_id)
+                {
+                    return;
+                }
+                let Some(restored) = self.install_snapshot_if_newer(best_dvc.snapshot_op, &bytes)
+                else {
+                    return;
+                };
+                self.finish_do_view_change(now, view, max_commit, &best_dvc, restored, actions);
+            }
+            PendingSnapshotInstall::Recovery { epoch, view, ps } => {
+                if self.status != ReplicaStatus::Recovering {
+                    return;
+                }
+                self.finish_recovery(now, epoch, view, ps, Some(bytes), actions);
+            }
+            PendingSnapshotInstall::EpochTransition { msg } => {
+                if msg.new_epoch <= self.epoch || !msg.new_config.contains(self.local_id) {
+                    return;
+                }
+                self.finish_epoch_transition(now, msg, Some(bytes), actions);
+            }
+        }
     }
 
     fn handle_persisted(
@@ -2720,6 +3457,7 @@ impl<S: StateMachine> VsrEngine<S> {
     }
 
     fn build_do_view_change(&self, view: ViewNumber) -> DoViewChangeMsg {
+        let (snapshot, snapshot_descriptor) = self.snapshot_wire_payload();
         DoViewChangeMsg {
             epoch: self.epoch,
             view,
@@ -2727,7 +3465,8 @@ impl<S: StateMachine> VsrEngine<S> {
             op_number: self.op_number,
             commit_op: self.commit_op,
             snapshot_op: self.snapshot_op,
-            snapshot: (self.snapshot_op.0 > 0).then(|| self.snapshot_bytes.clone()),
+            snapshot,
+            snapshot_descriptor,
             entries: self.log_entries(),
             replica: self.local_id,
         }
@@ -2852,6 +3591,20 @@ impl<O> PendingPersist<O> {
     }
 }
 
+fn cap_entries_to_budget(entries: Vec<LogEntry>, max_bytes: usize) -> Vec<LogEntry> {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for entry in entries {
+        let est = postcard::to_allocvec(&entry).map_or(256, |b| b.len());
+        if !out.is_empty() && used.saturating_add(est) > max_bytes {
+            break;
+        }
+        used = used.saturating_add(est);
+        out.push(entry);
+    }
+    out
+}
+
 const fn msg_epoch(msg: &VsrMessage) -> Option<EpochNumber> {
     match msg {
         VsrMessage::Prepare(m) => Some(m.epoch),
@@ -2865,7 +3618,10 @@ const fn msg_epoch(msg: &VsrMessage) -> Option<EpochNumber> {
         VsrMessage::StartView(m) => Some(m.epoch),
         VsrMessage::NewState(m) => Some(m.epoch),
         VsrMessage::EpochTransition(m) => Some(m.new_epoch),
-        VsrMessage::Recovery { .. } | VsrMessage::RecoveryResponse(_) => None,
+        VsrMessage::Recovery { .. }
+        | VsrMessage::RecoveryResponse(_)
+        | VsrMessage::GetSnapshotChunk(_)
+        | VsrMessage::SnapshotChunk(_) => None,
     }
 }
 

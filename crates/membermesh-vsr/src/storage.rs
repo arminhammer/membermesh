@@ -12,7 +12,7 @@ use crate::{EpochNumber, LogEntry, OpNumber, PersistRequest, ReplicaConfig, View
 const WAL_MAGIC: [u8; 4] = *b"MVW1";
 const SNAP_MAGIC: [u8; 4] = *b"MVS1";
 const RECORD_HEADER_LEN: usize = 4 + 4 + 32; // magic + len(u32 LE) + blake3(32)
-const MAX_WAL_RECORD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_WAL_RECORD_BYTES: usize = 128 * 1024 * 1024;
 
 /// Behavior when encountering an incomplete trailing WAL frame during [`FileWalStorage::open`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -290,6 +290,50 @@ impl VsrStorage for FileWalStorage {
 
     fn persist(&mut self, req: &PersistRequest) -> Result<(), VsrError> {
         let rec = WalRecord::from(req);
+        if let (Some(snap_op), Some(snap_bytes)) = (req.snapshot_op, req.snapshot.as_ref()) {
+            let snap = SnapshotRecord {
+                epoch: req.epoch,
+                view: req.view,
+                last_normal_view: req.last_normal_view,
+                commit_op: req.commit_op,
+                config: req.config.clone(),
+                snapshot_op: snap_op,
+                snapshot: snap_bytes.clone(),
+            };
+            let snap_frame = encode_framed_record(SNAP_MAGIC, &snap)?;
+            let snap_tmp = self.dir.join("snapshot.bin.tmp");
+            write_all_synced(&snap_tmp, &snap_frame)?;
+            fs::rename(&snap_tmp, &self.snapshot_path)
+                .map_err(|err| VsrError::Storage(err.to_string()))?;
+            sync_dir(&self.dir)?;
+
+            let next = apply_wal_record(self.state.take(), &rec);
+            let wal_tmp = self.dir.join("wal.log.tmp");
+            if next.entries.is_empty() && next.commit_op == snap_op {
+                write_all_synced(&wal_tmp, &[])?;
+            } else {
+                let tail_rec = WalRecord {
+                    epoch: next.epoch,
+                    view: next.view,
+                    last_normal_view: next.last_normal_view,
+                    commit_op: next.commit_op,
+                    config: next.config.clone(),
+                    replace_uncommitted: req.replace_uncommitted,
+                    snapshot_op: None,
+                    snapshot: None,
+                    entries: next.entries.clone(),
+                };
+                let wal_frame = encode_framed_record(WAL_MAGIC, &tail_rec)?;
+                write_all_synced(&wal_tmp, &wal_frame)?;
+            }
+            fs::rename(&wal_tmp, &self.wal_path)
+                .map_err(|err| VsrError::Storage(err.to_string()))?;
+            sync_dir(&self.dir)?;
+
+            self.state = Some(next);
+            return Ok(());
+        }
+
         let frame = encode_framed_record(WAL_MAGIC, &rec)?;
         let mut file = OpenOptions::new()
             .create(true)
@@ -385,15 +429,45 @@ impl VsrStorage for FileWalStorage {
 }
 
 fn apply_wal_record(prev: Option<PersistedState>, rec: &WalRecord) -> PersistedState {
-    let (prev_snapshot_op, prev_snapshot, mut log_map) = match prev {
+    if let Some(ref st) = prev
+        && rec.epoch < st.epoch
+    {
+        return st.clone();
+    }
+
+    let (
+        prev_epoch,
+        prev_view,
+        prev_last_normal_view,
+        prev_commit_op,
+        prev_snapshot_op,
+        prev_snapshot,
+        mut log_map,
+    ) = match prev {
         Some(st) => {
             let mut map = BTreeMap::new();
             for entry in st.entries {
                 map.insert(entry.op, entry);
             }
-            (st.snapshot_op, st.snapshot, map)
+            (
+                Some(st.epoch),
+                st.view,
+                st.last_normal_view,
+                st.commit_op,
+                st.snapshot_op,
+                st.snapshot,
+                map,
+            )
         }
-        None => (OpNumber(0), Vec::new(), BTreeMap::new()),
+        None => (
+            None,
+            ViewNumber(0),
+            ViewNumber(0),
+            OpNumber(0),
+            OpNumber(0),
+            Vec::new(),
+            BTreeMap::new(),
+        ),
     };
 
     let (snapshot_op, snapshot) = match (rec.snapshot_op, rec.snapshot.as_ref()) {
@@ -401,8 +475,20 @@ fn apply_wal_record(prev: Option<PersistedState>, rec: &WalRecord) -> PersistedS
         _ => (prev_snapshot_op, prev_snapshot),
     };
 
+    let commit_op = prev_commit_op.max(rec.commit_op);
+    let view = if prev_epoch == Some(rec.epoch) {
+        prev_view.max(rec.view)
+    } else {
+        rec.view
+    };
+    let last_normal_view = if prev_epoch == Some(rec.epoch) {
+        prev_last_normal_view.max(rec.last_normal_view)
+    } else {
+        rec.last_normal_view
+    };
+
     if rec.replace_uncommitted {
-        let cutoff = rec.commit_op.max(snapshot_op);
+        let cutoff = commit_op.max(snapshot_op);
         log_map.retain(|&op, _| op <= cutoff);
     }
 
@@ -415,9 +501,9 @@ fn apply_wal_record(prev: Option<PersistedState>, rec: &WalRecord) -> PersistedS
 
     PersistedState {
         epoch: rec.epoch,
-        view: rec.view,
-        last_normal_view: rec.last_normal_view,
-        commit_op: rec.commit_op,
+        view,
+        last_normal_view,
+        commit_op,
         config: rec.config.clone(),
         snapshot_op,
         snapshot,
@@ -709,5 +795,61 @@ mod tests {
             FileWalStorage::open(&dir.0, WalLoadMode::RecoverTornTail),
             Err(VsrError::CorruptStorage(_))
         ));
+    }
+
+    #[test]
+    fn persist_with_snapshot_offloads_to_snapshot_bin_and_preserves_monotonic_epoch() {
+        let dir = TempDir::new("wal-persist-snap");
+        let cfg = test_config();
+        let big_snap = vec![0x5A_u8; 512 * 1024];
+
+        let mut wal = FileWalStorage::open(&dir.0, WalLoadMode::Strict).expect("open");
+        wal.persist(&make_req(1, 1, 1, &cfg)).expect("p1");
+        wal.persist(&PersistRequest {
+            id: PersistId(2),
+            epoch: EpochNumber(1),
+            view: ViewNumber(2),
+            last_normal_view: ViewNumber(2),
+            commit_op: OpNumber(5),
+            config: cfg.clone(),
+            entries: vec![LogEntry {
+                epoch: EpochNumber(1),
+                view: ViewNumber(2),
+                op: OpNumber(6),
+                operation: LogOperation::Command {
+                    client_id: ClientId(1),
+                    request_id: RequestId(6),
+                    payload: b"cmd-6".to_vec(),
+                },
+            }],
+            replace_uncommitted: true,
+            snapshot_op: Some(OpNumber(5)),
+            snapshot: Some(big_snap.clone()),
+        })
+        .expect("persist snapshot");
+
+        // Snapshot was routed to snapshot.bin, keeping wal.log compact.
+        assert!(wal.snapshot_path().exists());
+        let wal_size = fs::metadata(wal.wal_path()).expect("wal meta").len();
+        assert!(wal_size < 4096, "expected compact wal.log, got {wal_size}");
+
+        // Simulate stale epoch-0 persist (e.g. partial crash before WAL rename): must not regress.
+        let mut stale_req = make_req(3, 2, 2, &cfg);
+        stale_req.epoch = EpochNumber(0);
+        let older_record = WalRecord::from(&stale_req);
+        let merged = apply_wal_record(wal.load().expect("load"), &older_record);
+        assert_eq!(merged.epoch, EpochNumber(1));
+        assert_eq!(merged.view, ViewNumber(2));
+        assert_eq!(merged.commit_op, OpNumber(5));
+        assert_eq!(merged.snapshot_op, OpNumber(5));
+        drop(wal);
+
+        let reopened = FileWalStorage::open(&dir.0, WalLoadMode::Strict).expect("reopen");
+        let loaded = reopened.load().expect("load").expect("state");
+        assert_eq!(loaded.epoch, EpochNumber(1));
+        assert_eq!(loaded.snapshot_op, OpNumber(5));
+        assert_eq!(loaded.snapshot, big_snap);
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries.first().map(|e| e.op), Some(OpNumber(6)));
     }
 }
