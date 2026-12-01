@@ -8,10 +8,43 @@
     clippy::indexing_slicing
 )]
 
+use std::collections::BTreeMap;
+
 use membermesh_vsr::{
-    ClientId, GroupId, LeaderOnlyStateMachine, OpNumber, ReplicaConfig, RequestId, ViewNumber,
-    VsrConfig, VsrError, VsrFaultProfile, VsrSimCluster,
+    ClientId, FencingToken, GroupId, LeaderOnlyStateMachine, OpNumber, ReplicaConfig,
+    ReplicaStatus, RequestId, StateMachine, ViewNumber, VsrConfig, VsrError, VsrFaultProfile,
+    VsrSimCluster,
 };
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+struct KvStateMachine {
+    map: BTreeMap<String, String>,
+}
+
+impl StateMachine for KvStateMachine {
+    type Output = Option<String>;
+
+    fn apply(&mut self, _token: FencingToken, command: &[u8]) -> Self::Output {
+        let text = std::str::from_utf8(command).ok()?;
+        let (k, v) = text.split_once('=')?;
+        self.map.insert(k.to_owned(), v.to_owned());
+        Some(v.to_owned())
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        postcard::to_allocvec(&self.map).expect("serialize KV snapshot")
+    }
+
+    fn restore(&mut self, snapshot: &[u8]) -> Result<(), VsrError> {
+        if snapshot.is_empty() {
+            self.map.clear();
+            return Ok(());
+        }
+        self.map = postcard::from_bytes(snapshot)
+            .map_err(|err| VsrError::StateMachine(err.to_string()))?;
+        Ok(())
+    }
+}
 
 #[test]
 fn dst_survives_packet_loss_and_reordering_across_seeds() {
@@ -177,4 +210,173 @@ fn dst_epoch_reconfiguration_expand_and_shrink_voters() {
     }
     // Check unused PeerId import cleanly.
     assert_eq!(cluster.peer_id("r3"), Some(r3_id));
+}
+
+#[test]
+fn dst_durable_crash_and_restart_preserves_state_and_safety() {
+    for seed in 20..=24 {
+        let mut cluster = VsrSimCluster::new(
+            &["r0", "r1", "r2", "r3", "r4"],
+            GroupId::from_label(b"dst-durable-restart"),
+            VsrConfig::lan().with_snapshot_interval(3),
+            |_| KvStateMachine::default(),
+            seed,
+        )
+        .expect("init cluster");
+        cluster.set_fault_profile(VsrFaultProfile {
+            drop_pct: 10,
+            net_min_ms: 1,
+            net_max_ms: 20,
+            persist_min_ms: 1,
+            persist_max_ms: 6,
+        });
+
+        let batch1 = ["k1=v1", "k2=v2", "k1=v1b", "k3=v3", "k4=v4"];
+        for (idx, cmd) in batch1.iter().enumerate() {
+            let primary = cluster.primary_name().unwrap_or_else(|| "r0".to_owned());
+            cluster.propose(
+                &primary,
+                ClientId(1),
+                RequestId(u64::try_from(idx + 1).unwrap()),
+                cmd.as_bytes().to_vec(),
+            );
+            cluster.advance_by(70).expect("batch1 step");
+        }
+        cluster.run_until_quiescent(2_000).expect("settle batch1");
+
+        // Crash backup r1 and primary, let quorum elect new view, then durably restart both.
+        cluster.crash("r1");
+        let old_primary = cluster.primary_name().expect("active primary");
+        cluster.crash(&old_primary);
+        cluster.advance_by(600).expect("failover view change");
+        cluster.run_until_quiescent(1_500).expect("settle view");
+
+        cluster
+            .restart_durable("r1", KvStateMachine::default())
+            .expect("durable restart r1");
+        cluster
+            .restart_durable(&old_primary, KvStateMachine::default())
+            .expect("durable restart old_primary");
+
+        let new_primary = cluster.primary_name().expect("new primary");
+        cluster.propose(&new_primary, ClientId(1), RequestId(6), b"k5=v5".to_vec());
+        cluster.propose(&new_primary, ClientId(1), RequestId(7), b"k6=v6".to_vec());
+        cluster.advance_by(400).expect("heartbeat catch-up");
+        cluster.run_until_quiescent(3_000).expect("settle batch2");
+
+        let ref_snap = cluster.engine("r0").unwrap().state_machine().snapshot();
+        for name in ["r0", "r1", "r2", "r3", "r4"] {
+            let eng = cluster.engine(name).unwrap();
+            assert_eq!(eng.status(), ReplicaStatus::Normal);
+            assert_eq!(eng.commit_op(), OpNumber(7), "seed {seed} replica {name}");
+            assert_eq!(
+                eng.state_machine().snapshot(),
+                ref_snap,
+                "seed {seed} snapshot mismatch on {name}"
+            );
+        }
+        let kv: BTreeMap<String, String> = postcard::from_bytes(&ref_snap).expect("decode kv");
+        assert_eq!(kv.get("k1").map(String::as_str), Some("v1b"));
+        assert_eq!(kv.get("k6").map(String::as_str), Some("v6"));
+    }
+}
+
+#[test]
+fn dst_wiped_replica_recovers_via_vsr_recovery_and_becomes_primary() {
+    for seed in 30..=34 {
+        let mut cluster = VsrSimCluster::new(
+            &["r0", "r1", "r2"],
+            GroupId::from_label(b"dst-wiped-recovery"),
+            VsrConfig::lan(),
+            |_| KvStateMachine::default(),
+            seed,
+        )
+        .expect("init cluster");
+
+        for (i, cmd) in ["k1=v1", "k2=v2", "k1=v1b"].iter().enumerate() {
+            cluster.propose(
+                "r0",
+                ClientId(1),
+                RequestId(u64::try_from(i + 1).unwrap()),
+                cmd.as_bytes().to_vec(),
+            );
+        }
+        cluster
+            .run_until_quiescent(1_500)
+            .expect("commit initial 3");
+
+        cluster.crash("r1");
+        cluster
+            .restart_wiped("r1", None, None, KvStateMachine::default())
+            .expect("restart wiped r1");
+        cluster.run_until_quiescent(1_500).expect("recover r1");
+
+        let r1 = cluster.engine("r1").unwrap();
+        assert_eq!(r1.status(), ReplicaStatus::Normal);
+        assert_eq!(r1.commit_op(), OpNumber(3));
+        assert_eq!(cluster.recovery_count("r1"), 1);
+        assert_eq!(
+            r1.state_machine().snapshot(),
+            cluster.engine("r0").unwrap().state_machine().snapshot()
+        );
+
+        // Crash r0; recovered r1 leads view 1 and commits k4=v4 safely.
+        cluster.crash("r0");
+        cluster.advance_by(600).expect("view change after r0 crash");
+        cluster.run_until_quiescent(1_000).expect("settle view 1");
+        assert_eq!(cluster.primary_name().as_deref(), Some("r1"));
+        assert!(cluster.engine("r1").unwrap().view() >= ViewNumber(1));
+
+        cluster.propose("r1", ClientId(1), RequestId(4), b"k4=v4".to_vec());
+        cluster.run_until_quiescent(1_000).expect("commit k4=v4");
+        for name in ["r1", "r2"] {
+            let eng = cluster.engine(name).unwrap();
+            assert_eq!(eng.commit_op(), OpNumber(4));
+            let kv: BTreeMap<String, String> =
+                postcard::from_bytes(&eng.state_machine().snapshot()).expect("kv");
+            assert_eq!(kv.get("k1").map(String::as_str), Some("v1b"));
+            assert_eq!(kv.get("k4").map(String::as_str), Some("v4"));
+        }
+    }
+}
+
+#[test]
+fn dst_compacted_primary_catches_up_lagging_backup_via_snapshot() {
+    for seed in 40..=44 {
+        let mut cluster = VsrSimCluster::new(
+            &["r0", "r1", "r2"],
+            GroupId::from_label(b"dst-snapshot-catchup"),
+            VsrConfig::lan(),
+            |_| KvStateMachine::default(),
+            seed,
+        )
+        .expect("init cluster");
+
+        cluster.isolate("r2");
+        for (i, cmd) in ["a=1", "b=2", "a=10", "c=3", "d=4"].iter().enumerate() {
+            cluster.propose(
+                "r0",
+                ClientId(1),
+                RequestId(u64::try_from(i + 1).unwrap()),
+                cmd.as_bytes().to_vec(),
+            );
+        }
+        cluster
+            .run_until_quiescent(1_500)
+            .expect("commit 5 ops on majority");
+        assert!(cluster.compact_replica("r0").expect("compact r0"));
+        assert_eq!(cluster.engine("r0").unwrap().snapshot_op(), OpNumber(5));
+
+        cluster.heal_all();
+        cluster.propose("r0", ClientId(1), RequestId(6), b"e=5".to_vec());
+        cluster
+            .run_until_quiescent(2_000)
+            .expect("r2 catches up via snapshot");
+
+        let r0_snap = cluster.engine("r0").unwrap().state_machine().snapshot();
+        let r2 = cluster.engine("r2").unwrap();
+        assert!(r2.snapshot_op() >= OpNumber(5));
+        assert_eq!(r2.commit_op(), OpNumber(6));
+        assert_eq!(r2.state_machine().snapshot(), r0_snap);
+    }
 }

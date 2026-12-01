@@ -6,13 +6,15 @@
     clippy::needless_pass_by_value
 )]
 
+mod storage_recovery;
+
 use cucumber::{World, given, then, when};
 use membermesh_core::{ClaimSigner as _, PeerId};
 use membermesh_vsr::{
-    ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, Ed25519Signer, Ed25519Verifier, EpochNumber, GroupId,
-    LeaderAnnouncement, LeaderOnlyStateMachine, LogOperation, OpNumber, ReplicaConfig, RequestId,
-    SignedLeaderAnnouncement, SignedVsrEnvelope, ViewNumber, VsrConfig, VsrError, VsrMessage,
-    VsrSimCluster,
+    ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, Ed25519Signer, Ed25519Verifier, EpochNumber,
+    FileWalStorage, GroupId, LeaderAnnouncement, LeaderOnlyStateMachine, LogOperation, OpNumber,
+    PersistedState, ReplicaConfig, RequestId, SignedLeaderAnnouncement, SignedVsrEnvelope,
+    ViewNumber, VsrConfig, VsrError, VsrMessage, VsrSimCluster,
 };
 
 #[derive(Default, World)]
@@ -28,6 +30,9 @@ pub struct VsrWorld {
     pub leased_read_id: Option<u64>,
     pub next_client_req: u64,
     pub next_read_id: u64,
+    pub wal_dir: Option<storage_recovery::BddTempDir>,
+    pub wal_storage: Option<FileWalStorage>,
+    pub reloaded_state: Option<PersistedState>,
 }
 
 impl std::fmt::Debug for VsrWorld {
