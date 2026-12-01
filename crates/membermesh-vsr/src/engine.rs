@@ -530,8 +530,8 @@ impl<S: StateMachine> VsrEngine<S> {
             }
             if entry.op <= persisted.commit_op {
                 let token = FencingToken {
-                    epoch: persisted.epoch,
-                    view: persisted.view,
+                    epoch: entry.epoch,
+                    view: entry.view,
                     commit_op: entry.op,
                 };
                 if let LogOperation::Command {
@@ -1759,8 +1759,8 @@ impl<S: StateMachine> VsrEngine<S> {
 
             if let Some(entry) = self.log.get(&op).cloned() {
                 let token = FencingToken {
-                    epoch: self.epoch,
-                    view: self.view,
+                    epoch: entry.epoch,
+                    view: entry.view,
                     commit_op: op,
                 };
                 match entry.operation {
@@ -2851,8 +2851,8 @@ impl<S: StateMachine> VsrEngine<S> {
             }
             if entry.op <= self.commit_op {
                 let token = FencingToken {
-                    epoch: self.epoch,
-                    view: self.view,
+                    epoch: entry.epoch,
+                    view: entry.view,
                     commit_op: entry.op,
                 };
                 if let LogOperation::Command {
