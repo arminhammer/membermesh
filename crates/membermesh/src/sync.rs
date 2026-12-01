@@ -5,13 +5,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::core::{
+    ControlMessage, DEFAULT_MAX_CONTROL_BYTES, PeerId, decode_control, encode_control,
+};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
-};
-use membermesh_core::{
-    ControlMessage, DEFAULT_MAX_CONTROL_BYTES, PeerId, decode_control, encode_control,
 };
 use tracing::{Instrument as _, debug, info_span};
 
@@ -329,7 +329,7 @@ async fn read_bounded_frame(
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > max_bytes {
         return Err(MemberMeshError::Core(
-            membermesh_core::CoreError::FrameTooLarge {
+            crate::core::CoreError::FrameTooLarge {
                 size: len,
                 max: max_bytes,
             },
@@ -347,7 +347,7 @@ async fn write_bounded_frame(
     payload: &[u8],
 ) -> Result<(), MemberMeshError> {
     let len_u32 = u32::try_from(payload.len()).map_err(|_| {
-        MemberMeshError::Core(membermesh_core::CoreError::FrameTooLarge {
+        MemberMeshError::Core(crate::core::CoreError::FrameTooLarge {
             size: payload.len(),
             max: u32::MAX as usize,
         })

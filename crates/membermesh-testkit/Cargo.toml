@@ -16,7 +16,7 @@ bytes.workspace = true
 ed25519-dalek.workspace = true
 iroh.workspace = true
 iroh-gossip = { workspace = true, features = ["experimental-proto-internals"] }
-membermesh-core.workspace = true
+membermesh.workspace = true
 n0-future.workspace = true
 rand.workspace = true
 tokio.workspace = true

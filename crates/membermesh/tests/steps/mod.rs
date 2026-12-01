@@ -11,8 +11,8 @@ use std::{
 };
 
 use cucumber::World;
+use membermesh::core::{ControlMessage, MembershipEvent, MembershipTable};
 use membermesh::{ControlClient, MemberMesh};
-use membermesh_core::{ControlMessage, MembershipEvent, MembershipTable};
 use membermesh_testkit::{cluster::LocalIrohCluster, sim::SimCluster, trace::TraceRecorder};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
 use tokio::sync::Mutex;

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use membermesh_core::{ClaimSigner, ClaimVerifier, PeerId, SimInstant};
+use membermesh::core::{ClaimSigner, ClaimVerifier, PeerId, SimInstant};
 use tracing::{debug, info, warn};
 
 use crate::{

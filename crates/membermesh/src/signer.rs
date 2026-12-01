@@ -1,15 +1,15 @@
+use crate::core::{ClaimSigner, ClaimVerifier, CoreError, PeerId};
 use iroh::{EndpointId, SecretKey, Signature};
-use membermesh_core::{ClaimSigner, ClaimVerifier, CoreError, PeerId};
 
 use crate::{MemberMeshError, error::ExternalError};
 
-/// Converts an `iroh` [`EndpointId`] into a `membermesh-core` [`PeerId`].
+/// Converts an `iroh` [`EndpointId`] into a `membermesh::core` [`PeerId`].
 #[must_use]
 pub fn peer_id_from_endpoint(endpoint_id: EndpointId) -> PeerId {
     PeerId::from_bytes(*endpoint_id.as_bytes())
 }
 
-/// Converts a `membermesh-core` [`PeerId`] back into an `iroh` [`EndpointId`].
+/// Converts a `membermesh::core` [`PeerId`] back into an `iroh` [`EndpointId`].
 ///
 /// # Errors
 ///

@@ -5,8 +5,8 @@ use std::{
 
 use cucumber::{given, then, when};
 use iroh_gossip::{Gossip, TopicId};
+use membermesh::core::{MemberMetadata, ProtocolConfig};
 use membermesh::{MemberMesh, SYNC_ALPN, peer_id_from_endpoint};
-use membermesh_core::{MemberMetadata, ProtocolConfig};
 use membermesh_testkit::{
     cluster::{LocalIrohCluster, PartitionedHandler},
     trace::{ClusterTraceSample, NodeObservation},
@@ -65,7 +65,7 @@ async fn record_trace_sample(world: &mut MeshWorld, settled: bool, quorum: Optio
         let quorum_leader = quorum.and_then(|q| {
             let alive = roster
                 .iter()
-                .filter(|m| m.status == membermesh_core::MemberStatus::Alive)
+                .filter(|m| m.status == membermesh::core::MemberStatus::Alive)
                 .count();
             (alive >= q)
                 .then(|| roster.first().map(|m| m.peer_id))
@@ -88,7 +88,7 @@ async fn record_trace_sample(world: &mut MeshWorld, settled: bool, quorum: Optio
 fn roster_names_from_views(
     cluster: &LocalIrohCluster,
     all_names: &[String],
-    views: &[membermesh_core::MemberView],
+    views: &[membermesh::core::MemberView],
 ) -> Vec<String> {
     views
         .iter()

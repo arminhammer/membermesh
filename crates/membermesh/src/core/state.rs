@@ -1,12 +1,12 @@
 use std::{collections::BTreeMap, time::Duration};
 
-use crate::{
+use super::{
     AcceptAllPolicy, AddrHint, ClaimPolicy, ClaimSigner, ClaimVerifier, CoreError, Incarnation,
     IndirectKind, JoinOrder, MemberClaim, MemberMetadata, MemberStatus, PeerId, SessionId,
     SignedClaim, SignedIndirectAlert, SyncSnapshot,
 };
 
-/// Monotonic virtual timestamp in milliseconds used inside `membermesh-core`.
+/// Monotonic virtual timestamp in milliseconds used inside `membermesh::core`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct SimInstant(pub u64);
 
@@ -1136,7 +1136,7 @@ mod tests {
                 let mut state = MemberEntryState::from_claim(claim);
                 if let Some((al_inc, kind, rep, al_sig)) = maybe_alert {
                     let alert = SignedIndirectAlert {
-                        payload: crate::IndirectAlertPayload {
+                        payload: crate::core::IndirectAlertPayload {
                             subject: peer,
                             session_id: SessionId(session),
                             incarnation: Incarnation(al_inc),

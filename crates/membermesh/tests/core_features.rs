@@ -1,4 +1,4 @@
-//! Cucumber BDD test runner for `membermesh-core`.
+//! Cucumber BDD test runner for `membermesh::core`.
 
 #![allow(
     clippy::unwrap_used,
@@ -7,7 +7,7 @@
     clippy::indexing_slicing
 )]
 
-mod steps;
+mod core_steps;
 
 use std::{
     collections::BTreeMap,
@@ -67,7 +67,7 @@ async fn main() {
         }
     });
 
-    let result = steps::CoreWorld::cucumber()
+    let result = core_steps::CoreWorld::cucumber()
         .max_concurrent_scenarios(concurrency)
         .fail_on_skipped()
         .before(move |_feature, _rule, scenario, _world| {
@@ -82,7 +82,7 @@ async fn main() {
                 Box::pin(async {})
             },
         )
-        .filter_run("tests/features", |feature, rule, scenario| {
+        .filter_run("tests/core_features", |feature, rule, scenario| {
             !(skipped(&feature.tags)
                 || rule.is_some_and(|r| skipped(&r.tags))
                 || skipped(&scenario.tags))

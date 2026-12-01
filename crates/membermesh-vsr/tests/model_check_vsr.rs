@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use membermesh_core::{ClaimSigner, ClaimVerifier, CoreError, PeerId, SimInstant};
+use membermesh::core::{ClaimSigner, ClaimVerifier, CoreError, PeerId, SimInstant};
 use membermesh_vsr::{
     ClientId, EpochNumber, FencingToken, GroupId, LeaderOnlyStateMachine, LogOperation, OpNumber,
     ReplicaConfig, ReplicaStatus, RequestId, SignedVsrEnvelope, ViewNumber, VsrAction, VsrConfig,

@@ -5,10 +5,10 @@ use std::{
 };
 
 use iroh::Endpoint;
+use membermesh::core::{MemberStatus, MemberView, PeerAge, PeerId, SimInstant};
 use membermesh::{
     IrohSigner, IrohVerifier, MemberMesh, endpoint_id_from_peer, peer_id_from_endpoint,
 };
-use membermesh_core::{MemberStatus, MemberView, PeerAge, PeerId, SimInstant};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{Instrument as _, debug, debug_span, info_span};
 

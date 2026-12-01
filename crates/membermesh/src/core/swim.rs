@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use crate::{
+use super::{
     CoreError, DEFAULT_MAX_GOSSIP_BYTES, GossipEnvelope, GossipItem, GossipMessage, PeerId,
     SimInstant,
 };
@@ -9,7 +9,7 @@ use crate::{
 /// Maximum Lifeguard Local Health Awareness (LHA) score (`0..=8`).
 pub const MAX_LHA_SCORE: u8 = 8;
 
-/// Protocol timing and failure-detection configuration for [`crate::Engine`].
+/// Protocol timing and failure-detection configuration for [`super::Engine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ProtocolConfig {

@@ -1,5 +1,5 @@
 use cucumber::{given, then, when};
-use membermesh_core::ProtocolConfig;
+use membermesh::core::ProtocolConfig;
 use membermesh_testkit::{gossip_cosim::GossipCosimCluster, sim::SimCluster};
 
 use super::CoreWorld;

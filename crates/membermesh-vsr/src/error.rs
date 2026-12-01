@@ -1,4 +1,4 @@
-use membermesh_core::PeerId;
+use membermesh::core::PeerId;
 use thiserror::Error;
 
 use crate::{ReplicaStatus, ViewNumber};

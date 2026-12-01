@@ -584,7 +584,7 @@ fn read_wal_file(path: &Path, mode: WalLoadMode) -> Result<Vec<WalRecord>, VsrEr
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use membermesh_core::ClaimSigner as _;
+    use membermesh::core::ClaimSigner as _;
 
     use super::*;
     use crate::{ClientId, Ed25519Signer, LogOperation, PersistId, RequestId};

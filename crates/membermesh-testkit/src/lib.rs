@@ -5,9 +5,9 @@
 pub mod cluster;
 /// Deterministic Ed25519 signers and verifiers for tests.
 pub mod crypto;
-/// Co-simulator running `membermesh_core::Engine` over `iroh_gossip::proto::State`.
+/// Co-simulator running `membermesh::core::Engine` over `iroh_gossip::proto::State`.
 pub mod gossip_cosim;
-/// Deterministic virtual-clock network simulator for `membermesh_core::Engine`.
+/// Deterministic virtual-clock network simulator for `membermesh::core::Engine`.
 pub mod sim;
 /// Live cluster trace recorder and formal invariant checker.
 pub mod trace;

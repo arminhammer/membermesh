@@ -1,8 +1,8 @@
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
+use crate::core::{ClaimPolicy, CoreError, MemberClaim, SessionId};
 use iroh::EndpointId;
 use iroh_gossip::TopicId;
-use membermesh_core::{ClaimPolicy, CoreError, MemberClaim, SessionId};
 
 use crate::{MemberMeshError, signer::endpoint_id_from_peer, telemetry::MeshMetrics};
 

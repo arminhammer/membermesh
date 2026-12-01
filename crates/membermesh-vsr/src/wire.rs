@@ -1,5 +1,5 @@
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use membermesh_core::{ClaimSigner, ClaimVerifier, CoreError, PeerId};
+use membermesh::core::{ClaimSigner, ClaimVerifier, CoreError, PeerId};
 use serde::{Deserialize, Serialize};
 
 use crate::{EpochNumber, GroupId, LogEntry, OpNumber, ReplicaConfig, ViewNumber, VsrError};

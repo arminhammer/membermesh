@@ -10,8 +10,8 @@ use std::{
 use cucumber::{given, then, when};
 use iroh::RelayMode;
 use iroh_gossip::TopicId;
+use membermesh::core::ProtocolConfig;
 use membermesh::{DiscoveryConfig, MemberMesh, SharedSecretAdmission, peer_id_from_endpoint};
-use membermesh_core::ProtocolConfig;
 
 use super::MeshWorld;
 

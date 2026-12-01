@@ -16,7 +16,7 @@ Peer-to-peer cluster membership, deterministic join ordering, and advisory leade
 flowchart TB
     Caller["Application Caller"] --> MeshAPI["MemberMesh / MemberMeshBuilder / EventStream"]
     MeshAPI --> Actor["MeshActor Runtime (tokio + Semaphore RPCs)"]
-    Actor --> Engine["membermesh-core::Engine (Pure Sans-I/O SWIM + Lifeguard)"]
+    Actor --> Engine["membermesh::core::Engine (Pure Sans-I/O SWIM + Lifeguard)"]
     Engine --> CRDT["MembershipTable (Join-Semilattice CRDT)"]
     Actor --> GossipBridge["GossipBridge (iroh-gossip Topic / PlumTree)"]
     Actor --> Sync["ControlProtocol (/membermesh/1 QUIC RPC & Push/Pull Sync)"]
@@ -61,7 +61,7 @@ Apps already managing an `iroh::Endpoint` and `Router` can attach `membermesh` a
 # use iroh::{Endpoint, protocol::Router};
 # use iroh_gossip::{Gossip, TopicId};
 # use membermesh::{MemberMesh, SYNC_ALPN};
-# use membermesh_core::{MemberMetadata, ProtocolConfig};
+# use membermesh::{MemberMetadata, ProtocolConfig};
 # async fn attach_example(endpoint: Endpoint, topic: TopicId) -> Result<(), membermesh::MemberMeshError> {
 let gossip = Gossip::builder().spawn(endpoint.clone());
 let (prepared, control) = MemberMesh::prepare_attach(

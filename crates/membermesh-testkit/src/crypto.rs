@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use membermesh_core::{ClaimSigner, ClaimVerifier, CoreError, PeerId};
+use membermesh::core::{ClaimSigner, ClaimVerifier, CoreError, PeerId};
 
 /// Deterministic Ed25519 signer derived from a human-readable peer label for tests.
 #[derive(Debug, Clone)]

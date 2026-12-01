@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
+use crate::core::{MemberMetadata, ProtocolConfig};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
     endpoint::presets::{Minimal, N0},
 };
 use iroh_gossip::TopicId;
-use membermesh_core::{MemberMetadata, ProtocolConfig};
 
 use crate::{
     AdmissionPolicy, DiscoveryConfig, MemberMesh, MemberMeshError, OpenAdmission,
@@ -23,7 +23,6 @@ pub struct MemberMeshBuilder {
     bootstrap: Vec<EndpointAddr>,
     discovery: Option<DiscoveryConfig>,
     relay_mode: RelayMode,
-    #[cfg(feature = "otel")]
     meter: Option<opentelemetry::metrics::Meter>,
 }
 
@@ -40,7 +39,6 @@ impl MemberMeshBuilder {
             bootstrap: Vec::new(),
             discovery: None,
             relay_mode: RelayMode::Default,
-            #[cfg(feature = "otel")]
             meter: None,
         }
     }
@@ -104,7 +102,6 @@ impl MemberMeshBuilder {
     /// Configures a custom OpenTelemetry [`opentelemetry::metrics::Meter`] for this node.
     ///
     /// When omitted, `membermesh` uses `opentelemetry::global::meter(telemetry::METER_NAME)`.
-    #[cfg(feature = "otel")]
     #[must_use]
     pub fn meter(mut self, meter: opentelemetry::metrics::Meter) -> Self {
         self.meter = Some(meter);
@@ -140,7 +137,6 @@ impl MemberMeshBuilder {
             self.bootstrap,
             self.discovery,
             true,
-            #[cfg(feature = "otel")]
             self.meter,
         )
         .await

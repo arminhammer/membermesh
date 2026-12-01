@@ -7,11 +7,11 @@ use cucumber::{given, then, when};
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh_gossip::{Gossip, TopicId};
+use membermesh::core::{MemberMetadata, MembershipEvent, ProtocolConfig};
 use membermesh::{
     AdmissionPolicy, AllowListAdmission, EventStream, MemberMesh, OpenAdmission, SYNC_ALPN,
     SharedSecretAdmission, peer_id_from_endpoint,
 };
-use membermesh_core::{MemberMetadata, MembershipEvent, ProtocolConfig};
 use membermesh_testkit::cluster::{LocalIrohCluster, PartitionedHandler};
 use tokio::sync::Mutex;
 

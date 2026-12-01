@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use membermesh_core::{MemberView, PeerId, SessionId};
+use membermesh::core::{MemberView, PeerId, SessionId};
 
 /// Single sampled observation of a live cluster node's membership state.
 #[derive(Clone, Debug)]

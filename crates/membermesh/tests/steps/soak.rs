@@ -5,8 +5,8 @@ use std::{
 
 use cucumber::{given, then, when};
 use iroh_gossip::{Gossip, TopicId};
+use membermesh::core::{MemberMetadata, MemberStatus, ProtocolConfig};
 use membermesh::{MemberMesh, SYNC_ALPN, peer_id_from_endpoint};
-use membermesh_core::{MemberMetadata, MemberStatus, ProtocolConfig};
 use membermesh_testkit::{
     cluster::{LocalIrohCluster, PartitionedHandler},
     sim::SimCluster,

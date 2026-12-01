@@ -1,5 +1,5 @@
 use cucumber::{given, then, when};
-use membermesh_core::{
+use membermesh::core::{
     ClaimSigner as _, Incarnation, IndirectAlertPayload, IndirectKind, LocalNodeInit,
     MemberMetadata, MembershipTable, SessionId, SignedIndirectAlert, SimInstant,
 };
@@ -628,7 +628,7 @@ fn mark_dead_and_reap(world: &mut CoreWorld, target_name: String, dead_ms: u64, 
 fn merge_stale_snapshot(world: &mut CoreWorld, target_name: String) {
     let _ = target_name;
     let raw = world.last_encoded.as_ref().expect("stale snapshot");
-    let snap: membermesh_core::SyncSnapshot = postcard::from_bytes(raw).expect("decode snap");
+    let snap: membermesh::core::SyncSnapshot = postcard::from_bytes(raw).expect("decode snap");
     let alice_signer = world.peers.signer("alice").clone();
     let alice_table = world.tables.get_mut("alice").expect("alice");
     let _ = alice_table

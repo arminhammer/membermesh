@@ -1,12 +1,13 @@
 //! OpenTelemetry metric descriptors and internal instrumentation helpers for `membermesh`.
 
-#[cfg(feature = "otel")]
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
-#[cfg(feature = "otel")]
 use iroh_gossip::TopicId;
-use membermesh_core::{ControlMessage, MemberStatus, MembershipEvent};
+
+use crate::core::{ControlMessage, MemberStatus, MembershipEvent};
 
 /// OpenTelemetry meter name used by `membermesh`.
 pub const METER_NAME: &str = "membermesh";
@@ -42,11 +43,9 @@ pub const METRIC_ADMISSION_CHECKS_TOTAL: &str = "membermesh.admission.checks.tot
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MeshMetrics {
-    #[cfg(feature = "otel")]
     cell: Arc<OnceLock<Option<OtelInstruments>>>,
 }
 
-#[cfg(feature = "otel")]
 #[derive(Clone, Debug)]
 struct OtelInstruments {
     topic_label: String,
@@ -66,7 +65,6 @@ struct OtelInstruments {
     admission_checks_total: opentelemetry::metrics::Counter<u64>,
 }
 
-#[cfg(feature = "otel")]
 impl OtelInstruments {
     fn new(meter: &opentelemetry::metrics::Meter, topic_label: String) -> Self {
         Self {
@@ -133,7 +131,6 @@ impl OtelInstruments {
     }
 }
 
-#[cfg(feature = "otel")]
 pub(crate) fn format_topic_short(topic_id: TopicId) -> String {
     let [b0, b1, b2, b3, ..] = *topic_id.as_bytes();
     format!("{b0:02x}{b1:02x}{b2:02x}{b3:02x}")
@@ -141,23 +138,15 @@ pub(crate) fn format_topic_short(topic_id: TopicId) -> String {
 
 impl MeshMetrics {
     pub(crate) fn noop() -> Self {
-        #[cfg(feature = "otel")]
-        {
-            let cell = Arc::new(OnceLock::new());
-            let _ = cell.set(None);
-            Self { cell }
-        }
-        #[cfg(not(feature = "otel"))]
-        {
-            Self {}
-        }
+        let cell = Arc::new(OnceLock::new());
+        let _ = cell.set(None);
+        Self { cell }
     }
 
     pub(crate) fn lazy() -> Self {
         Self::default()
     }
 
-    #[cfg(feature = "otel")]
     pub(crate) fn init_with_optional_meter(
         &self,
         meter: Option<&opentelemetry::metrics::Meter>,
@@ -176,7 +165,6 @@ impl MeshMetrics {
         )));
     }
 
-    #[cfg(feature = "otel")]
     fn instruments(&self) -> Option<&OtelInstruments> {
         self.cell.get().and_then(Option::as_ref)
     }
@@ -188,7 +176,6 @@ impl MeshMetrics {
         lha_score: u8,
         is_leader: bool,
     ) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
             use opentelemetry::KeyValue;
 
@@ -205,7 +192,7 @@ impl MeshMetrics {
                         active = active.saturating_add(1);
                         suspect = suspect.saturating_add(1);
                     }
-                    MemberStatus::Dead | MemberStatus::Left | _ => {}
+                    MemberStatus::Dead | MemberStatus::Left => {}
                 }
             }
             let attrs = [KeyValue::new("topic", inst.topic_label.clone())];
@@ -216,14 +203,9 @@ impl MeshMetrics {
             inst.lha_score.record(u64::from(lha_score), &attrs);
             inst.is_leader.record(u64::from(is_leader), &attrs);
         }
-        #[cfg(not(feature = "otel"))]
-        {
-            let _ = (statuses, cluster_epoch, lha_score, is_leader);
-        }
     }
 
     pub(crate) fn record_event(&self, event: &MembershipEvent) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
             use opentelemetry::KeyValue;
 
@@ -235,14 +217,9 @@ impl MeshMetrics {
                 ],
             );
         }
-        #[cfg(not(feature = "otel"))]
-        {
-            let _ = event;
-        }
     }
 
     pub(crate) fn record_gossip_broadcast(&self, bytes: usize, succeeded: bool) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
             use opentelemetry::KeyValue;
 
@@ -257,14 +234,9 @@ impl MeshMetrics {
                 inst.gossip_broadcast_bytes.record(len_u64, &attrs);
             }
         }
-        #[cfg(not(feature = "otel"))]
-        {
-            let _ = (bytes, succeeded);
-        }
     }
 
     pub(crate) fn record_gossip_received(&self, kind: &'static str) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
             use opentelemetry::KeyValue;
 
@@ -276,10 +248,6 @@ impl MeshMetrics {
                 ],
             );
         }
-        #[cfg(not(feature = "otel"))]
-        {
-            let _ = kind;
-        }
     }
 
     pub(crate) fn record_rpc_sent(
@@ -288,7 +256,6 @@ impl MeshMetrics {
         outcome: &'static str,
         dur: Duration,
     ) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
             use opentelemetry::KeyValue;
 
@@ -299,28 +266,18 @@ impl MeshMetrics {
             inst.rpc_sent_total.add(1, &attrs);
             inst.rpc_duration_secs.record(dur.as_secs_f64(), &attrs);
         }
-        #[cfg(not(feature = "otel"))]
-        {
-            let _ = (method, outcome, dur);
-        }
     }
 
     pub(crate) fn record_rpc_received(&self, method: &'static str) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
             use opentelemetry::KeyValue;
 
             inst.rpc_received_total
                 .add(1, &[KeyValue::new("method", method)]);
         }
-        #[cfg(not(feature = "otel"))]
-        {
-            let _ = method;
-        }
     }
 
     pub(crate) fn record_admission(&self, allowed: bool) {
-        #[cfg(feature = "otel")]
         if let Some(inst) = self.instruments() {
             use opentelemetry::KeyValue;
 
@@ -333,10 +290,6 @@ impl MeshMetrics {
                 ],
             );
         }
-        #[cfg(not(feature = "otel"))]
-        {
-            let _ = allowed;
-        }
     }
 }
 
@@ -347,11 +300,9 @@ pub(crate) const fn control_method_label(msg: &ControlMessage) -> &'static str {
         ControlMessage::Nack { .. } => "nack",
         ControlMessage::PingReq { .. } => "ping_req",
         ControlMessage::PushPullSync(_) => "push_pull_sync",
-        _ => "other",
     }
 }
 
-#[cfg(feature = "otel")]
 const fn event_kind_label(event: &MembershipEvent) -> &'static str {
     match event {
         MembershipEvent::Joined(_) => "joined",
@@ -360,6 +311,5 @@ const fn event_kind_label(event: &MembershipEvent) -> &'static str {
         MembershipEvent::Failed(_) => "failed",
         MembershipEvent::Left(_) => "left",
         MembershipEvent::LeaderChanged { .. } => "leader_changed",
-        _ => "other",
     }
 }

@@ -14,7 +14,7 @@ use std::{
 };
 
 use cucumber::{given, then, when};
-use membermesh_core::ClaimSigner as _;
+use membermesh::core::ClaimSigner as _;
 use membermesh_vsr::{
     ClientId, Ed25519Signer, FileWalStorage, GroupId, LeaderOnlyStateMachine, LogEntry,
     LogOperation, OpNumber, PersistId, PersistRequest, ReplicaConfig, ReplicaStatus, RequestId,

@@ -4,13 +4,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use iroh::{Endpoint, EndpointAddr, EndpointId, address_lookup::memory::MemoryLookup};
-use iroh_gossip::{Gossip, TopicId};
-use membermesh_core::{
+use crate::core::{
     ControlMessage, Engine, EngineAction, EngineInput, LocalNodeInit, MemberMetadata, MemberStatus,
     MemberView, MembershipEvent, PeerAge, PeerId, ProtocolConfig, SessionId, SimInstant,
     SyncSnapshot,
 };
+use iroh::{Endpoint, EndpointAddr, EndpointId, address_lookup::memory::MemoryLookup};
+use iroh_gossip::{Gossip, TopicId};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{Instrument as _, debug, debug_span, info_span};
 
@@ -113,7 +113,7 @@ impl ControlHandler for ActorControlHandler {
                     }
                     reply_rx.await.ok().flatten()
                 }
-                ControlMessage::Ack { .. } | ControlMessage::Nack { .. } | _ => None,
+                ControlMessage::Ack { .. } | ControlMessage::Nack { .. } => None,
             }
         })
     }
@@ -255,12 +255,11 @@ pub(crate) async fn spawn_actor(
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
     internal_rx: mpsc::UnboundedReceiver<InternalMsg>,
     metrics: MeshMetrics,
-    #[cfg(feature = "otel")] meter: Option<opentelemetry::metrics::Meter>,
+    meter: Option<opentelemetry::metrics::Meter>,
 ) -> Result<SpawnedActor, MemberMeshError> {
     let local_peer = peer_id_from_endpoint(endpoint.id());
     let start_span = info_span!("membermesh.actor.start", local = %local_peer.fmt_short());
     async move {
-        #[cfg(feature = "otel")]
         metrics.init_with_optional_meter(meter.as_ref(), topic_id);
 
         let lookup = MemoryLookup::new();
@@ -765,8 +764,7 @@ async fn dispatch_actions(
                         }
                         ControlMessage::Ack { .. }
                         | ControlMessage::Nack { .. }
-                        | ControlMessage::PushPullSync(_)
-                        | _ => {
+                        | ControlMessage::PushPullSync(_) => {
                             let _ = client.send_one_way(to, &msg).await;
                         }
                     }
@@ -788,7 +786,6 @@ async fn dispatch_actions(
             EngineAction::ScheduleWakeup(at) => {
                 *next_wakeup = Some(at);
             }
-            _ => {}
         }
     }
 }

@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::{CoreError, PeerId, SignedClaim, SignedIndirectAlert};
+use super::{CoreError, PeerId, SignedClaim, SignedIndirectAlert};
 
 /// Current wire framing protocol version.
 pub const WIRE_VERSION: u8 = 1;
@@ -221,7 +221,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::{Incarnation, MemberClaim, MemberMetadata, MemberStatus, SessionId};
+    use crate::core::{Incarnation, MemberClaim, MemberMetadata, MemberStatus, SessionId};
 
     proptest! {
         #[test]
@@ -247,7 +247,7 @@ mod tests {
         fn metadata_bounds_are_enforced(len in 0usize..1024usize) {
             let bytes = vec![0xAB; len];
             let res = MemberMetadata::try_new(bytes);
-            if len <= crate::MAX_METADATA_BYTES {
+            if len <= crate::core::MAX_METADATA_BYTES {
                 prop_assert!(res.is_ok());
             } else {
                 let is_too_large = matches!(res, Err(CoreError::MetadataTooLarge { .. }));
@@ -287,7 +287,7 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
-    use crate::MemberMetadata;
+    use crate::core::MemberMetadata;
 
     #[kani::proof]
     fn verify_gossip_decode_panic_free() {
@@ -321,6 +321,6 @@ mod kani_proofs {
         kani::assume(len <= 1024);
         let bytes = vec![0u8; len];
         let res = MemberMetadata::try_new(bytes);
-        assert_eq!(res.is_ok(), len <= crate::MAX_METADATA_BYTES);
+        assert_eq!(res.is_ok(), len <= crate::core::MAX_METADATA_BYTES);
     }
 }

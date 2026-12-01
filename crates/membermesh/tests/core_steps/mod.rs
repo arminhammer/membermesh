@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use cucumber::{World, given, then, when};
-use membermesh_core::{CoreError, MemberClaim, MemberMetadata, MembershipTable, SignedClaim};
+use membermesh::core::{CoreError, MemberClaim, MemberMetadata, MembershipTable, SignedClaim};
 use membermesh_testkit::{
     crypto::PeerDirectory, gossip_cosim::GossipCosimCluster, sim::SimCluster,
 };
@@ -38,12 +38,12 @@ impl std::fmt::Debug for CoreWorld {
     }
 }
 
-#[given("the membermesh-core library is loaded")]
+#[given("the membermesh::core module is loaded")]
 fn core_loaded(_world: &mut CoreWorld) {}
 
 #[when("I query the crate version")]
 fn query_version(world: &mut CoreWorld) {
-    world.version = Some(membermesh_core::crate_version());
+    world.version = Some(membermesh::core::crate_version());
 }
 
 #[then("a non-empty version string is returned")]
