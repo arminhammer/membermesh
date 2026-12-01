@@ -411,9 +411,17 @@ impl<S: StateMachine> PreparedVsrRuntime<S> {
             transport,
             mesh: self.mesh,
             events_tx,
-            tasks: Arc::new(Mutex::new(vec![storage_handle, actor_handle])),
+            tasks: Arc::new(Mutex::new(RuntimeTasks {
+                actor: Some(actor_handle),
+                storage: Some(storage_handle),
+            })),
         }
     }
+}
+
+struct RuntimeTasks {
+    actor: Option<tokio::task::JoinHandle<()>>,
+    storage: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Live async runtime handle driving a [`VsrEngine`] over `/membermesh/vsr/1` QUIC streams.
@@ -424,7 +432,7 @@ pub struct VsrRuntime<S: StateMachine> {
     transport: VsrTransportClient,
     mesh: Option<MemberMesh>,
     events_tx: broadcast::Sender<VsrEvent>,
-    tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    tasks: Arc<Mutex<RuntimeTasks>>,
 }
 
 impl<S: StateMachine> Clone for VsrRuntime<S> {
@@ -748,16 +756,20 @@ impl<S: StateMachine> VsrRuntime<S> {
         self.events_tx.subscribe()
     }
 
-    /// Shuts down the VSR actor and sequential storage worker tasks.
+    /// Shuts down the VSR actor and waits for queued durable storage operations to drain.
     pub async fn shutdown(&self) {
-        let handles = if let Ok(mut guard) = self.tasks.lock() {
-            std::mem::take(&mut *guard)
+        let (actor, storage) = if let Ok(mut guard) = self.tasks.lock() {
+            (guard.actor.take(), guard.storage.take())
         } else {
-            Vec::new()
+            (None, None)
         };
-        for handle in handles {
-            handle.abort();
-            let _ = handle.await;
+        // Abort actor first so it drops `storage_tx`, letting `run_storage_worker` flush queued WAL/snapshots cleanly.
+        if let Some(actor) = actor {
+            actor.abort();
+            let _ = actor.await;
+        }
+        if let Some(storage) = storage {
+            let _ = storage.await;
         }
     }
 }
@@ -791,12 +803,7 @@ async fn run_storage_worker<O: Send + 'static>(
                     Ok(Err(msg)) => Some(msg),
                     Err(join_err) => Some(join_err.to_string()),
                 };
-                if actor_tx
-                    .send(InternalVsrMsg::PersistDone { id, err })
-                    .is_err()
-                {
-                    break;
-                }
+                let _ = actor_tx.send(InternalVsrMsg::PersistDone { id, err });
             }
             StorageOp::Compact { snap, done } => {
                 let snapshot_op = snap.snapshot_op;
