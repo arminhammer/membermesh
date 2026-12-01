@@ -33,6 +33,7 @@
 mod autopilot;
 mod engine;
 mod error;
+mod kv;
 mod runtime;
 /// Deterministic virtual-clock simulator and safety invariant checker for VSR clusters.
 pub mod sim;
@@ -50,6 +51,10 @@ pub use autopilot::{
 };
 pub use engine::{PersistRequest, VsrAction, VsrEngine, VsrInput};
 pub use error::VsrError;
+pub use kv::{
+    CasCondition, KvCommand, KvEntry, KvMutation, KvReadHandle, KvResponse, RedbKvStateMachine,
+    VsrKvStore,
+};
 pub use runtime::{
     PreparedVsrRuntime, VsrCommitResult, VsrEvent, VsrForwardedCommit, VsrRuntime,
     VsrRuntimeConfig, VsrStatusSnapshot,

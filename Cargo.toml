@@ -59,6 +59,7 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 postcard = { version = "1.1", features = ["alloc", "use-std"] }
 proptest = "1.12"
 rand = { version = "0.10", features = ["chacha"] }
+redb = "5"
 serde = { version = "1.0", features = ["derive"] }
 socket2 = "0.6"
 stateright = "0.31"

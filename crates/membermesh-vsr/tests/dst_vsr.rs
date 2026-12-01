@@ -11,9 +11,9 @@
 use std::collections::BTreeMap;
 
 use membermesh_vsr::{
-    ClientId, FencingToken, GroupId, LeaderOnlyStateMachine, OpNumber, ReplicaConfig,
-    ReplicaStatus, RequestId, StateMachine, ViewNumber, VsrConfig, VsrError, VsrFaultProfile,
-    VsrSimCluster,
+    CasCondition, ClientId, FencingToken, GroupId, KvCommand, KvMutation, KvResponse,
+    LeaderOnlyStateMachine, OpNumber, RedbKvStateMachine, ReplicaConfig, ReplicaStatus, RequestId,
+    StateMachine, ViewNumber, VsrConfig, VsrError, VsrFaultProfile, VsrSimCluster,
 };
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -585,4 +585,251 @@ fn dst_chunked_snapshot_view_change_start_view() {
     assert!(r2.snapshot_op() >= OpNumber(6));
     assert_eq!(r2.commit_op(), OpNumber(7));
     assert_eq!(r2.state_machine().snapshot(), r1_snap);
+}
+
+#[test]
+fn dst_redb_mvcc_kv_replication_cas_failover_and_streaming_compaction() {
+    let vsr_cfg = VsrConfig::lan()
+        .with_snapshot_chunk_bytes(512)
+        .with_inline_snapshot_threshold(256);
+
+    let mut cluster = VsrSimCluster::new(
+        &["r0", "r1", "r2"],
+        GroupId::from_label(b"dst-redb-mvcc-failover"),
+        vsr_cfg,
+        |_| RedbKvStateMachine::in_memory().expect("in_memory redb"),
+        88,
+    )
+    .expect("init redb cluster");
+
+    // 1. Put, overwrite, CAS (hit + conflict), and Batch.
+    cluster.propose(
+        "r0",
+        ClientId(1),
+        RequestId(1),
+        KvCommand::Put {
+            key: b"cfg/timeout".to_vec(),
+            value: b"10s".to_vec(),
+        }
+        .encode()
+        .unwrap(),
+    );
+    cluster.propose(
+        "r0",
+        ClientId(1),
+        RequestId(2),
+        KvCommand::Put {
+            key: b"cfg/timeout".to_vec(),
+            value: b"30s".to_vec(),
+        }
+        .encode()
+        .unwrap(),
+    );
+    cluster.propose(
+        "r0",
+        ClientId(1),
+        RequestId(3),
+        KvCommand::CompareAndSwap {
+            key: b"cfg/timeout".to_vec(),
+            expected: CasCondition::ModRevision(2),
+            new_value: Some(b"60s".to_vec()),
+        }
+        .encode()
+        .unwrap(),
+    );
+    cluster.propose(
+        "r0",
+        ClientId(1),
+        RequestId(4),
+        KvCommand::CompareAndSwap {
+            key: b"cfg/timeout".to_vec(),
+            expected: CasCondition::ModRevision(2),
+            new_value: Some(b"stale".to_vec()),
+        }
+        .encode()
+        .unwrap(),
+    );
+    cluster.propose(
+        "r0",
+        ClientId(1),
+        RequestId(5),
+        KvCommand::Batch {
+            mutations: vec![
+                KvMutation::Put {
+                    key: b"svc/a".to_vec(),
+                    value: b"alpha".to_vec(),
+                },
+                KvMutation::Put {
+                    key: b"svc/b".to_vec(),
+                    value: b"beta".to_vec(),
+                },
+            ],
+        }
+        .encode()
+        .unwrap(),
+    );
+    cluster
+        .run_until_quiescent(2_500)
+        .expect("commit initial MVCC ops");
+
+    // Verify CAS miss returned swapped: false deterministically.
+    let cas_miss_resp = &cluster
+        .committed("r0")
+        .unwrap()
+        .get(&OpNumber(4))
+        .unwrap()
+        .1;
+    assert!(matches!(
+        cas_miss_resp,
+        KvResponse::CompareAndSwap { swapped: false, .. }
+    ));
+
+    // 2. Isolate r2, write 6 large blobs + MVCC compact through rev 2, compact VSR on r0 & r1.
+    cluster.isolate("r2");
+    for i in 0..6_u64 {
+        let val = vec![b'X'; 2048];
+        cluster.propose(
+            "r0",
+            ClientId(1),
+            RequestId(6 + i),
+            KvCommand::Put {
+                key: format!("bulk/{i:02}").into_bytes(),
+                value: val,
+            }
+            .encode()
+            .unwrap(),
+        );
+    }
+    cluster.propose(
+        "r0",
+        ClientId(1),
+        RequestId(12),
+        KvCommand::Compact { up_to_revision: 2 }.encode().unwrap(),
+    );
+    cluster
+        .run_until_quiescent(3_000)
+        .expect("commit bulk + mvcc compact");
+    assert!(cluster.compact_replica("r0").expect("compact r0"));
+    assert!(cluster.compact_replica("r1").expect("compact r1"));
+
+    // 3. Crash r0, heal r2, view change to r1, stream redb chunked snapshot to r2, commit tail op.
+    cluster.crash("r0");
+    cluster.heal_all();
+    cluster.advance_by(1_000).expect("view change to r1");
+    cluster
+        .run_until_quiescent(5_000)
+        .expect("r2 catches up redb snapshot via StartView");
+
+    assert_eq!(cluster.primary_name().as_deref(), Some("r1"));
+    cluster.propose(
+        "r1",
+        ClientId(1),
+        RequestId(13),
+        KvCommand::Put {
+            key: b"post/vc".to_vec(),
+            value: b"ok".to_vec(),
+        }
+        .encode()
+        .unwrap(),
+    );
+    cluster
+        .run_until_quiescent(2_000)
+        .expect("commit post/vc on r1+r2");
+
+    let r1_sm = cluster.engine("r1").unwrap().state_machine();
+    let r2_sm = cluster.engine("r2").unwrap().state_machine();
+    assert_eq!(r2_sm.snapshot(), r1_sm.snapshot());
+
+    let r2_reader = r2_sm.reader();
+    assert_eq!(
+        r2_reader.get(b"cfg/timeout").unwrap().unwrap().value,
+        b"60s"
+    );
+    assert_eq!(
+        r2_reader.get_at(b"cfg/timeout", 2).unwrap().unwrap().value,
+        b"30s"
+    );
+    assert!(matches!(
+        r2_reader.get_at(b"cfg/timeout", 1),
+        Err(VsrError::StateMachine(_))
+    ));
+    let svc_keys: Vec<_> = r2_reader
+        .scan_prefix(b"svc/")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.key)
+        .collect();
+    assert_eq!(svc_keys, vec![b"svc/a".to_vec(), b"svc/b".to_vec()]);
+    assert_eq!(r2_reader.get(b"post/vc").unwrap().unwrap().value, b"ok");
+}
+
+#[test]
+fn dst_redb_mvcc_kv_wiped_recovery_and_epoch_reconfiguration() {
+    let vsr_cfg = VsrConfig::lan()
+        .with_snapshot_chunk_bytes(512)
+        .with_inline_snapshot_threshold(256);
+
+    let mut cluster = VsrSimCluster::new(
+        &["r0", "r1", "r2"],
+        GroupId::from_label(b"dst-redb-recovery-reconfig"),
+        vsr_cfg,
+        |_| RedbKvStateMachine::in_memory().expect("in_memory redb"),
+        91,
+    )
+    .expect("init redb cluster");
+
+    for i in 1..=6_u64 {
+        cluster.propose(
+            "r0",
+            ClientId(1),
+            RequestId(i),
+            KvCommand::Put {
+                key: format!("rec/{i:02}").into_bytes(),
+                value: vec![u8::try_from(i + 40).unwrap(); 2048],
+            }
+            .encode()
+            .unwrap(),
+        );
+    }
+    cluster.run_until_quiescent(2_500).expect("commit 6 blobs");
+    assert!(cluster.compact_replica("r0").expect("compact r0"));
+
+    // Wiped replica recovery of r1 into fresh in-memory redb instance.
+    cluster.crash("r1");
+    cluster
+        .restart_wiped(
+            "r1",
+            None,
+            Some(9991),
+            RedbKvStateMachine::in_memory().expect("fresh r1 redb"),
+        )
+        .expect("restart wiped r1");
+    cluster
+        .run_until_quiescent(5_000)
+        .expect("r1 multi-chunk redb recovery");
+
+    let r0_snap = cluster.engine("r0").unwrap().state_machine().snapshot();
+    assert_eq!(
+        cluster.engine("r1").unwrap().state_machine().snapshot(),
+        r0_snap
+    );
+
+    // Expand cluster to 4 voters adding r3 with fresh in-memory redb.
+    let r3_id = cluster
+        .add_joining_replica(
+            "r3",
+            RedbKvStateMachine::in_memory().expect("fresh r3 redb"),
+        )
+        .expect("join r3");
+    let mut v4 = cluster.engine("r0").unwrap().config().voters().to_vec();
+    v4.push(r3_id);
+    cluster.propose_reconfiguration("r0", ReplicaConfig::new(v4).unwrap());
+    cluster
+        .run_until_quiescent(5_000)
+        .expect("r3 epoch transition with chunked redb snapshot");
+
+    let r3 = cluster.engine("r3").unwrap();
+    assert_eq!(r3.epoch().0, 1);
+    assert_eq!(r3.status(), ReplicaStatus::Normal);
+    assert_eq!(r3.state_machine().snapshot(), r0_snap);
 }

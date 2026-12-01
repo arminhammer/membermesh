@@ -19,6 +19,7 @@ membermesh.workspace = true
 opentelemetry.workspace = true
 postcard.workspace = true
 rand.workspace = true
+redb.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
