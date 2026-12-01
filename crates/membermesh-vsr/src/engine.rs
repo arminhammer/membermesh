@@ -1,0 +1,2311 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use membermesh_core::{ClaimSigner, ClaimVerifier, PeerId, SimInstant};
+use tracing::{debug, info, warn};
+
+use crate::{
+    ClientId, DoViewChangeMsg, EpochNumber, EpochTransitionMsg, FencingToken, GroupId,
+    LeaderAnnouncement, LogEntry, LogOperation, NewStateMsg, OpNumber, PersistId, PrepareMsg,
+    ReplicaConfig, ReplicaStatus, RequestId, SignedLeaderAnnouncement, SignedVsrEnvelope,
+    StartViewMsg, StateMachine, ViewNumber, VsrConfig, VsrError, VsrMessage,
+};
+
+/// Durable state write requested by [`VsrEngine`] before emitting corresponding protocol effects.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PersistRequest {
+    /// Correlation identifier echoed back via [`VsrInput::Persisted`].
+    pub id: PersistId,
+    /// Configuration epoch to persist durably.
+    pub epoch: EpochNumber,
+    /// Active view number to persist durably.
+    pub view: ViewNumber,
+    /// Highest view in which the replica operated in [`ReplicaStatus::Normal`].
+    pub last_normal_view: ViewNumber,
+    /// Highest committed operation sequence to persist durably.
+    pub commit_op: OpNumber,
+    /// Active validated voter committee for `epoch`.
+    pub config: ReplicaConfig,
+    /// Log entries appended or replaced since the previous persisted frontier.
+    pub entries: Vec<LogEntry>,
+    /// Optional serialized state-machine snapshot (set on epoch catch-up transitions).
+    pub snapshot: Option<Vec<u8>>,
+}
+
+/// Inputs fed into the Sans-I/O [`VsrEngine`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum VsrInput {
+    /// Virtual or monotonic clock tick advancing timers, heartbeats, retransmits, and view changes.
+    Tick,
+    /// Inbound verified or unverified signed protocol envelope from a remote replica.
+    Envelope(Box<SignedVsrEnvelope>),
+    /// Notification that a requested [`PersistRequest`] is durably flushed to storage.
+    Persisted {
+        /// Matching [`PersistRequest::id`].
+        id: PersistId,
+    },
+    /// Client write proposal submitted to the cluster.
+    Propose {
+        /// Originating client identifier.
+        client_id: ClientId,
+        /// Per-client monotonic request sequence number.
+        request_id: RequestId,
+        /// Opaque command bytes passed to [`StateMachine::apply`].
+        payload: Vec<u8>,
+    },
+    /// Administrative proposal to change the voting committee in a single VSR epoch step.
+    ProposeReconfiguration {
+        /// Validated target voter committee for `epoch + 1`.
+        new_config: ReplicaConfig,
+    },
+    /// Clock-independent linearizable read using a quorum heartbeat round (`ReadIndex`).
+    RequestLinearizableRead {
+        /// Caller-supplied read correlation identifier.
+        read_id: u64,
+    },
+    /// Zero-RTT primary read gated by an active quorum-backed leader lease.
+    RequestLeasedRead {
+        /// Caller-supplied read correlation identifier.
+        read_id: u64,
+    },
+}
+
+impl VsrInput {
+    /// Convenience constructor wrapping `envelope` into [`VsrInput::Envelope`].
+    #[must_use]
+    pub fn envelope(envelope: SignedVsrEnvelope) -> Self {
+        Self::Envelope(Box::new(envelope))
+    }
+}
+
+/// Side effects emitted by [`VsrEngine::handle_input`] for the runtime or simulator to execute.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum VsrAction<O> {
+    /// Send a signed VSR protocol envelope to `to`.
+    Send {
+        /// Target replica identity.
+        to: PeerId,
+        /// Signed envelope payload.
+        envelope: Box<SignedVsrEnvelope>,
+    },
+    /// Persist state mutations before dependent outbound messages are released.
+    Persist(Box<PersistRequest>),
+    /// Notify caller that `op` committed and executed on [`StateMachine`].
+    Committed {
+        /// Committed 1-based log index.
+        op: OpNumber,
+        /// Monotonic consensus fencing token at commit time.
+        token: FencingToken,
+        /// Originating client ID, if `op` came from [`VsrInput::Propose`].
+        client_id: Option<ClientId>,
+        /// Originating request ID, if `op` came from [`VsrInput::Propose`].
+        request_id: Option<RequestId>,
+        /// Deterministic [`StateMachine::Output`].
+        output: O,
+    },
+    /// Linearizable `ReadIndex` round confirmed quorum primaryship at `token`.
+    LinearizableReadReady {
+        /// Caller-supplied read identifier.
+        read_id: u64,
+        /// Fencing token guaranteed to be >= any previously linearized write.
+        token: FencingToken,
+    },
+    /// Read request failed because leadership was lost or the lease expired.
+    ReadFailed {
+        /// Caller-supplied read identifier.
+        read_id: u64,
+        /// Reason the read could not be safely served.
+        error: VsrError,
+    },
+    /// Client write proposal was rejected locally.
+    ProposalRejected {
+        /// Originating client identifier.
+        client_id: ClientId,
+        /// Originating request identifier.
+        request_id: RequestId,
+        /// Rejection reason.
+        error: VsrError,
+    },
+    /// Reconfiguration proposal was rejected locally.
+    ReconfigurationRejected {
+        /// Rejection reason.
+        error: VsrError,
+    },
+    /// Local replica observed an updated primary or epoch/view leader transition.
+    LeaderChanged {
+        /// New fencing token for the active leader.
+        token: FencingToken,
+        /// Current deterministic primary replica.
+        primary: PeerId,
+    },
+    /// Cluster committed an epoch transition to `new_config`.
+    Reconfigured {
+        /// Newly activated epoch.
+        epoch: EpochNumber,
+        /// Newly activated voter set.
+        config: ReplicaConfig,
+    },
+    /// Signed leader announcement for distribution to non-voter mesh peers.
+    AnnounceLeader(Box<SignedLeaderAnnouncement>),
+    /// Schedule the next [`VsrInput::Tick`] at or before the returned virtual timestamp.
+    ScheduleWakeup(SimInstant),
+}
+
+#[derive(Clone, Debug)]
+struct ClientRecord<O> {
+    request_id: RequestId,
+    op: OpNumber,
+    result: Option<O>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingRead {
+    read_id: u64,
+    started_at: SimInstant,
+    min_commit_op: OpNumber,
+    acks: BTreeSet<PeerId>,
+}
+
+#[derive(Clone, Debug)]
+struct LeaseProbeRound {
+    started_at: SimInstant,
+    acks: BTreeSet<PeerId>,
+}
+
+#[derive(Clone, Debug)]
+struct DeferredSend {
+    to: PeerId,
+    message: VsrMessage,
+    require_same_epoch_view: Option<(EpochNumber, ViewNumber)>,
+}
+
+#[derive(Clone, Debug)]
+enum DeferredEvent<O> {
+    Committed {
+        op: OpNumber,
+        token: FencingToken,
+        client_id: Option<ClientId>,
+        request_id: Option<RequestId>,
+        output: O,
+    },
+    LeaderChanged {
+        token: FencingToken,
+        primary: PeerId,
+    },
+    Reconfigured {
+        epoch: EpochNumber,
+        config: ReplicaConfig,
+    },
+    AnnounceLeader(Box<SignedLeaderAnnouncement>),
+}
+
+#[derive(Clone, Debug)]
+struct PendingPersist<O> {
+    epoch: EpochNumber,
+    view: ViewNumber,
+    local_prepared_op: Option<OpNumber>,
+    sends: Vec<DeferredSend>,
+    events: Vec<DeferredEvent<O>>,
+}
+
+/// Pure Sans-I/O Viewstamped Replication Revisited (VSR) consensus state machine.
+///
+/// Replicas advance through deterministic `Tick`, inbound `SignedVsrEnvelope`, `Persisted`,
+/// `Propose`, reconfiguration, and read inputs without performing any direct I/O.
+pub struct VsrEngine<S: StateMachine> {
+    group_id: GroupId,
+    local_id: PeerId,
+    vsr_config: VsrConfig,
+    config: ReplicaConfig,
+    epoch: EpochNumber,
+    view: ViewNumber,
+    last_normal_view: ViewNumber,
+    status: ReplicaStatus,
+    op_number: OpNumber,
+    commit_op: OpNumber,
+    applied_op: OpNumber,
+    log: BTreeMap<OpNumber, LogEntry>,
+    state_machine: S,
+    client_table: BTreeMap<ClientId, ClientRecord<S::Output>>,
+    next_persist_id: PersistId,
+    pending_persists: BTreeMap<PersistId, PendingPersist<S::Output>>,
+    prepare_oks: BTreeMap<OpNumber, BTreeSet<PeerId>>,
+    prepare_last_sent: BTreeMap<OpNumber, SimInstant>,
+    start_view_change_votes: BTreeMap<ViewNumber, BTreeSet<PeerId>>,
+    do_view_change_msgs: BTreeMap<ViewNumber, BTreeMap<PeerId, DoViewChangeMsg>>,
+    pending_reconfig: Option<OpNumber>,
+    next_read_seq: u64,
+    pending_reads: BTreeMap<u64, PendingRead>,
+    lease_probes: BTreeMap<u64, LeaseProbeRound>,
+    lease_valid_until: Option<SimInstant>,
+    last_primary_activity: SimInstant,
+    last_heartbeat_sent: SimInstant,
+    last_view_change_sent: SimInstant,
+    view_change_started_at: SimInstant,
+}
+
+impl<S: StateMachine> VsrEngine<S> {
+    /// Creates a new VSR replica starting in epoch 0, view 0 with `ReplicaStatus::Normal`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError::InvalidConfiguration`] if `vsr_config` is invalid or `local_id` is
+    /// not a member of `config`.
+    pub fn new(
+        group_id: GroupId,
+        local_id: PeerId,
+        config: ReplicaConfig,
+        vsr_config: VsrConfig,
+        state_machine: S,
+        now: SimInstant,
+    ) -> Result<Self, VsrError> {
+        vsr_config.validate()?;
+        if !config.contains(local_id) {
+            return Err(VsrError::NotVoter {
+                peer_short: local_id.fmt_short(),
+            });
+        }
+        Ok(Self {
+            group_id,
+            local_id,
+            vsr_config,
+            config,
+            epoch: EpochNumber(0),
+            view: ViewNumber(0),
+            last_normal_view: ViewNumber(0),
+            status: ReplicaStatus::Normal,
+            op_number: OpNumber(0),
+            commit_op: OpNumber(0),
+            applied_op: OpNumber(0),
+            log: BTreeMap::new(),
+            state_machine,
+            client_table: BTreeMap::new(),
+            next_persist_id: PersistId(1),
+            pending_persists: BTreeMap::new(),
+            prepare_oks: BTreeMap::new(),
+            prepare_last_sent: BTreeMap::new(),
+            start_view_change_votes: BTreeMap::new(),
+            do_view_change_msgs: BTreeMap::new(),
+            pending_reconfig: None,
+            next_read_seq: 0,
+            pending_reads: BTreeMap::new(),
+            lease_probes: BTreeMap::new(),
+            lease_valid_until: None,
+            last_primary_activity: now,
+            last_heartbeat_sent: now,
+            last_view_change_sent: now,
+            view_change_started_at: now,
+        })
+    }
+
+    /// Creates a spare / incoming replica initialized for an active or upcoming group epoch.
+    ///
+    /// Unlike [`Self::new`], this permits `local_id` to start outside `config` so it can catch up
+    /// via [`VsrMessage::EpochTransition`] once a single-step reconfiguration adds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError::InvalidConfiguration`] if `vsr_config` is invalid.
+    pub fn new_joining(
+        group_id: GroupId,
+        local_id: PeerId,
+        known_config: ReplicaConfig,
+        vsr_config: VsrConfig,
+        state_machine: S,
+        now: SimInstant,
+    ) -> Result<Self, VsrError> {
+        vsr_config.validate()?;
+        Ok(Self {
+            group_id,
+            local_id,
+            vsr_config,
+            config: known_config,
+            epoch: EpochNumber(0),
+            view: ViewNumber(0),
+            last_normal_view: ViewNumber(0),
+            status: ReplicaStatus::Recovering,
+            op_number: OpNumber(0),
+            commit_op: OpNumber(0),
+            applied_op: OpNumber(0),
+            log: BTreeMap::new(),
+            state_machine,
+            client_table: BTreeMap::new(),
+            next_persist_id: PersistId(1),
+            pending_persists: BTreeMap::new(),
+            prepare_oks: BTreeMap::new(),
+            prepare_last_sent: BTreeMap::new(),
+            start_view_change_votes: BTreeMap::new(),
+            do_view_change_msgs: BTreeMap::new(),
+            pending_reconfig: None,
+            next_read_seq: 0,
+            pending_reads: BTreeMap::new(),
+            lease_probes: BTreeMap::new(),
+            lease_valid_until: None,
+            last_primary_activity: now,
+            last_heartbeat_sent: now,
+            last_view_change_sent: now,
+            view_change_started_at: now,
+        })
+    }
+
+    /// Returns the consensus [`GroupId`].
+    #[must_use]
+    pub const fn group_id(&self) -> GroupId {
+        self.group_id
+    }
+
+    /// Returns this replica's [`PeerId`].
+    #[must_use]
+    pub const fn local_id(&self) -> PeerId {
+        self.local_id
+    }
+
+    /// Returns the current configuration [`EpochNumber`].
+    #[must_use]
+    pub const fn epoch(&self) -> EpochNumber {
+        self.epoch
+    }
+
+    /// Returns the current [`ViewNumber`].
+    #[must_use]
+    pub const fn view(&self) -> ViewNumber {
+        self.view
+    }
+
+    /// Returns the latest normal-mode [`ViewNumber`].
+    #[must_use]
+    pub const fn last_normal_view(&self) -> ViewNumber {
+        self.last_normal_view
+    }
+
+    /// Returns the active [`ReplicaStatus`].
+    #[must_use]
+    pub const fn status(&self) -> ReplicaStatus {
+        self.status
+    }
+
+    /// Returns the active [`ReplicaConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &ReplicaConfig {
+        &self.config
+    }
+
+    /// Returns the VSR timing configuration.
+    #[must_use]
+    pub const fn vsr_config(&self) -> &VsrConfig {
+        &self.vsr_config
+    }
+
+    /// Returns the deterministic primary for the current view.
+    #[must_use]
+    pub fn primary(&self) -> Option<PeerId> {
+        self.config.primary_for_view(self.view)
+    }
+
+    /// Returns `true` if this replica is currently the [`ReplicaStatus::Normal`] primary.
+    #[must_use]
+    pub fn is_primary(&self) -> bool {
+        self.status == ReplicaStatus::Normal && self.primary() == Some(self.local_id)
+    }
+
+    /// Returns the highest operation number in the local log.
+    #[must_use]
+    pub const fn op_number(&self) -> OpNumber {
+        self.op_number
+    }
+
+    /// Returns the highest committed operation number known locally.
+    #[must_use]
+    pub const fn commit_op(&self) -> OpNumber {
+        self.commit_op
+    }
+
+    /// Returns the highest applied operation number on the local state machine.
+    #[must_use]
+    pub const fn applied_op(&self) -> OpNumber {
+        self.applied_op
+    }
+
+    /// Returns the current [`FencingToken`].
+    #[must_use]
+    pub const fn fencing_token(&self) -> FencingToken {
+        FencingToken {
+            epoch: self.epoch,
+            view: self.view,
+            commit_op: self.commit_op,
+        }
+    }
+
+    /// Returns `true` if this replica holds an active quorum-backed primary lease at `now`.
+    #[must_use]
+    pub fn is_lease_valid(&self, now: SimInstant) -> bool {
+        self.is_primary() && self.lease_valid_until.is_some_and(|until| now.0 < until.0)
+    }
+
+    /// Returns a reference to the deterministic state machine.
+    #[must_use]
+    pub const fn state_machine(&self) -> &S {
+        &self.state_machine
+    }
+
+    /// Returns the log entry at `op`, if present.
+    #[must_use]
+    pub fn log_entry(&self, op: OpNumber) -> Option<&LogEntry> {
+        self.log.get(&op)
+    }
+
+    /// Returns all log entries ordered by [`OpNumber`].
+    #[must_use]
+    pub fn log_entries(&self) -> Vec<LogEntry> {
+        self.log.values().cloned().collect()
+    }
+
+    /// Processes a single [`VsrInput`] at virtual timestamp `now`, returning deterministic [`VsrAction`]s.
+    pub fn handle_input(
+        &mut self,
+        now: SimInstant,
+        input: VsrInput,
+        signer: &impl ClaimSigner,
+        verifier: &impl ClaimVerifier,
+    ) -> Vec<VsrAction<S::Output>> {
+        let mut actions = Vec::new();
+        match input {
+            VsrInput::Tick => self.handle_tick(now, &mut actions, signer),
+            VsrInput::Envelope(envelope) => {
+                self.handle_envelope(now, *envelope, &mut actions, signer, verifier);
+            }
+            VsrInput::Persisted { id } => self.handle_persisted(id, &mut actions, signer),
+            VsrInput::Propose {
+                client_id,
+                request_id,
+                payload,
+            } => {
+                self.handle_propose(now, client_id, request_id, payload, &mut actions);
+            }
+            VsrInput::ProposeReconfiguration { new_config } => {
+                self.handle_propose_reconfiguration(now, new_config, &mut actions);
+            }
+            VsrInput::RequestLinearizableRead { read_id } => {
+                self.handle_linearizable_read(now, read_id, &mut actions, signer);
+            }
+            VsrInput::RequestLeasedRead { read_id } => {
+                self.handle_leased_read(now, read_id, &mut actions);
+            }
+        }
+        actions.push(VsrAction::ScheduleWakeup(self.compute_next_wakeup(now)));
+        actions
+    }
+
+    fn compute_next_wakeup(&self, now: SimInstant) -> SimInstant {
+        match self.status {
+            ReplicaStatus::Normal => {
+                if self.is_primary() {
+                    SimInstant(
+                        self.last_heartbeat_sent
+                            .0
+                            .saturating_add(self.vsr_config.heartbeat_interval_ms)
+                            .max(now.0.saturating_add(1)),
+                    )
+                } else {
+                    SimInstant(
+                        self.last_primary_activity
+                            .0
+                            .saturating_add(self.vsr_config.view_change_timeout_ms)
+                            .max(now.0.saturating_add(1)),
+                    )
+                }
+            }
+            ReplicaStatus::ViewChange => SimInstant(
+                self.last_view_change_sent
+                    .0
+                    .saturating_add(self.vsr_config.prepare_retransmit_ms)
+                    .min(
+                        self.view_change_started_at
+                            .0
+                            .saturating_add(self.vsr_config.view_change_timeout_ms),
+                    )
+                    .max(now.0.saturating_add(1)),
+            ),
+            ReplicaStatus::Recovering => {
+                SimInstant(now.0.saturating_add(self.vsr_config.heartbeat_interval_ms))
+            }
+        }
+    }
+
+    fn handle_tick(
+        &mut self,
+        now: SimInstant,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        if !self.config.contains(self.local_id) {
+            return;
+        }
+
+        match self.status {
+            ReplicaStatus::Normal => {
+                if self.is_primary() {
+                    self.tick_primary(now, actions, signer);
+                } else if now.0.saturating_sub(self.last_primary_activity.0)
+                    >= self.vsr_config.view_change_timeout_ms
+                {
+                    let next_view = self.view.next();
+                    self.enter_view_change(now, next_view, actions);
+                }
+            }
+            ReplicaStatus::ViewChange => {
+                if now.0.saturating_sub(self.view_change_started_at.0)
+                    >= self.vsr_config.view_change_timeout_ms
+                {
+                    let next_view = self.view.next();
+                    self.enter_view_change(now, next_view, actions);
+                } else if now.0.saturating_sub(self.last_view_change_sent.0)
+                    >= self.vsr_config.prepare_retransmit_ms
+                {
+                    self.retransmit_view_change(now, actions, signer);
+                }
+            }
+            ReplicaStatus::Recovering => {}
+        }
+    }
+
+    fn tick_primary(
+        &mut self,
+        now: SimInstant,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        // Expire any pending linearizable reads whose heartbeat rounds stalled beyond timeout.
+        let timeout_ms = self.vsr_config.view_change_timeout_ms;
+        let expired: Vec<u64> = self
+            .pending_reads
+            .iter()
+            .filter_map(|(&seq, pr)| {
+                (now.0.saturating_sub(pr.started_at.0) >= timeout_ms).then_some(seq)
+            })
+            .collect();
+        for seq in expired {
+            if let Some(pr) = self.pending_reads.remove(&seq) {
+                actions.push(VsrAction::ReadFailed {
+                    read_id: pr.read_id,
+                    error: VsrError::LeaseExpired,
+                });
+            }
+        }
+
+        // Retransmit unacknowledged Prepare messages if needed.
+        let retransmit_ms = self.vsr_config.prepare_retransmit_ms;
+        let unacked: Vec<OpNumber> = self
+            .log
+            .range(self.commit_op.next()..)
+            .filter_map(|(&op, _)| {
+                let last = self
+                    .prepare_last_sent
+                    .get(&op)
+                    .copied()
+                    .unwrap_or(SimInstant(0));
+                (now.0.saturating_sub(last.0) >= retransmit_ms).then_some(op)
+            })
+            .collect();
+        for op in unacked {
+            if let Some(entry) = self.log.get(&op).cloned() {
+                self.prepare_last_sent.insert(op, now);
+                let acks = self.prepare_oks.get(&op);
+                let msg = VsrMessage::Prepare(Box::new(PrepareMsg {
+                    epoch: self.epoch,
+                    view: self.view,
+                    op,
+                    entry,
+                    commit_op: self.commit_op,
+                }));
+                for &peer in self.config.voters() {
+                    if peer != self.local_id && !acks.is_some_and(|set| set.contains(&peer)) {
+                        self.push_send(peer, msg.clone(), actions, signer);
+                    }
+                }
+            }
+        }
+
+        // Periodic heartbeat + lease renewal probe.
+        if now.0.saturating_sub(self.last_heartbeat_sent.0) >= self.vsr_config.heartbeat_interval_ms
+        {
+            self.last_heartbeat_sent = now;
+            self.last_primary_activity = now;
+            self.next_read_seq = self.next_read_seq.saturating_add(1);
+            let seq = self.next_read_seq;
+            self.lease_probes.insert(
+                seq,
+                LeaseProbeRound {
+                    started_at: now,
+                    acks: BTreeSet::from([self.local_id]),
+                },
+            );
+            // Retain only recent probe rounds.
+            while self.lease_probes.len() > 16 {
+                if let Some(&oldest) = self.lease_probes.keys().next() {
+                    self.lease_probes.remove(&oldest);
+                }
+            }
+            if self.config.len() == 1 {
+                self.lease_valid_until = Some(SimInstant(
+                    now.0.saturating_add(self.vsr_config.lease_duration_ms),
+                ));
+            }
+            let hb = VsrMessage::Heartbeat {
+                epoch: self.epoch,
+                view: self.view,
+                commit_op: self.commit_op,
+                read_seq: seq,
+            };
+            self.broadcast_to_backups(&hb, actions, signer);
+        }
+    }
+
+    fn handle_propose(
+        &mut self,
+        now: SimInstant,
+        client_id: ClientId,
+        request_id: RequestId,
+        payload: Vec<u8>,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        if self.status != ReplicaStatus::Normal {
+            actions.push(VsrAction::ProposalRejected {
+                client_id,
+                request_id,
+                error: VsrError::NotNormal {
+                    status: self.status,
+                },
+            });
+            return;
+        }
+        if !self.is_primary() {
+            actions.push(VsrAction::ProposalRejected {
+                client_id,
+                request_id,
+                error: VsrError::NotPrimary {
+                    view: self.view,
+                    primary: self.primary(),
+                },
+            });
+            return;
+        }
+        if self.pending_reconfig.is_some() {
+            actions.push(VsrAction::ProposalRejected {
+                client_id,
+                request_id,
+                error: VsrError::ReconfigurationInProgress,
+            });
+            return;
+        }
+
+        if let Some(prev) = self.client_table.get(&client_id) {
+            if request_id == prev.request_id {
+                if let Some(output) = prev.result.clone() {
+                    actions.push(VsrAction::Committed {
+                        op: prev.op,
+                        token: self.fencing_token(),
+                        client_id: Some(client_id),
+                        request_id: Some(request_id),
+                        output,
+                    });
+                }
+                return;
+            }
+            if request_id < prev.request_id {
+                return;
+            }
+        }
+
+        let inflight = usize::try_from(self.op_number.0.saturating_sub(self.commit_op.0))
+            .unwrap_or(usize::MAX);
+        if inflight >= self.vsr_config.max_inflight_prepares {
+            actions.push(VsrAction::ProposalRejected {
+                client_id,
+                request_id,
+                error: VsrError::InvalidConfiguration("max_inflight_prepares reached".to_owned()),
+            });
+            return;
+        }
+
+        let op = self.op_number.next();
+        self.op_number = op;
+        let entry = LogEntry {
+            epoch: self.epoch,
+            view: self.view,
+            op,
+            operation: LogOperation::Command {
+                client_id,
+                request_id,
+                payload,
+            },
+        };
+        self.log.insert(op, entry.clone());
+        self.client_table.insert(
+            client_id,
+            ClientRecord {
+                request_id,
+                op,
+                result: None,
+            },
+        );
+        self.prepare_last_sent.insert(op, now);
+        self.last_primary_activity = now;
+
+        let msg = VsrMessage::Prepare(Box::new(PrepareMsg {
+            epoch: self.epoch,
+            view: self.view,
+            op,
+            entry: entry.clone(),
+            commit_op: self.commit_op,
+        }));
+        let sends: Vec<DeferredSend> = self
+            .config
+            .voters()
+            .iter()
+            .copied()
+            .filter(|&peer| peer != self.local_id)
+            .map(|peer| DeferredSend {
+                to: peer,
+                message: msg.clone(),
+                require_same_epoch_view: Some((self.epoch, self.view)),
+            })
+            .collect();
+
+        self.schedule_persist(vec![entry], None, Some(op), sends, Vec::new(), actions);
+    }
+
+    fn handle_propose_reconfiguration(
+        &mut self,
+        now: SimInstant,
+        new_config: ReplicaConfig,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        if self.status != ReplicaStatus::Normal {
+            actions.push(VsrAction::ReconfigurationRejected {
+                error: VsrError::NotNormal {
+                    status: self.status,
+                },
+            });
+            return;
+        }
+        if !self.is_primary() {
+            actions.push(VsrAction::ReconfigurationRejected {
+                error: VsrError::NotPrimary {
+                    view: self.view,
+                    primary: self.primary(),
+                },
+            });
+            return;
+        }
+        if self.pending_reconfig.is_some() {
+            actions.push(VsrAction::ReconfigurationRejected {
+                error: VsrError::ReconfigurationInProgress,
+            });
+            return;
+        }
+        if new_config == self.config {
+            actions.push(VsrAction::ReconfigurationRejected {
+                error: VsrError::InvalidConfiguration(
+                    "new_config is identical to active config".to_owned(),
+                ),
+            });
+            return;
+        }
+
+        let op = self.op_number.next();
+        self.op_number = op;
+        self.pending_reconfig = Some(op);
+        let new_epoch = self.epoch.next();
+        let entry = LogEntry {
+            epoch: self.epoch,
+            view: self.view,
+            op,
+            operation: LogOperation::Reconfiguration {
+                new_epoch,
+                new_config,
+            },
+        };
+        self.log.insert(op, entry.clone());
+        self.prepare_last_sent.insert(op, now);
+        self.last_primary_activity = now;
+
+        let msg = VsrMessage::Prepare(Box::new(PrepareMsg {
+            epoch: self.epoch,
+            view: self.view,
+            op,
+            entry: entry.clone(),
+            commit_op: self.commit_op,
+        }));
+        let sends: Vec<DeferredSend> = self
+            .config
+            .voters()
+            .iter()
+            .copied()
+            .filter(|&peer| peer != self.local_id)
+            .map(|peer| DeferredSend {
+                to: peer,
+                message: msg.clone(),
+                require_same_epoch_view: Some((self.epoch, self.view)),
+            })
+            .collect();
+
+        self.schedule_persist(vec![entry], None, Some(op), sends, Vec::new(), actions);
+    }
+
+    fn handle_linearizable_read(
+        &mut self,
+        now: SimInstant,
+        read_id: u64,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        if self.status != ReplicaStatus::Normal {
+            actions.push(VsrAction::ReadFailed {
+                read_id,
+                error: VsrError::NotNormal {
+                    status: self.status,
+                },
+            });
+            return;
+        }
+        if !self.is_primary() {
+            actions.push(VsrAction::ReadFailed {
+                read_id,
+                error: VsrError::NotPrimary {
+                    view: self.view,
+                    primary: self.primary(),
+                },
+            });
+            return;
+        }
+
+        if self.config.len() == 1 {
+            actions.push(VsrAction::LinearizableReadReady {
+                read_id,
+                token: self.fencing_token(),
+            });
+            return;
+        }
+
+        self.next_read_seq = self.next_read_seq.saturating_add(1);
+        let seq = self.next_read_seq;
+        self.pending_reads.insert(
+            seq,
+            PendingRead {
+                read_id,
+                started_at: now,
+                min_commit_op: self.commit_op,
+                acks: BTreeSet::from([self.local_id]),
+            },
+        );
+        self.lease_probes.insert(
+            seq,
+            LeaseProbeRound {
+                started_at: now,
+                acks: BTreeSet::from([self.local_id]),
+            },
+        );
+        self.last_heartbeat_sent = now;
+        let hb = VsrMessage::Heartbeat {
+            epoch: self.epoch,
+            view: self.view,
+            commit_op: self.commit_op,
+            read_seq: seq,
+        };
+        self.broadcast_to_backups(&hb, actions, signer);
+    }
+
+    fn handle_leased_read(
+        &self,
+        now: SimInstant,
+        read_id: u64,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        if self.status != ReplicaStatus::Normal {
+            actions.push(VsrAction::ReadFailed {
+                read_id,
+                error: VsrError::NotNormal {
+                    status: self.status,
+                },
+            });
+            return;
+        }
+        if !self.is_primary() {
+            actions.push(VsrAction::ReadFailed {
+                read_id,
+                error: VsrError::NotPrimary {
+                    view: self.view,
+                    primary: self.primary(),
+                },
+            });
+            return;
+        }
+        if self.is_lease_valid(now) {
+            actions.push(VsrAction::LinearizableReadReady {
+                read_id,
+                token: self.fencing_token(),
+            });
+        } else {
+            actions.push(VsrAction::ReadFailed {
+                read_id,
+                error: VsrError::LeaseExpired,
+            });
+        }
+    }
+
+    fn handle_envelope(
+        &mut self,
+        now: SimInstant,
+        envelope: SignedVsrEnvelope,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+        verifier: &impl ClaimVerifier,
+    ) {
+        if envelope.group_id != self.group_id {
+            return;
+        }
+        if let Err(err) = envelope.verify(verifier) {
+            warn!(sender = %envelope.sender.fmt_short(), "rejected unsigned/invalid VSR envelope: {err}");
+            return;
+        }
+        let sender = envelope.sender;
+        if sender == self.local_id {
+            return;
+        }
+
+        // Allow EpochTransition for recovering/joining nodes or stale epochs before voter check.
+        if let VsrMessage::EpochTransition(trans) = envelope.message {
+            self.on_epoch_transition(now, sender, *trans, actions);
+            return;
+        }
+
+        if !self.config.contains(self.local_id) || !self.config.contains(sender) {
+            return;
+        }
+
+        // If sender is lagging in an older epoch, help it catch up cleanly.
+        if msg_epoch(&envelope.message) < self.epoch {
+            let sync_msg = VsrMessage::EpochTransition(Box::new(EpochTransitionMsg {
+                new_epoch: self.epoch,
+                new_config: self.config.clone(),
+                commit_op: self.commit_op,
+                snapshot: self.state_machine.snapshot(),
+                entries: self.log_entries(),
+            }));
+            self.push_send(sender, sync_msg, actions, signer);
+            return;
+        }
+
+        match envelope.message {
+            VsrMessage::Prepare(msg) => self.on_prepare(now, sender, *msg, actions, signer),
+            VsrMessage::PrepareOk {
+                epoch,
+                view,
+                op,
+                replica,
+            } => self.on_prepare_ok(now, sender, epoch, view, op, replica, actions, signer),
+            VsrMessage::Commit {
+                epoch,
+                view,
+                commit_op,
+            } => self.on_commit(now, sender, epoch, view, commit_op, actions, signer),
+            VsrMessage::StartViewChange {
+                epoch,
+                view,
+                replica,
+            } => self.on_start_view_change(now, sender, epoch, view, replica, actions),
+            VsrMessage::DoViewChange(msg) => self.on_do_view_change(now, sender, *msg, actions),
+            VsrMessage::StartView(msg) => self.on_start_view(now, sender, &msg, actions),
+            VsrMessage::Heartbeat {
+                epoch,
+                view,
+                commit_op,
+                read_seq,
+            } => self.on_heartbeat(
+                now, sender, epoch, view, commit_op, read_seq, actions, signer,
+            ),
+            VsrMessage::HeartbeatAck {
+                epoch,
+                view,
+                read_seq,
+                replica,
+                ..
+            } => self.on_heartbeat_ack(now, sender, epoch, view, read_seq, replica, actions),
+            VsrMessage::GetState {
+                epoch,
+                view,
+                from_op,
+            } => self.on_get_state(sender, epoch, view, from_op, actions, signer),
+            VsrMessage::NewState(msg) => self.on_new_state(now, sender, *msg, actions),
+            VsrMessage::EpochTransition(_) => {}
+        }
+    }
+
+    fn on_prepare(
+        &mut self,
+        now: SimInstant,
+        sender: PeerId,
+        msg: PrepareMsg,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        if msg.epoch != self.epoch {
+            return;
+        }
+        if msg.view < self.view || (msg.view == self.view && self.status != ReplicaStatus::Normal) {
+            return;
+        }
+        if self.config.primary_for_view(msg.view) != Some(sender) {
+            return;
+        }
+        if msg.view > self.view {
+            // Lagging backup fell behind; ask primary for missing state / view transition.
+            let get_state = VsrMessage::GetState {
+                epoch: self.epoch,
+                view: msg.view,
+                from_op: self.op_number,
+            };
+            self.push_send(sender, get_state, actions, signer);
+            return;
+        }
+        if self.is_primary() {
+            return;
+        }
+
+        self.last_primary_activity = now;
+        let expected_next = self.op_number.next();
+        if msg.op > expected_next {
+            let get_state = VsrMessage::GetState {
+                epoch: self.epoch,
+                view: self.view,
+                from_op: self.op_number,
+            };
+            self.push_send(sender, get_state, actions, signer);
+            return;
+        }
+        if msg.op <= self.op_number {
+            // Re-acknowledge if we already hold an identical entry at `msg.op`.
+            if self.log.get(&msg.op).is_some_and(|e| e == &msg.entry) {
+                let ok = VsrMessage::PrepareOk {
+                    epoch: self.epoch,
+                    view: self.view,
+                    op: msg.op,
+                    replica: self.local_id,
+                };
+                self.push_send(sender, ok, actions, signer);
+            }
+            self.advance_commit_and_schedule(msg.commit_op, actions, signer);
+            return;
+        }
+
+        self.op_number = msg.op;
+        self.log.insert(msg.op, msg.entry.clone());
+        let mut events = Vec::new();
+        self.commit_up_to(msg.commit_op.min(self.op_number), &mut events);
+        let sends = vec![DeferredSend {
+            to: sender,
+            message: VsrMessage::PrepareOk {
+                epoch: self.epoch,
+                view: self.view,
+                op: msg.op,
+                replica: self.local_id,
+            },
+            require_same_epoch_view: Some((self.epoch, self.view)),
+        }];
+        self.schedule_persist(vec![msg.entry], None, None, sends, events, actions);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "VSR PrepareOk handler unpacks verified envelope metadata and replica state"
+    )]
+    fn on_prepare_ok(
+        &mut self,
+        now: SimInstant,
+        sender: PeerId,
+        epoch: EpochNumber,
+        view: ViewNumber,
+        op: OpNumber,
+        replica: PeerId,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        if replica != sender || epoch != self.epoch || view != self.view || !self.is_primary() {
+            return;
+        }
+        if op <= self.commit_op || !self.log.contains_key(&op) {
+            return;
+        }
+
+        self.last_primary_activity = now;
+        let acks = self.prepare_oks.entry(op).or_default();
+        acks.insert(replica);
+        self.try_commit_primary_prefix(actions, signer);
+    }
+
+    fn try_commit_primary_prefix(
+        &mut self,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        let quorum = self.config.quorum();
+        let mut next_target = self.commit_op.next();
+        let mut new_commit = self.commit_op;
+
+        while next_target <= self.op_number {
+            let count = self.prepare_oks.get(&next_target).map_or(0, BTreeSet::len);
+            if count >= quorum {
+                new_commit = next_target;
+                next_target = next_target.next();
+            } else {
+                break;
+            }
+        }
+
+        if new_commit > self.commit_op {
+            self.advance_commit_and_schedule(new_commit, actions, signer);
+        }
+    }
+
+    fn advance_commit_and_schedule(
+        &mut self,
+        target_commit: OpNumber,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        let capped = target_commit.min(self.op_number);
+        if capped <= self.commit_op {
+            return;
+        }
+        let prev_epoch = self.epoch;
+        let prev_view = self.view;
+        let prev_voters = self.config.voters().to_vec();
+        let was_primary = self.is_primary();
+
+        let mut events = Vec::new();
+        let epoch_changed = self.commit_up_to(capped, &mut events);
+
+        let mut sends = Vec::new();
+        if was_primary {
+            let commit_msg = VsrMessage::Commit {
+                epoch: prev_epoch,
+                view: prev_view,
+                commit_op: self.commit_op,
+            };
+            for peer in prev_voters {
+                if peer != self.local_id {
+                    sends.push(DeferredSend {
+                        to: peer,
+                        message: commit_msg.clone(),
+                        require_same_epoch_view: None,
+                    });
+                }
+            }
+            if epoch_changed {
+                let trans_msg = VsrMessage::EpochTransition(Box::new(EpochTransitionMsg {
+                    new_epoch: self.epoch,
+                    new_config: self.config.clone(),
+                    commit_op: self.commit_op,
+                    snapshot: self.state_machine.snapshot(),
+                    entries: self.log_entries(),
+                }));
+                for &peer in self.config.voters() {
+                    if peer != self.local_id {
+                        sends.push(DeferredSend {
+                            to: peer,
+                            message: trans_msg.clone(),
+                            require_same_epoch_view: None,
+                        });
+                    }
+                }
+                if let Ok(ann) = SignedLeaderAnnouncement::sign(
+                    LeaderAnnouncement {
+                        group_id: self.group_id,
+                        epoch: self.epoch,
+                        view: self.view,
+                        primary: self
+                            .config
+                            .primary_for_view(self.view)
+                            .unwrap_or(self.local_id),
+                        commit_op: self.commit_op,
+                        config_hash: self.config.config_hash(self.group_id),
+                    },
+                    signer,
+                ) {
+                    events.push(DeferredEvent::AnnounceLeader(Box::new(ann)));
+                }
+            }
+        }
+
+        let snapshot = epoch_changed.then(|| self.state_machine.snapshot());
+        self.schedule_persist(Vec::new(), snapshot, None, sends, events, actions);
+    }
+
+    fn commit_up_to(
+        &mut self,
+        target_commit: OpNumber,
+        events: &mut Vec<DeferredEvent<S::Output>>,
+    ) -> bool {
+        let capped = target_commit.min(self.op_number);
+        if capped <= self.commit_op {
+            return false;
+        }
+        let mut op = self.commit_op.next();
+        let mut reconfigured = false;
+
+        while op <= capped {
+            self.commit_op = op;
+            self.prepare_oks.remove(&op);
+            self.prepare_last_sent.remove(&op);
+
+            if let Some(entry) = self.log.get(&op).cloned() {
+                let token = FencingToken {
+                    epoch: self.epoch,
+                    view: self.view,
+                    commit_op: op,
+                };
+                match entry.operation {
+                    LogOperation::Command {
+                        client_id,
+                        request_id,
+                        payload,
+                    } => {
+                        let output = self.state_machine.apply(token, &payload);
+                        self.applied_op = op;
+                        self.client_table.insert(
+                            client_id,
+                            ClientRecord {
+                                request_id,
+                                op,
+                                result: Some(output.clone()),
+                            },
+                        );
+                        events.push(DeferredEvent::Committed {
+                            op,
+                            token,
+                            client_id: Some(client_id),
+                            request_id: Some(request_id),
+                            output,
+                        });
+                    }
+                    LogOperation::NoOp => {
+                        self.applied_op = op;
+                    }
+                    LogOperation::Reconfiguration {
+                        new_epoch,
+                        new_config,
+                    } => {
+                        self.applied_op = op;
+                        if new_epoch > self.epoch {
+                            self.epoch = new_epoch;
+                            self.view = ViewNumber(0);
+                            self.last_normal_view = ViewNumber(0);
+                            self.config = new_config.clone();
+                            self.status = if self.config.contains(self.local_id) {
+                                ReplicaStatus::Normal
+                            } else {
+                                ReplicaStatus::Recovering
+                            };
+                            self.pending_reconfig = None;
+                            self.prepare_oks.clear();
+                            self.prepare_last_sent.clear();
+                            self.start_view_change_votes.clear();
+                            self.do_view_change_msgs.clear();
+                            self.lease_valid_until = None;
+                            self.lease_probes.clear();
+                            reconfigured = true;
+
+                            let new_token = self.fencing_token();
+                            events.push(DeferredEvent::Reconfigured {
+                                epoch: self.epoch,
+                                config: new_config,
+                            });
+                            if let Some(primary) = self.config.primary_for_view(self.view) {
+                                events.push(DeferredEvent::LeaderChanged {
+                                    token: new_token,
+                                    primary,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            op = op.next();
+        }
+
+        reconfigured
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "VSR Commit handler unpacks verified envelope metadata and replica state"
+    )]
+    fn on_commit(
+        &mut self,
+        now: SimInstant,
+        sender: PeerId,
+        epoch: EpochNumber,
+        view: ViewNumber,
+        commit_op: OpNumber,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        if epoch != self.epoch || view != self.view || self.status != ReplicaStatus::Normal {
+            return;
+        }
+        if self.config.primary_for_view(view) != Some(sender) {
+            return;
+        }
+        self.last_primary_activity = now;
+        if commit_op > self.op_number {
+            let get_state = VsrMessage::GetState {
+                epoch: self.epoch,
+                view: self.view,
+                from_op: self.op_number,
+            };
+            self.push_send(sender, get_state, actions, signer);
+            return;
+        }
+        self.advance_commit_and_schedule(commit_op, actions, signer);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "VSR Heartbeat handler unpacks verified envelope metadata and replica state"
+    )]
+    fn on_heartbeat(
+        &mut self,
+        now: SimInstant,
+        sender: PeerId,
+        epoch: EpochNumber,
+        view: ViewNumber,
+        commit_op: OpNumber,
+        read_seq: u64,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        if epoch != self.epoch {
+            return;
+        }
+        if self.config.primary_for_view(view) != Some(sender) {
+            return;
+        }
+        if view < self.view {
+            return;
+        }
+        if view > self.view {
+            let get_state = VsrMessage::GetState {
+                epoch: self.epoch,
+                view,
+                from_op: self.op_number,
+            };
+            self.push_send(sender, get_state, actions, signer);
+            return;
+        }
+        if self.status != ReplicaStatus::Normal || self.is_primary() {
+            return;
+        }
+
+        self.last_primary_activity = now;
+        if commit_op > self.op_number {
+            let get_state = VsrMessage::GetState {
+                epoch: self.epoch,
+                view: self.view,
+                from_op: self.op_number,
+            };
+            self.push_send(sender, get_state, actions, signer);
+            return;
+        }
+        self.advance_commit_and_schedule(commit_op, actions, signer);
+
+        let ack = VsrMessage::HeartbeatAck {
+            epoch: self.epoch,
+            view: self.view,
+            commit_op: self.commit_op,
+            read_seq,
+            replica: self.local_id,
+        };
+        self.push_send(sender, ack, actions, signer);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "VSR HeartbeatAck handler tracks both linearizable read rounds and leader leases"
+    )]
+    fn on_heartbeat_ack(
+        &mut self,
+        now: SimInstant,
+        sender: PeerId,
+        epoch: EpochNumber,
+        view: ViewNumber,
+        read_seq: u64,
+        replica: PeerId,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        if replica != sender || epoch != self.epoch || view != self.view || !self.is_primary() {
+            return;
+        }
+        self.last_primary_activity = now;
+        let quorum = self.config.quorum();
+
+        if let Some(probe) = self.lease_probes.get_mut(&read_seq) {
+            probe.acks.insert(replica);
+            if probe.acks.len() >= quorum {
+                let candidate_until = SimInstant(
+                    probe
+                        .started_at
+                        .0
+                        .saturating_add(self.vsr_config.lease_duration_ms),
+                );
+                let replace = self
+                    .lease_valid_until
+                    .is_none_or(|cur| candidate_until.0 > cur.0);
+                if replace {
+                    self.lease_valid_until = Some(candidate_until);
+                }
+            }
+        }
+
+        let ready = if let Some(pending) = self.pending_reads.get_mut(&read_seq) {
+            pending.acks.insert(replica);
+            pending.acks.len() >= quorum
+        } else {
+            false
+        };
+        if ready && let Some(done) = self.pending_reads.remove(&read_seq) {
+            let token = FencingToken {
+                epoch: self.epoch,
+                view: self.view,
+                commit_op: self.commit_op.max(done.min_commit_op),
+            };
+            actions.push(VsrAction::LinearizableReadReady {
+                read_id: done.read_id,
+                token,
+            });
+        }
+    }
+
+    fn enter_view_change(
+        &mut self,
+        now: SimInstant,
+        target_view: ViewNumber,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        if target_view <= self.view && self.status == ReplicaStatus::ViewChange {
+            return;
+        }
+        info!(
+            group = %self.group_id.fmt_short(),
+            replica = %self.local_id.fmt_short(),
+            from_view = self.view.0,
+            to_view = target_view.0,
+            "entering VSR view change"
+        );
+        self.status = ReplicaStatus::ViewChange;
+        self.view = target_view;
+        self.lease_valid_until = None;
+        self.lease_probes.clear();
+        self.last_view_change_sent = now;
+        self.view_change_started_at = now;
+        self.fail_pending_reads(actions);
+
+        let votes = self.start_view_change_votes.entry(target_view).or_default();
+        votes.insert(self.local_id);
+
+        let msg = VsrMessage::StartViewChange {
+            epoch: self.epoch,
+            view: target_view,
+            replica: self.local_id,
+        };
+        let mut sends: Vec<DeferredSend> = self
+            .config
+            .voters()
+            .iter()
+            .copied()
+            .filter(|&peer| peer != self.local_id)
+            .map(|peer| DeferredSend {
+                to: peer,
+                message: msg.clone(),
+                require_same_epoch_view: Some((self.epoch, target_view)),
+            })
+            .collect();
+
+        // Single-node edge case or pre-collected StartViewChange votes.
+        self.maybe_emit_do_view_change(now, target_view, &mut sends, actions);
+
+        self.schedule_persist(Vec::new(), None, None, sends, Vec::new(), actions);
+    }
+
+    fn retransmit_view_change(
+        &mut self,
+        now: SimInstant,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        self.last_view_change_sent = now;
+        let view = self.view;
+        let quorum = self.config.quorum();
+        let have_svc_quorum = self
+            .start_view_change_votes
+            .get(&view)
+            .is_some_and(|set| set.len() >= quorum);
+
+        if have_svc_quorum {
+            if let Some(target_primary) = self.config.primary_for_view(view)
+                && target_primary != self.local_id
+            {
+                let dvc = VsrMessage::DoViewChange(Box::new(self.build_do_view_change(view)));
+                self.push_send(target_primary, dvc, actions, signer);
+            }
+        } else {
+            let svc = VsrMessage::StartViewChange {
+                epoch: self.epoch,
+                view,
+                replica: self.local_id,
+            };
+            self.broadcast_to_backups_and_primary(&svc, actions, signer);
+        }
+    }
+
+    fn on_start_view_change(
+        &mut self,
+        now: SimInstant,
+        sender: PeerId,
+        epoch: EpochNumber,
+        view: ViewNumber,
+        replica: PeerId,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        if replica != sender || epoch != self.epoch {
+            return;
+        }
+        if view < self.view {
+            return;
+        }
+        if view > self.view {
+            self.enter_view_change(now, view, actions);
+        }
+        if self.status != ReplicaStatus::ViewChange {
+            return;
+        }
+
+        let votes = self.start_view_change_votes.entry(view).or_default();
+        votes.insert(replica);
+
+        let mut sends = Vec::new();
+        self.maybe_emit_do_view_change(now, view, &mut sends, actions);
+        if !sends.is_empty() {
+            self.schedule_persist(Vec::new(), None, None, sends, Vec::new(), actions);
+        }
+    }
+
+    fn maybe_emit_do_view_change(
+        &mut self,
+        now: SimInstant,
+        view: ViewNumber,
+        sends: &mut Vec<DeferredSend>,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        let quorum = self.config.quorum();
+        let svc_count = self
+            .start_view_change_votes
+            .get(&view)
+            .map_or(0, BTreeSet::len);
+        if svc_count < quorum {
+            return;
+        }
+
+        let Some(target_primary) = self.config.primary_for_view(view) else {
+            return;
+        };
+        let dvc = self.build_do_view_change(view);
+        if target_primary == self.local_id {
+            let map = self.do_view_change_msgs.entry(view).or_default();
+            map.insert(self.local_id, dvc);
+            self.try_complete_view_change_as_primary(now, view, actions);
+        } else {
+            sends.push(DeferredSend {
+                to: target_primary,
+                message: VsrMessage::DoViewChange(Box::new(dvc)),
+                require_same_epoch_view: Some((self.epoch, view)),
+            });
+        }
+    }
+
+    fn on_do_view_change(
+        &mut self,
+        now: SimInstant,
+        sender: PeerId,
+        msg: DoViewChangeMsg,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        if msg.replica != sender || msg.epoch != self.epoch {
+            return;
+        }
+        if self.config.primary_for_view(msg.view) != Some(self.local_id) {
+            return;
+        }
+        if msg.view < self.view {
+            return;
+        }
+        if msg.view > self.view {
+            self.enter_view_change(now, msg.view, actions);
+        }
+        if self.status != ReplicaStatus::ViewChange || msg.view != self.view {
+            return;
+        }
+
+        let svc_votes = self.start_view_change_votes.entry(msg.view).or_default();
+        svc_votes.insert(msg.replica);
+        let view = msg.view;
+        let replica = msg.replica;
+        let local_dvc = self.build_do_view_change(view);
+        let dvc_map = self.do_view_change_msgs.entry(view).or_default();
+        dvc_map.insert(replica, msg);
+
+        // Ensure our own state is always included in the DoViewChange set.
+        dvc_map.entry(self.local_id).or_insert(local_dvc);
+
+        self.try_complete_view_change_as_primary(now, view, actions);
+    }
+
+    fn try_complete_view_change_as_primary(
+        &mut self,
+        now: SimInstant,
+        view: ViewNumber,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        if self.status != ReplicaStatus::ViewChange
+            || self.view != view
+            || self.config.primary_for_view(view) != Some(self.local_id)
+        {
+            return;
+        }
+        let quorum = self.config.quorum();
+        let Some(msgs) = self.do_view_change_msgs.get(&view) else {
+            return;
+        };
+        if msgs.len() < quorum {
+            return;
+        }
+
+        // Choose the DoViewChange log with max `(last_normal_view, op_number)` and highest commit_op.
+        let mut best: Option<&DoViewChangeMsg> = None;
+        let mut max_commit = self.commit_op;
+        for dvc in msgs.values() {
+            if dvc.commit_op > max_commit {
+                max_commit = dvc.commit_op;
+            }
+            let replace = match best {
+                None => true,
+                Some(cur) => {
+                    (dvc.last_normal_view, dvc.op_number) > (cur.last_normal_view, cur.op_number)
+                }
+            };
+            if replace {
+                best = Some(dvc);
+            }
+        }
+
+        let Some(best_dvc) = best.cloned() else {
+            return;
+        };
+
+        self.install_log_entries(&best_dvc.entries, best_dvc.op_number);
+        self.last_normal_view = view;
+        self.status = ReplicaStatus::Normal;
+        self.prepare_oks.clear();
+        self.prepare_last_sent.clear();
+        self.pending_reconfig = self.find_uncommitted_reconfig(max_commit);
+        self.lease_valid_until = None;
+        self.lease_probes.clear();
+
+        self.last_primary_activity = now;
+        self.last_heartbeat_sent = now;
+
+        // Track our own PrepareOk for any uncommitted operations carried into the new view.
+        let mut op_iter = max_commit.next();
+        while op_iter <= self.op_number {
+            self.prepare_oks
+                .entry(op_iter)
+                .or_default()
+                .insert(self.local_id);
+            op_iter = op_iter.next();
+        }
+
+        let start_view_msg = VsrMessage::StartView(Box::new(StartViewMsg {
+            epoch: self.epoch,
+            view,
+            op_number: self.op_number,
+            commit_op: max_commit.min(self.op_number),
+            entries: self.log_entries(),
+        }));
+
+        let mut events = Vec::new();
+        let prev_epoch = self.epoch;
+        let epoch_changed = self.commit_up_to(max_commit.min(self.op_number), &mut events);
+        if !epoch_changed {
+            events.push(DeferredEvent::LeaderChanged {
+                token: self.fencing_token(),
+                primary: self.local_id,
+            });
+        }
+
+        let mut sends: Vec<DeferredSend> = self
+            .config
+            .voters()
+            .iter()
+            .copied()
+            .filter(|&peer| peer != self.local_id)
+            .map(|peer| DeferredSend {
+                to: peer,
+                message: start_view_msg.clone(),
+                require_same_epoch_view: None,
+            })
+            .collect();
+
+        if epoch_changed {
+            let trans = VsrMessage::EpochTransition(Box::new(EpochTransitionMsg {
+                new_epoch: self.epoch,
+                new_config: self.config.clone(),
+                commit_op: self.commit_op,
+                snapshot: self.state_machine.snapshot(),
+                entries: self.log_entries(),
+            }));
+            for &peer in self.config.voters() {
+                if peer != self.local_id {
+                    sends.push(DeferredSend {
+                        to: peer,
+                        message: trans.clone(),
+                        require_same_epoch_view: None,
+                    });
+                }
+            }
+        } else if prev_epoch == self.epoch && self.config.len() == 1 {
+            self.lease_valid_until = Some(SimInstant(
+                now.0.saturating_add(self.vsr_config.lease_duration_ms),
+            ));
+        }
+
+        let persisted_entries = self.log_entries();
+        let snapshot = epoch_changed.then(|| self.state_machine.snapshot());
+        self.schedule_persist(persisted_entries, snapshot, None, sends, events, actions);
+    }
+
+    fn on_start_view(
+        &mut self,
+        now: SimInstant,
+        sender: PeerId,
+        msg: &StartViewMsg,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        if msg.epoch != self.epoch {
+            return;
+        }
+        if self.config.primary_for_view(msg.view) != Some(sender) {
+            return;
+        }
+        if msg.view < self.view
+            || (msg.view == self.view
+                && self.status == ReplicaStatus::Normal
+                && self.op_number >= msg.op_number)
+        {
+            return;
+        }
+        if sender == self.local_id {
+            return;
+        }
+
+        self.view = msg.view;
+        self.last_normal_view = msg.view;
+        self.status = ReplicaStatus::Normal;
+        self.last_primary_activity = now;
+        self.lease_valid_until = None;
+        self.lease_probes.clear();
+        self.fail_pending_reads(actions);
+
+        self.install_log_entries(&msg.entries, msg.op_number);
+        self.pending_reconfig = self.find_uncommitted_reconfig(msg.commit_op);
+
+        let mut sends = Vec::new();
+        let uncommitted_start = msg.commit_op.min(self.op_number).next();
+        let mut op = uncommitted_start;
+        while op <= self.op_number {
+            sends.push(DeferredSend {
+                to: sender,
+                message: VsrMessage::PrepareOk {
+                    epoch: self.epoch,
+                    view: self.view,
+                    op,
+                    replica: self.local_id,
+                },
+                require_same_epoch_view: Some((self.epoch, self.view)),
+            });
+            op = op.next();
+        }
+
+        let mut events = Vec::new();
+        let epoch_changed = self.commit_up_to(msg.commit_op.min(self.op_number), &mut events);
+        if !epoch_changed {
+            events.push(DeferredEvent::LeaderChanged {
+                token: self.fencing_token(),
+                primary: sender,
+            });
+        }
+
+        let persisted_entries = self.log_entries();
+        let snapshot = epoch_changed.then(|| self.state_machine.snapshot());
+        self.schedule_persist(persisted_entries, snapshot, None, sends, events, actions);
+    }
+
+    fn on_get_state(
+        &self,
+        sender: PeerId,
+        epoch: EpochNumber,
+        view: ViewNumber,
+        from_op: OpNumber,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        if epoch != self.epoch || view > self.view || self.status != ReplicaStatus::Normal {
+            return;
+        }
+        if view < self.view && self.config.primary_for_view(self.view) == Some(self.local_id) {
+            let sv = VsrMessage::StartView(Box::new(StartViewMsg {
+                epoch: self.epoch,
+                view: self.view,
+                op_number: self.op_number,
+                commit_op: self.commit_op,
+                entries: self.log_entries(),
+            }));
+            self.push_send(sender, sv, actions, signer);
+            return;
+        }
+        if !self.is_primary() {
+            return;
+        }
+
+        let entries: Vec<LogEntry> = self
+            .log
+            .range(from_op.next()..)
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        let ns = VsrMessage::NewState(Box::new(NewStateMsg {
+            epoch: self.epoch,
+            view: self.view,
+            commit_op: self.commit_op,
+            entries,
+        }));
+        self.push_send(sender, ns, actions, signer);
+    }
+
+    fn on_new_state(
+        &mut self,
+        now: SimInstant,
+        sender: PeerId,
+        msg: NewStateMsg,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        if msg.epoch != self.epoch || msg.view < self.view {
+            return;
+        }
+        if self.config.primary_for_view(msg.view) != Some(sender) {
+            return;
+        }
+        self.last_primary_activity = now;
+        if msg.view > self.view {
+            self.view = msg.view;
+            self.last_normal_view = msg.view;
+            self.status = ReplicaStatus::Normal;
+        }
+        if self.status != ReplicaStatus::Normal {
+            return;
+        }
+
+        let mut appended = Vec::new();
+        let mut sends = Vec::new();
+        for entry in msg.entries {
+            if entry.op == self.op_number.next() {
+                self.op_number = entry.op;
+                self.log.insert(entry.op, entry.clone());
+                appended.push(entry.clone());
+                sends.push(DeferredSend {
+                    to: sender,
+                    message: VsrMessage::PrepareOk {
+                        epoch: self.epoch,
+                        view: self.view,
+                        op: entry.op,
+                        replica: self.local_id,
+                    },
+                    require_same_epoch_view: Some((self.epoch, self.view)),
+                });
+            }
+        }
+        let mut events = Vec::new();
+        let epoch_changed = self.commit_up_to(msg.commit_op.min(self.op_number), &mut events);
+        if !appended.is_empty() || epoch_changed {
+            let snapshot = epoch_changed.then(|| self.state_machine.snapshot());
+            self.schedule_persist(appended, snapshot, None, sends, events, actions);
+        }
+    }
+
+    fn on_epoch_transition(
+        &mut self,
+        now: SimInstant,
+        sender: PeerId,
+        msg: EpochTransitionMsg,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        if msg.new_epoch <= self.epoch {
+            return;
+        }
+        let sender_authorized = self.config.contains(sender) || msg.new_config.contains(sender);
+        if !sender_authorized || !msg.new_config.contains(self.local_id) {
+            return;
+        }
+        if self.state_machine.restore(&msg.snapshot).is_err() {
+            return;
+        }
+
+        self.epoch = msg.new_epoch;
+        self.view = ViewNumber(0);
+        self.last_normal_view = ViewNumber(0);
+        self.config = msg.new_config.clone();
+        self.status = ReplicaStatus::Normal;
+        self.op_number = msg.commit_op;
+        self.commit_op = msg.commit_op;
+        self.applied_op = msg.commit_op;
+        self.log.clear();
+        for entry in msg.entries {
+            if entry.op <= msg.commit_op {
+                self.log.insert(entry.op, entry);
+            }
+        }
+        self.prepare_oks.clear();
+        self.prepare_last_sent.clear();
+        self.start_view_change_votes.clear();
+        self.do_view_change_msgs.clear();
+        self.pending_reconfig = None;
+        self.lease_valid_until = None;
+        self.lease_probes.clear();
+        self.last_primary_activity = now;
+        self.fail_pending_reads(actions);
+
+        let mut events = vec![DeferredEvent::Reconfigured {
+            epoch: self.epoch,
+            config: msg.new_config,
+        }];
+        if let Some(primary) = self.config.primary_for_view(self.view) {
+            events.push(DeferredEvent::LeaderChanged {
+                token: self.fencing_token(),
+                primary,
+            });
+        }
+        let persisted_entries = self.log_entries();
+        self.schedule_persist(
+            persisted_entries,
+            Some(msg.snapshot),
+            None,
+            Vec::new(),
+            events,
+            actions,
+        );
+    }
+
+    fn handle_persisted(
+        &mut self,
+        id: PersistId,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        let Some(pending) = self.pending_persists.remove(&id) else {
+            return;
+        };
+        let same_epoch_view = pending.epoch == self.epoch && pending.view == self.view;
+        let has_start_view = pending.sends_contain_start_view();
+
+        for event in pending.events {
+            match event {
+                DeferredEvent::Committed {
+                    op,
+                    token,
+                    client_id,
+                    request_id,
+                    output,
+                } => {
+                    actions.push(VsrAction::Committed {
+                        op,
+                        token,
+                        client_id,
+                        request_id,
+                        output,
+                    });
+                }
+                DeferredEvent::LeaderChanged { token, primary } => {
+                    actions.push(VsrAction::LeaderChanged { token, primary });
+                }
+                DeferredEvent::Reconfigured { epoch, config } => {
+                    actions.push(VsrAction::Reconfigured { epoch, config });
+                }
+                DeferredEvent::AnnounceLeader(ann) => {
+                    actions.push(VsrAction::AnnounceLeader(ann));
+                }
+            }
+        }
+
+        for send in pending.sends {
+            let allowed = match send.require_same_epoch_view {
+                Some((e, v)) => e == self.epoch && v == self.view,
+                None => true,
+            };
+            if allowed {
+                self.push_send(send.to, send.message, actions, signer);
+            }
+        }
+
+        if let Some(prepared_op) = pending.local_prepared_op
+            && same_epoch_view
+            && self.is_primary()
+            && self.log.contains_key(&prepared_op)
+            && prepared_op > self.commit_op
+        {
+            self.prepare_oks
+                .entry(prepared_op)
+                .or_default()
+                .insert(self.local_id);
+            self.try_commit_primary_prefix(actions, signer);
+        }
+
+        if self.status == ReplicaStatus::Normal
+            && same_epoch_view
+            && self.is_primary()
+            && let Ok(ann) = SignedLeaderAnnouncement::sign(
+                LeaderAnnouncement {
+                    group_id: self.group_id,
+                    epoch: self.epoch,
+                    view: self.view,
+                    primary: self.local_id,
+                    commit_op: self.commit_op,
+                    config_hash: self.config.config_hash(self.group_id),
+                },
+                signer,
+            )
+            && pending.epoch == self.epoch
+            && pending.local_prepared_op.is_none()
+            && has_start_view
+        {
+            actions.push(VsrAction::AnnounceLeader(Box::new(ann)));
+        }
+    }
+
+    fn build_do_view_change(&self, view: ViewNumber) -> DoViewChangeMsg {
+        DoViewChangeMsg {
+            epoch: self.epoch,
+            view,
+            last_normal_view: self.last_normal_view,
+            op_number: self.op_number,
+            commit_op: self.commit_op,
+            entries: self.log_entries(),
+            replica: self.local_id,
+        }
+    }
+
+    fn install_log_entries(&mut self, entries: &[LogEntry], target_op: OpNumber) {
+        self.log.retain(|&op, _| op <= self.commit_op);
+        for entry in entries {
+            if (entry.op > self.commit_op || !self.log.contains_key(&entry.op))
+                && entry.op <= target_op
+            {
+                self.log.insert(entry.op, entry.clone());
+            }
+        }
+        self.op_number = self
+            .log
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(self.commit_op);
+    }
+
+    fn find_uncommitted_reconfig(&self, commit_op: OpNumber) -> Option<OpNumber> {
+        self.log.range(commit_op.next()..).find_map(|(&op, entry)| {
+            matches!(entry.operation, LogOperation::Reconfiguration { .. }).then_some(op)
+        })
+    }
+
+    fn schedule_persist(
+        &mut self,
+        entries: Vec<LogEntry>,
+        snapshot: Option<Vec<u8>>,
+        local_prepared_op: Option<OpNumber>,
+        sends: Vec<DeferredSend>,
+        events: Vec<DeferredEvent<S::Output>>,
+        actions: &mut Vec<VsrAction<S::Output>>,
+    ) {
+        let id = self.next_persist_id;
+        self.next_persist_id = self.next_persist_id.next();
+        self.pending_persists.insert(
+            id,
+            PendingPersist {
+                epoch: self.epoch,
+                view: self.view,
+                local_prepared_op,
+                sends,
+                events,
+            },
+        );
+        actions.push(VsrAction::Persist(Box::new(PersistRequest {
+            id,
+            epoch: self.epoch,
+            view: self.view,
+            last_normal_view: self.last_normal_view,
+            commit_op: self.commit_op,
+            config: self.config.clone(),
+            entries,
+            snapshot,
+        })));
+    }
+
+    fn fail_pending_reads(&mut self, actions: &mut Vec<VsrAction<S::Output>>) {
+        let reads = std::mem::take(&mut self.pending_reads);
+        for (_, pr) in reads {
+            actions.push(VsrAction::ReadFailed {
+                read_id: pr.read_id,
+                error: VsrError::NotPrimary {
+                    view: self.view,
+                    primary: self.primary(),
+                },
+            });
+        }
+    }
+
+    fn broadcast_to_backups(
+        &self,
+        msg: &VsrMessage,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        self.broadcast_to_backups_and_primary(msg, actions, signer);
+    }
+
+    fn broadcast_to_backups_and_primary(
+        &self,
+        msg: &VsrMessage,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        for &peer in self.config.voters() {
+            if peer != self.local_id {
+                self.push_send(peer, msg.clone(), actions, signer);
+            }
+        }
+    }
+
+    fn push_send(
+        &self,
+        to: PeerId,
+        message: VsrMessage,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        match SignedVsrEnvelope::sign(self.group_id, message, signer) {
+            Ok(envelope) => actions.push(VsrAction::Send {
+                to,
+                envelope: Box::new(envelope),
+            }),
+            Err(err) => {
+                debug!(to = %to.fmt_short(), "failed to sign outbound VSR envelope: {err}");
+            }
+        }
+    }
+}
+
+impl<O> PendingPersist<O> {
+    fn sends_contain_start_view(&self) -> bool {
+        self.sends
+            .iter()
+            .any(|s| matches!(s.message, VsrMessage::StartView(_)))
+    }
+}
+
+const fn msg_epoch(msg: &VsrMessage) -> EpochNumber {
+    match msg {
+        VsrMessage::Prepare(m) => m.epoch,
+        VsrMessage::PrepareOk { epoch, .. }
+        | VsrMessage::Commit { epoch, .. }
+        | VsrMessage::StartViewChange { epoch, .. }
+        | VsrMessage::Heartbeat { epoch, .. }
+        | VsrMessage::HeartbeatAck { epoch, .. }
+        | VsrMessage::GetState { epoch, .. } => *epoch,
+        VsrMessage::DoViewChange(m) => m.epoch,
+        VsrMessage::StartView(m) => m.epoch,
+        VsrMessage::NewState(m) => m.epoch,
+        VsrMessage::EpochTransition(m) => m.new_epoch,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::{Ed25519Signer, Ed25519Verifier, LeaderOnlyStateMachine};
+
+    fn make_replicas() -> ([Ed25519Signer; 3], ReplicaConfig) {
+        let signers = [
+            Ed25519Signer::from_seed([1u8; 32]),
+            Ed25519Signer::from_seed([2u8; 32]),
+            Ed25519Signer::from_seed([3u8; 32]),
+        ];
+        let cfg = ReplicaConfig::new(signers.iter().map(ClaimSigner::peer_id).collect())
+            .expect("valid config");
+        (signers, cfg)
+    }
+
+    #[test]
+    fn non_primary_rejects_propose_and_reads() {
+        let (signers, cfg) = make_replicas();
+        let group = GroupId::from_label(b"unit-group");
+        let verifier = Ed25519Verifier;
+        let mut r1 = VsrEngine::new(
+            group,
+            signers[1].peer_id(),
+            cfg,
+            VsrConfig::lan(),
+            LeaderOnlyStateMachine,
+            SimInstant(0),
+        )
+        .expect("init");
+
+        let acts = r1.handle_input(
+            SimInstant(10),
+            VsrInput::Propose {
+                client_id: ClientId(1),
+                request_id: RequestId(1),
+                payload: b"hello".to_vec(),
+            },
+            &signers[1],
+            &verifier,
+        );
+        assert!(acts.iter().any(|a| matches!(
+            a,
+            VsrAction::ProposalRejected {
+                error: VsrError::NotPrimary { .. },
+                ..
+            }
+        )));
+
+        let read_acts = r1.handle_input(
+            SimInstant(11),
+            VsrInput::RequestLinearizableRead { read_id: 99 },
+            &signers[1],
+            &verifier,
+        );
+        assert!(read_acts.iter().any(|a| matches!(
+            a,
+            VsrAction::ReadFailed {
+                read_id: 99,
+                error: VsrError::NotPrimary { .. }
+            }
+        )));
+    }
+}
