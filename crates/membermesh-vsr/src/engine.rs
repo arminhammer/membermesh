@@ -2219,7 +2219,8 @@ impl<S: StateMachine> VsrEngine<S> {
             let replace = match best {
                 None => true,
                 Some(cur) => {
-                    (dvc.last_normal_view, dvc.op_number) > (cur.last_normal_view, cur.op_number)
+                    (dvc.last_normal_view, dvc.op_number, dvc.snapshot_op)
+                        > (cur.last_normal_view, cur.op_number, cur.snapshot_op)
                 }
             };
             if replace {

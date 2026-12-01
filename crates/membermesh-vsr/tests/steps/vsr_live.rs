@@ -901,8 +901,23 @@ async fn run_isolated_blob_streaming_vsr_cluster(world: &mut VsrWorld) {
                     assert_eq!(res.op, OpNumber(seq));
                 }
 
-                let compacted = runtimes["r0"].compact_now().await.expect("compact_now");
-                assert_eq!(compacted, Some(OpNumber(4)));
+                let r1_wait = Instant::now() + LIVE_TIMEOUT;
+                loop {
+                    let st1 = runtimes["r1"].status().await.expect("r1 status");
+                    if st1.commit_op >= OpNumber(4) && st1.applied_op >= OpNumber(4) {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < r1_wait,
+                        "timed out waiting for r1 to apply op 4: {st1:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+
+                let compacted_r0 = runtimes["r0"].compact_now().await.expect("compact_now r0");
+                assert_eq!(compacted_r0, Some(OpNumber(4)));
+                let compacted_r1 = runtimes["r1"].compact_now().await.expect("compact_now r1");
+                assert_eq!(compacted_r1, Some(OpNumber(4)));
                 let r0_snap = runtimes["r0"]
                     .state_machine_snapshot()
                     .await
@@ -913,26 +928,40 @@ async fn run_isolated_blob_streaming_vsr_cluster(world: &mut VsrWorld) {
                     r0_snap.len()
                 );
 
-                // Ensure r1 is still in view 0 and committed through op 4, then heal r2 & commit op 5.
+                // Heal r2 and submit tail op cleanly even if isolated r2 bumped the cluster view.
                 matrix.heal_all();
-                let tail = runtimes["r0"]
-                    .propose(ClientId(1), RequestId(5), b"tail=ok".to_vec())
-                    .await
-                    .expect("tail commit");
-                assert_eq!(tail.op, OpNumber(5));
-
-                let expected_snap = runtimes["r0"]
-                    .state_machine_snapshot()
-                    .await
-                    .expect("r0 snap op 5");
+                let propose_deadline = Instant::now() + LIVE_TIMEOUT;
+                let tail_op = loop {
+                    match runtimes["r0"]
+                        .propose_or_forward(ClientId(1), RequestId(5), b"tail=ok".to_vec())
+                        .await
+                    {
+                        Ok(committed) => break committed.op,
+                        Err(_) if Instant::now() < propose_deadline => {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                        Err(err) => panic!("tail propose_or_forward failed after retries: {err}"),
+                    }
+                };
+                assert!(tail_op >= OpNumber(5));
 
                 let deadline = Instant::now() + LIVE_TIMEOUT;
                 loop {
-                    let st = runtimes["r2"].status().await.expect("r2 status");
-                    if st.snapshot_op >= OpNumber(4)
-                        && st.commit_op == OpNumber(5)
-                        && st.applied_op == OpNumber(5)
+                    let st0 = runtimes["r0"].status().await.expect("r0 status");
+                    let st1 = runtimes["r1"].status().await.expect("r1 status");
+                    let st2 = runtimes["r2"].status().await.expect("r2 status");
+                    if st0.commit_op >= OpNumber(5)
+                        && st0.applied_op >= OpNumber(5)
+                        && st1.commit_op >= OpNumber(5)
+                        && st1.applied_op >= OpNumber(5)
+                        && st2.snapshot_op >= OpNumber(4)
+                        && st2.commit_op >= OpNumber(5)
+                        && st2.applied_op >= OpNumber(5)
                     {
+                        let expected_snap = runtimes["r0"]
+                            .state_machine_snapshot()
+                            .await
+                            .expect("r0 snap op 5");
                         let r2_snap = runtimes["r2"]
                             .state_machine_snapshot()
                             .await
@@ -943,7 +972,7 @@ async fn run_isolated_blob_streaming_vsr_cluster(world: &mut VsrWorld) {
                     }
                     assert!(
                         Instant::now() < deadline,
-                        "timed out waiting for r2 streamed snapshot convergence: {st:?}"
+                        "timed out waiting for r2 streamed snapshot convergence: r0={st0:?} r2={st2:?}"
                     );
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
