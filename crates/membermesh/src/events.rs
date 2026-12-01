@@ -1,4 +1,4 @@
-use membermesh_core::MembershipEvent;
+use crate::core::MembershipEvent;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 /// Live stream of [`MembershipEvent`] notifications for a cluster.

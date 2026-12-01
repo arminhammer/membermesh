@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap},
 };
 
-use membermesh_core::{ClaimSigner as _, PeerId, SimInstant};
+use membermesh::core::{ClaimSigner as _, PeerId, SimInstant};
 use rand::{RngExt as _, SeedableRng as _, rngs::ChaCha8Rng};
 
 use crate::{

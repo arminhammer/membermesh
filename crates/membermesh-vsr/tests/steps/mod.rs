@@ -12,7 +12,7 @@ mod vsr_live;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cucumber::{World, given, then, when};
-use membermesh_core::{ClaimSigner as _, PeerId};
+use membermesh::core::{ClaimSigner as _, PeerId};
 use membermesh_vsr::{
     ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, Ed25519Signer, Ed25519Verifier, EpochNumber,
     FileWalStorage, GroupId, LeaderAnnouncement, LeaderOnlyStateMachine, LogOperation, OpNumber,

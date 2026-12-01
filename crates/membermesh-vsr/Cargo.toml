@@ -16,7 +16,6 @@ blake3.workspace = true
 ed25519-dalek.workspace = true
 iroh.workspace = true
 membermesh.workspace = true
-membermesh-core.workspace = true
 opentelemetry.workspace = true
 postcard.workspace = true
 rand.workspace = true

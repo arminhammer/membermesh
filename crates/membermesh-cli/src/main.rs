@@ -6,11 +6,11 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use iroh::{EndpointAddr, RelayMode};
 use iroh_gossip::TopicId;
+use membermesh::core::{MemberMetadata, MemberView, PeerId, ProtocolConfig};
 use membermesh::{
     AdmissionPolicy, DEFAULT_DISCOVERY_PORT, DEFAULT_MULTICAST_ADDR, MemberMesh, OpenAdmission,
     SharedSecretAdmission, peer_id_from_endpoint,
 };
-use membermesh_core::{MemberMetadata, MemberView, PeerId, ProtocolConfig};
 use tokio::time::MissedTickBehavior;
 use tracing_subscriber::EnvFilter;
 

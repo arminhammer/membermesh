@@ -1,6 +1,6 @@
 use std::fmt;
 
-use membermesh_core::CoreError;
+use crate::core::CoreError;
 use thiserror::Error;
 
 /// Boxed external error wrapper so `n0_error` types do not leak into public signatures.

@@ -5,6 +5,6 @@ Feature: Workspace and BDD harness smoke check
 
   @implemented
   Scenario: Core crate reports its version
-    Given the membermesh-core library is loaded
+    Given the membermesh::core module is loaded
     When I query the crate version
     Then a non-empty version string is returned

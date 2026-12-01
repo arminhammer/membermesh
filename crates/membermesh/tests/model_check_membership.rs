@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use membermesh_core::{
+use membermesh::core::{
     ClaimSigner, ClaimVerifier, CoreError, Incarnation, IndirectAlertPayload, IndirectKind,
     LocalNodeInit, MemberMetadata, MembershipTable, PeerId, SessionId, SignedClaim,
     SignedIndirectAlert, SimInstant, SyncSnapshot,
@@ -115,13 +115,13 @@ impl MembershipClusterModel {
         let mut table = if idx == 0 {
             MembershipTable::found(signer, init, SimInstant(0)).expect("found")
         } else {
-            let dummy_claim = membermesh_core::MemberClaim {
+            let dummy_claim = membermesh::core::MemberClaim {
                 subject: signer.peer_id(),
                 session_id: SessionId(join_seq),
                 incarnation: Incarnation(1),
                 join_seq,
                 joined_at_unix_ms: 1_700_000_000_000,
-                status: membermesh_core::MemberStatus::Alive,
+                status: membermesh::core::MemberStatus::Alive,
                 metadata: MemberMetadata::default(),
                 addr_hint: None,
                 admission_token: None,
@@ -224,7 +224,7 @@ impl Model for MembershipClusterModel {
         let t1 = self.decode_table(1, &state.node_snaps[1]);
         if let Some(n0_view) = t1.member(self.signers[0].peer_id())
             && n0_view.incarnation == Incarnation(1)
-            && n0_view.status == membermesh_core::MemberStatus::Alive
+            && n0_view.status == membermesh::core::MemberStatus::Alive
         {
             actions.push(ClusterAction::Suspect {
                 reporter: 1,

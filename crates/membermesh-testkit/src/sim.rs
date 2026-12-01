@@ -4,7 +4,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use membermesh_core::{
+use membermesh::core::{
     ClaimSigner as _, ControlMessage, Engine, EngineAction, EngineInput, LocalNodeInit,
     MemberMetadata, MemberView, MembershipEvent, PeerId, ProtocolConfig, SessionId, SimInstant,
     SyncSnapshot,
@@ -97,12 +97,12 @@ impl SimCluster {
     ///
     /// # Errors
     ///
-    /// Returns [`membermesh_core::CoreError`] if engine initialization fails.
+    /// Returns [`membermesh::core::CoreError`] if engine initialization fails.
     pub fn new(
         names: &[&str],
         config: ProtocolConfig,
         seed: u64,
-    ) -> Result<Self, membermesh_core::CoreError> {
+    ) -> Result<Self, membermesh::core::CoreError> {
         let mut cluster = Self {
             now: SimInstant(0),
             seq: 0,
@@ -126,8 +126,8 @@ impl SimCluster {
     ///
     /// # Errors
     ///
-    /// Returns [`membermesh_core::CoreError`] if engine creation fails.
-    pub fn join_node(&mut self, name: &str) -> Result<PeerId, membermesh_core::CoreError> {
+    /// Returns [`membermesh::core::CoreError`] if engine creation fails.
+    pub fn join_node(&mut self, name: &str) -> Result<PeerId, membermesh::core::CoreError> {
         self.session_counter = self.session_counter.saturating_add(1);
         let session_id = SessionId(self.session_counter);
         let signer = TestSigner::from_name(name);

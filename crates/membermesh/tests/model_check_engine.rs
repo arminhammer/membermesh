@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use membermesh_core::{
+use membermesh::core::{
     ClaimSigner, ClaimVerifier, ControlMessage, CoreError, Engine, EngineAction, EngineInput,
     LocalNodeInit, MemberMetadata, MemberStatus, PeerId, ProtocolConfig, SessionId, SimInstant,
     SyncSnapshot,
@@ -166,9 +166,9 @@ impl EngineSwimModel {
                 TraceInput::Tick => EngineInput::Tick,
                 TraceInput::Gossip(bytes) => EngineInput::GossipReceived(bytes.clone().into()),
                 TraceInput::Control { from, bytes } => {
-                    let msg = membermesh_core::decode_control(
+                    let msg = membermesh::core::decode_control(
                         bytes,
-                        membermesh_core::DEFAULT_MAX_CONTROL_BYTES,
+                        membermesh::core::DEFAULT_MAX_CONTROL_BYTES,
                     )
                     .expect("decode control");
                     EngineInput::ControlReceived {
@@ -196,9 +196,9 @@ impl EngineSwimModel {
             TraceInput::Tick => EngineInput::Tick,
             TraceInput::Gossip(bytes) => EngineInput::GossipReceived(bytes.clone().into()),
             TraceInput::Control { from, bytes } => {
-                let msg = membermesh_core::decode_control(
+                let msg = membermesh::core::decode_control(
                     bytes,
-                    membermesh_core::DEFAULT_MAX_CONTROL_BYTES,
+                    membermesh::core::DEFAULT_MAX_CONTROL_BYTES,
                 )
                 .expect("decode");
                 EngineInput::ControlReceived {
@@ -224,9 +224,9 @@ impl EngineSwimModel {
                 }
                 EngineAction::SendControl { to, msg } => {
                     if let Some(to_idx) = self.peer_idx(to) {
-                        let bytes = membermesh_core::encode_control(
+                        let bytes = membermesh::core::encode_control(
                             &msg,
-                            membermesh_core::DEFAULT_MAX_CONTROL_BYTES,
+                            membermesh::core::DEFAULT_MAX_CONTROL_BYTES,
                         )
                         .expect("enc");
                         state.in_flight.insert((
@@ -240,9 +240,9 @@ impl EngineSwimModel {
                 }
                 EngineAction::InitiateSync { to, local_snapshot } => {
                     if let Some(to_idx) = self.peer_idx(to) {
-                        let bytes = membermesh_core::encode_control(
+                        let bytes = membermesh::core::encode_control(
                             &ControlMessage::PushPullSync(Box::new(local_snapshot)),
-                            membermesh_core::DEFAULT_MAX_CONTROL_BYTES,
+                            membermesh::core::DEFAULT_MAX_CONTROL_BYTES,
                         )
                         .expect("enc");
                         state.in_flight.insert((
@@ -269,9 +269,9 @@ impl Model for EngineSwimModel {
         let mut init_in_flight = BTreeSet::new();
         let (eng2, _) = self.replay_node(2, &[]);
         let snap2 = eng2.table().snapshot();
-        let bytes = membermesh_core::encode_control(
+        let bytes = membermesh::core::encode_control(
             &ControlMessage::PushPullSync(Box::new(snap2)),
-            membermesh_core::DEFAULT_MAX_CONTROL_BYTES,
+            membermesh::core::DEFAULT_MAX_CONTROL_BYTES,
         )
         .expect("enc");
         init_in_flight.insert((
@@ -374,9 +374,9 @@ impl Model for EngineSwimModel {
                             &TraceInput::Control { from, bytes },
                         );
                         let (eng, _) = self.replay_node(to, &next.node_traces[to]);
-                        let reply = membermesh_core::encode_control(
+                        let reply = membermesh::core::encode_control(
                             &ControlMessage::PushPullSync(Box::new(eng.table().snapshot())),
-                            membermesh_core::DEFAULT_MAX_CONTROL_BYTES,
+                            membermesh::core::DEFAULT_MAX_CONTROL_BYTES,
                         )
                         .expect("enc");
                         next.in_flight.insert((

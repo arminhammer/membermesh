@@ -2,13 +2,13 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use cucumber::{given, then, when};
 use iroh::protocol::DynProtocolHandler;
+use membermesh::core::{
+    ClaimSigner as _, ControlMessage, LocalNodeInit, MemberMetadata, MembershipTable, SessionId,
+    SimInstant,
+};
 use membermesh::{
     ControlClient, ControlFuture, ControlHandler, ControlProtocol, IrohSigner, IrohVerifier,
     SYNC_ALPN, peer_id_from_endpoint,
-};
-use membermesh_core::{
-    ClaimSigner as _, ControlMessage, LocalNodeInit, MemberMetadata, MembershipTable, SessionId,
-    SimInstant,
 };
 use membermesh_testkit::{
     cluster::{LocalIrohCluster, PartitionedHandler},
@@ -28,7 +28,7 @@ struct TestControlHandler {
 }
 
 impl ControlHandler for TestControlHandler {
-    fn handle(&self, from: membermesh_core::PeerId, msg: ControlMessage) -> ControlFuture {
+    fn handle(&self, from: membermesh::core::PeerId, msg: ControlMessage) -> ControlFuture {
         let name = self.name.clone();
         let table = Arc::clone(&self.table);
         let signer = self.signer.clone();
@@ -256,14 +256,14 @@ async fn seed_disjoint_peers(
 ) {
     let signer_left = TestSigner::from_name(&extra_a);
     let signer_right = TestSigner::from_name(&extra_b);
-    let claim_a = membermesh_core::SignedClaim::sign(
-        membermesh_core::MemberClaim {
+    let claim_a = membermesh::core::SignedClaim::sign(
+        membermesh::core::MemberClaim {
             subject: signer_left.peer_id(),
             session_id: SessionId(50),
-            incarnation: membermesh_core::Incarnation(1),
+            incarnation: membermesh::core::Incarnation(1),
             join_seq: 10,
             joined_at_unix_ms: 1_700_000_000_000,
-            status: membermesh_core::MemberStatus::Alive,
+            status: membermesh::core::MemberStatus::Alive,
             metadata: MemberMetadata::default(),
             addr_hint: None,
             admission_token: None,
@@ -271,14 +271,14 @@ async fn seed_disjoint_peers(
         &signer_left,
     )
     .expect("sign");
-    let claim_b = membermesh_core::SignedClaim::sign(
-        membermesh_core::MemberClaim {
+    let claim_b = membermesh::core::SignedClaim::sign(
+        membermesh::core::MemberClaim {
             subject: signer_right.peer_id(),
             session_id: SessionId(51),
-            incarnation: membermesh_core::Incarnation(1),
+            incarnation: membermesh::core::Incarnation(1),
             join_seq: 11,
             joined_at_unix_ms: 1_700_000_000_000,
-            status: membermesh_core::MemberStatus::Alive,
+            status: membermesh::core::MemberStatus::Alive,
             metadata: MemberMetadata::default(),
             addr_hint: None,
             admission_token: None,

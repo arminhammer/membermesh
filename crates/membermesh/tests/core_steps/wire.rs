@@ -1,5 +1,5 @@
 use cucumber::{given, then, when};
-use membermesh_core::{
+use membermesh::core::{
     ClaimSigner as _, CoreError, DEFAULT_MAX_GOSSIP_BYTES, GossipEnvelope, GossipItem,
     GossipMessage, Incarnation, MemberClaim, MemberMetadata, MemberStatus, SessionId, SignedClaim,
 };

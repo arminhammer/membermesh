@@ -5,7 +5,7 @@
 //! # Example
 //!
 //! ```
-//! use membermesh_core::{ClaimSigner as _, SimInstant};
+//! use membermesh::core::{ClaimSigner as _, SimInstant};
 //! use membermesh_vsr::{
 //!     ClientId, Ed25519Signer, GroupId, LeaderOnlyStateMachine, OpNumber, ReplicaConfig,
 //!     RequestId, VsrConfig, VsrSimCluster,

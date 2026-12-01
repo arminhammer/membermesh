@@ -3,8 +3,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use membermesh::core::{MemberMetadata, MemberStatus, MemberView, PeerAge, PeerId};
 use membermesh::{IrohVerifier, MemberMesh};
-use membermesh_core::{MemberMetadata, MemberStatus, MemberView, PeerAge, PeerId};
 
 use crate::{GroupId, ReplicaConfig, SignedLeaderAnnouncement, VsrError};
 
@@ -66,7 +66,7 @@ impl AutopilotConfig {
 pub fn encode_leader_announcement_metadata(
     ann: &SignedLeaderAnnouncement,
 ) -> Result<MemberMetadata, VsrError> {
-    let encoded = ann.encode(membermesh_core::MAX_METADATA_BYTES)?;
+    let encoded = ann.encode(membermesh::core::MAX_METADATA_BYTES)?;
     let mut buf = Vec::with_capacity(LEADER_ANNOUNCEMENT_MAGIC.len() + encoded.len());
     buf.extend_from_slice(LEADER_ANNOUNCEMENT_MAGIC);
     buf.extend_from_slice(&encoded);
@@ -81,7 +81,7 @@ pub fn decode_leader_announcement_metadata(
     let payload = meta.as_bytes().strip_prefix(LEADER_ANNOUNCEMENT_MAGIC)?;
     SignedLeaderAnnouncement::decode_and_verify(
         payload,
-        membermesh_core::MAX_METADATA_BYTES,
+        membermesh::core::MAX_METADATA_BYTES,
         &IrohVerifier,
     )
     .ok()
@@ -178,7 +178,7 @@ mod tests {
 
     use iroh::SecretKey;
     use membermesh::IrohSigner;
-    use membermesh_core::{ClaimSigner as _, SessionId, SimInstant};
+    use membermesh::core::{ClaimSigner as _, SessionId, SimInstant};
 
     use super::*;
     use crate::{EpochNumber, LeaderAnnouncement, OpNumber, ViewNumber};
@@ -193,7 +193,7 @@ mod tests {
             session_id: SessionId(join_seq),
             join_seq,
             status,
-            incarnation: membermesh_core::Incarnation(1),
+            incarnation: membermesh::core::Incarnation(1),
             metadata: MemberMetadata::default(),
             addr_hint: None,
             joined_at_unix_ms: 0,

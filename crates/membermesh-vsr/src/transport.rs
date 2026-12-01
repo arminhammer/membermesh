@@ -10,8 +10,8 @@ use iroh::{
     endpoint::{Connection, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
+use membermesh::core::PeerId;
 use membermesh::{IrohVerifier, endpoint_id_from_peer, peer_id_from_endpoint};
-use membermesh_core::PeerId;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tracing::{Instrument as _, debug, info_span};

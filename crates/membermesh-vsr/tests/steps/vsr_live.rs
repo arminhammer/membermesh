@@ -16,8 +16,8 @@ use std::{
 
 use cucumber::{given, then, when};
 use iroh_gossip::{Gossip, TopicId};
+use membermesh::core::{MemberMetadata, ProtocolConfig, SimInstant};
 use membermesh::{MemberMesh, SYNC_ALPN, peer_id_from_endpoint};
-use membermesh_core::{MemberMetadata, ProtocolConfig, SimInstant};
 use membermesh_testkit::cluster::{LocalIrohCluster, PartitionedHandler};
 use membermesh_vsr::{
     AutopilotConfig, ClientId, EpochNumber, FileWalStorage, GroupId, LeaderOnlyStateMachine,

@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, fmt};
 
-use membermesh_core::PeerId;
+use membermesh::core::PeerId;
 use serde::{Deserialize, Serialize};
 
 use crate::VsrError;

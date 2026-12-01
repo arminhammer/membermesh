@@ -1,10 +1,10 @@
 use thiserror::Error;
 
-/// Errors returned by `membermesh-core` types, wire codecs, and state-machine operations.
+/// Errors returned by `membermesh::core` types, wire codecs, and state-machine operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum CoreError {
-    /// Member metadata exceeded [`crate::MAX_METADATA_BYTES`].
+    /// Member metadata exceeded [`super::MAX_METADATA_BYTES`].
     #[error("member metadata size {size} exceeds maximum {max} bytes")]
     MetadataTooLarge {
         /// Actual byte length provided.
@@ -13,7 +13,7 @@ pub enum CoreError {
         max: usize,
     },
 
-    /// Address hint exceeded [`crate::MAX_ADDR_HINT_BYTES`].
+    /// Address hint exceeded [`super::MAX_ADDR_HINT_BYTES`].
     #[error("address hint size {size} exceeds maximum {max} bytes")]
     AddrHintTooLarge {
         /// Actual byte length provided.

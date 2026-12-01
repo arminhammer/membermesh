@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::CoreError;
+use super::CoreError;
 
 /// Maximum allowed byte length for [`MemberMetadata`].
 ///
@@ -383,7 +383,7 @@ pub trait ClaimVerifier: Send + Sync {
     ) -> Result<(), CoreError>;
 }
 
-/// Policy hook evaluated before admitting remote [`MemberClaim`]s into [`crate::MembershipTable`].
+/// Policy hook evaluated before admitting remote [`MemberClaim`]s into [`super::MembershipTable`].
 pub trait ClaimPolicy: Send + Sync + fmt::Debug {
     /// Returns `Ok(())` if `claim` satisfies cluster admission policy.
     ///

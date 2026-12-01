@@ -6,11 +6,11 @@ use std::{
 
 use cucumber::{given, then, when};
 use iroh_gossip::{Gossip, TopicId};
+use membermesh::core::{MemberMetadata, ProtocolConfig};
 use membermesh::{
     AdmissionPolicy, MemberMesh, OpenAdmission, SYNC_ALPN, SharedSecretAdmission,
     peer_id_from_endpoint, telemetry,
 };
-use membermesh_core::{MemberMetadata, ProtocolConfig};
 use membermesh_testkit::cluster::{LocalIrohCluster, PartitionedHandler};
 use opentelemetry::{metrics::MeterProvider as _, trace::TracerProvider as _};
 use opentelemetry_sdk::{

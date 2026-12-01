@@ -30,6 +30,7 @@
 mod actor;
 mod admission;
 mod config;
+pub mod core;
 mod discovery;
 mod error;
 mod events;
@@ -40,22 +41,31 @@ pub mod telemetry;
 
 use std::sync::Arc;
 
+use core::{MemberMetadata, MemberView, PeerAge, ProtocolConfig};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, address_lookup::memory::MemoryLookup, protocol::Router,
 };
 use iroh_gossip::{Gossip, TopicId};
-use membermesh_core::{MemberMetadata, MemberView, PeerAge, ProtocolConfig};
 
 use crate::actor::{MeshActorHandle, build_control_wiring, spawn_actor};
 
 pub use admission::{AdmissionPolicy, AllowListAdmission, OpenAdmission, SharedSecretAdmission};
 pub use config::MemberMeshBuilder;
+pub use core::{
+    AcceptAllPolicy, AddrHint, ApplyOutcome, ClaimPolicy, ClaimSigner, ClaimVerifier,
+    ControlMessage, CoreError, DEFAULT_MAX_CONTROL_BYTES, DEFAULT_MAX_GOSSIP_BYTES, Engine,
+    EngineAction, EngineInput, GossipEnvelope, GossipItem, GossipMessage, Incarnation,
+    IndirectAlertPayload, IndirectKind, JoinOrder, LhaState, LocalNodeInit, MAX_ADDR_HINT_BYTES,
+    MAX_LHA_SCORE, MAX_METADATA_BYTES, MemberClaim, MemberEntryState, MemberStatus,
+    MembershipEvent, MembershipTable, PeerId, SessionId, SignedClaim, SignedIndirectAlert,
+    SimInstant, SyncSnapshot, TransmitLimitedQueue, WIRE_VERSION, ceil_log10,
+    compute_suspicion_timeout_ms, crate_version, decode_control, encode_control, log2_fp1024,
+};
 pub use discovery::{
     DEFAULT_BEACON_INTERVAL, DEFAULT_DISCOVERY_PORT, DEFAULT_MULTICAST_ADDR, DiscoveryConfig,
 };
 pub use error::{ExternalError, MemberMeshError};
 pub use events::EventStream;
-pub use membermesh_core::crate_version;
 pub use signer::{IrohSigner, IrohVerifier, endpoint_id_from_peer, peer_id_from_endpoint};
 pub use sync::{ControlClient, ControlFuture, ControlHandler, ControlProtocol, SYNC_ALPN};
 
@@ -73,7 +83,6 @@ pub struct PreparedMemberMesh {
     internal_tx: tokio::sync::mpsc::UnboundedSender<actor::InternalMsg>,
     internal_rx: tokio::sync::mpsc::UnboundedReceiver<actor::InternalMsg>,
     metrics: telemetry::MeshMetrics,
-    #[cfg(feature = "otel")]
     meter: Option<opentelemetry::metrics::Meter>,
 }
 
@@ -102,7 +111,6 @@ impl PreparedMemberMesh {
     }
 
     /// Attaches a custom OpenTelemetry [`opentelemetry::metrics::Meter`] before starting.
-    #[cfg(feature = "otel")]
     #[must_use]
     pub fn with_meter(mut self, meter: opentelemetry::metrics::Meter) -> Self {
         self.meter = Some(meter);
@@ -128,7 +136,6 @@ impl PreparedMemberMesh {
             self.internal_tx,
             self.internal_rx,
             self.metrics,
-            #[cfg(feature = "otel")]
             self.meter,
         )
         .await?;
@@ -202,7 +209,6 @@ impl MemberMesh {
             internal_tx,
             internal_rx,
             metrics,
-            #[cfg(feature = "otel")]
             meter: None,
         };
         (prepared, control_protocol)
@@ -240,7 +246,6 @@ impl MemberMesh {
             internal_tx,
             internal_rx,
             metrics,
-            #[cfg(feature = "otel")]
             None,
         )
         .await?;
@@ -279,7 +284,6 @@ impl MemberMesh {
             bootstrap,
             None,
             false,
-            #[cfg(feature = "otel")]
             None,
         )
         .await
@@ -299,16 +303,7 @@ impl MemberMesh {
         bootstrap: Vec<EndpointAddr>,
     ) -> Result<Self, MemberMeshError> {
         Self::spawn_on_endpoint_with_admission_owned(
-            endpoint,
-            topic_id,
-            config,
-            metadata,
-            admission,
-            bootstrap,
-            None,
-            false,
-            #[cfg(feature = "otel")]
-            None,
+            endpoint, topic_id, config, metadata, admission, bootstrap, None, false, None,
         )
         .await
     }
@@ -326,7 +321,7 @@ impl MemberMesh {
         bootstrap: Vec<EndpointAddr>,
         discovery: Option<DiscoveryConfig>,
         owns_endpoint: bool,
-        #[cfg(feature = "otel")] meter: Option<opentelemetry::metrics::Meter>,
+        meter: Option<opentelemetry::metrics::Meter>,
     ) -> Result<Self, MemberMeshError> {
         let gossip = Gossip::builder().spawn(endpoint.clone());
         let metrics = telemetry::MeshMetrics::lazy();
@@ -349,7 +344,6 @@ impl MemberMesh {
             internal_tx,
             internal_rx,
             metrics,
-            #[cfg(feature = "otel")]
             meter,
         )
         .await?;
@@ -442,7 +436,7 @@ impl MemberMesh {
         self.handle.update_metadata(metadata).await
     }
 
-    /// Subscribes to a typed [`EventStream`] of [`membermesh_core::MembershipEvent`] notifications.
+    /// Subscribes to a typed [`EventStream`] of [`crate::core::MembershipEvent`] notifications.
     #[must_use]
     pub fn subscribe(&self) -> EventStream {
         self.handle.subscribe()

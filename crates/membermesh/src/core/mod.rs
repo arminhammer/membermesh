@@ -1,11 +1,10 @@
-#![deny(missing_docs)]
 //! Pure Sans-I/O cluster membership, SWIM + Lifeguard failure detection,
 //! and deterministic join-order advisory leader election.
 //!
 //! # Example
 //!
 //! ```
-//! use membermesh_core::{
+//! use membermesh::core::{
 //!     ClaimSigner, ClaimVerifier, CoreError, LocalNodeInit, MemberMetadata,
 //!     MembershipTable, PeerId, SessionId, SimInstant,
 //! };

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use tracing::debug;
 
-use crate::{
+use super::{
     AcceptAllPolicy, ClaimPolicy, ClaimSigner, ClaimVerifier, ControlMessage, CoreError,
     GossipEnvelope, GossipItem, GossipMessage, IndirectAlertPayload, IndirectKind, LocalNodeInit,
     MemberMetadata, MemberStatus, MemberView, MembershipEvent, MembershipTable, PeerAge, PeerId,

@@ -1,9 +1,9 @@
+use crate::core::{AddrHint, MAX_ADDR_HINT_BYTES, PeerId};
 use bytes::Bytes;
 use iroh::{EndpointAddr, address_lookup::memory::MemoryLookup};
 use iroh_gossip::{
     Event as GossipEvent, Gossip, GossipReceiver, GossipSender, JoinOptions, TopicId,
 };
-use membermesh_core::{AddrHint, MAX_ADDR_HINT_BYTES, PeerId};
 use n0_future::StreamExt as _;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -129,7 +129,7 @@ impl GossipBridge {
     pub(crate) async fn broadcast(&self, bytes: Bytes) -> Result<(), MemberMeshError> {
         if bytes.len() > self.sender.max_content_size() {
             return Err(MemberMeshError::Core(
-                membermesh_core::CoreError::FrameTooLarge {
+                crate::core::CoreError::FrameTooLarge {
                     size: bytes.len(),
                     max: self.sender.max_content_size(),
                 },
