@@ -1,0 +1,653 @@
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use membermesh_core::{ClaimSigner, ClaimVerifier, CoreError, PeerId};
+use serde::{Deserialize, Serialize};
+
+use crate::{EpochNumber, GroupId, LogEntry, OpNumber, ReplicaConfig, ViewNumber, VsrError};
+
+/// Wire format version for VSR protocol frames and announcements.
+pub const VSR_WIRE_VERSION: u8 = 1;
+
+const VSR_MSG_SIGNING_DOMAIN: &[u8] = b"membermesh-vsr-msg-v1";
+const VSR_ANNOUNCE_SIGNING_DOMAIN: &[u8] = b"membermesh-vsr-announce-v1";
+
+/// [`ClaimSigner`] backed by an `ed25519_dalek::SigningKey` for transport-independent VSR auth.
+#[derive(Clone, Debug)]
+pub struct Ed25519Signer {
+    signing_key: SigningKey,
+    peer_id: PeerId,
+}
+
+impl Ed25519Signer {
+    /// Derives a deterministic [`Ed25519Signer`] from a 32-byte seed.
+    #[must_use]
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        let signing_key = SigningKey::from_bytes(&seed);
+        let peer_id = PeerId::from_bytes(signing_key.verifying_key().to_bytes());
+        Self {
+            signing_key,
+            peer_id,
+        }
+    }
+
+    /// Wraps an existing [`SigningKey`].
+    #[must_use]
+    pub fn new(signing_key: SigningKey) -> Self {
+        let peer_id = PeerId::from_bytes(signing_key.verifying_key().to_bytes());
+        Self {
+            signing_key,
+            peer_id,
+        }
+    }
+
+    /// Returns a reference to the underlying [`SigningKey`].
+    #[must_use]
+    pub const fn signing_key(&self) -> &SigningKey {
+        &self.signing_key
+    }
+}
+
+impl ClaimSigner for Ed25519Signer {
+    fn peer_id(&self) -> PeerId {
+        self.peer_id
+    }
+
+    fn sign(&self, payload: &[u8]) -> [u8; 64] {
+        self.signing_key.sign(payload).to_bytes()
+    }
+}
+
+/// [`ClaimVerifier`] validating Ed25519 signatures against 32-byte [`PeerId`] public keys.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Ed25519Verifier;
+
+impl ClaimVerifier for Ed25519Verifier {
+    fn verify(
+        &self,
+        peer_id: PeerId,
+        payload: &[u8],
+        signature: &[u8; 64],
+    ) -> Result<(), CoreError> {
+        let key = VerifyingKey::from_bytes(peer_id.as_bytes()).map_err(|_| {
+            CoreError::InvalidSignature {
+                peer_short: peer_id.fmt_short(),
+            }
+        })?;
+        let sig = Signature::from_bytes(signature);
+        key.verify_strict(payload, &sig)
+            .map_err(|_| CoreError::InvalidSignature {
+                peer_short: peer_id.fmt_short(),
+            })
+    }
+}
+
+/// Payload for [`VsrMessage::Prepare`].
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PrepareMsg {
+    /// Active configuration epoch.
+    pub epoch: EpochNumber,
+    /// Active view number.
+    pub view: ViewNumber,
+    /// Operation sequence number of `entry`.
+    pub op: OpNumber,
+    /// Log entry being prepared.
+    pub entry: LogEntry,
+    /// Highest committed operation known to the primary.
+    pub commit_op: OpNumber,
+}
+
+/// Payload for [`VsrMessage::DoViewChange`].
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DoViewChangeMsg {
+    /// Active configuration epoch.
+    pub epoch: EpochNumber,
+    /// Target view number being transitioned to.
+    pub view: ViewNumber,
+    /// Latest view in which `replica` operated normally.
+    pub last_normal_view: ViewNumber,
+    /// Highest operation number in `replica`'s log.
+    pub op_number: OpNumber,
+    /// Highest committed operation known to `replica`.
+    pub commit_op: OpNumber,
+    /// Full epoch log entries held by `replica` (snapshot/compaction suffix arrives in PR 2).
+    pub entries: Vec<LogEntry>,
+    /// Originating replica identity.
+    pub replica: PeerId,
+}
+
+/// Payload for [`VsrMessage::StartView`].
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct StartViewMsg {
+    /// Active configuration epoch.
+    pub epoch: EpochNumber,
+    /// Newly activated view number.
+    pub view: ViewNumber,
+    /// Highest operation number installed by the new primary.
+    pub op_number: OpNumber,
+    /// Highest committed operation number in the new view.
+    pub commit_op: OpNumber,
+    /// Authoritative log entries installed for this view.
+    pub entries: Vec<LogEntry>,
+}
+
+/// Payload for [`VsrMessage::NewState`] carrying missing log entries during catch-up.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct NewStateMsg {
+    /// Active configuration epoch.
+    pub epoch: EpochNumber,
+    /// Active view number.
+    pub view: ViewNumber,
+    /// Highest committed operation on the primary.
+    pub commit_op: OpNumber,
+    /// Contiguous suffix of log entries starting after the requester's `from_op`.
+    pub entries: Vec<LogEntry>,
+}
+
+/// Payload for [`VsrMessage::EpochTransition`] advancing a replica or newly joined voter cleanly.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct EpochTransitionMsg {
+    /// New epoch activated by the committed reconfiguration.
+    pub new_epoch: EpochNumber,
+    /// New validated voter configuration for `new_epoch`.
+    pub new_config: ReplicaConfig,
+    /// Committed operation number at the reconfiguration point.
+    pub commit_op: OpNumber,
+    /// Serialized deterministic [`crate::StateMachine`] snapshot at `commit_op`.
+    pub snapshot: Vec<u8>,
+    /// Committed log entries for auditability and replay in simulation/epoch catch-up.
+    pub entries: Vec<LogEntry>,
+}
+
+/// All VSR protocol RPC payloads exchanged between replicas.
+#[non_exhaustive]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum VsrMessage {
+    /// Normal-case log replication proposal from the primary.
+    Prepare(Box<PrepareMsg>),
+    /// Normal-case persistence acknowledgement from a backup to the primary.
+    PrepareOk {
+        /// Active configuration epoch.
+        epoch: EpochNumber,
+        /// Active view number.
+        view: ViewNumber,
+        /// Prepared operation number.
+        op: OpNumber,
+        /// Acknowledging replica identity.
+        replica: PeerId,
+    },
+    /// Normal-case commit notification from the primary.
+    Commit {
+        /// Active configuration epoch.
+        epoch: EpochNumber,
+        /// Active view number.
+        view: ViewNumber,
+        /// Highest committed operation number.
+        commit_op: OpNumber,
+    },
+    /// View-change initiation broadcast when a backup suspects the current primary.
+    StartViewChange {
+        /// Active configuration epoch.
+        epoch: EpochNumber,
+        /// Target view number.
+        view: ViewNumber,
+        /// Sending replica identity.
+        replica: PeerId,
+    },
+    /// View-change state transfer sent to the deterministic primary of `view`.
+    DoViewChange(Box<DoViewChangeMsg>),
+    /// Authoritative view activation broadcast by the new primary.
+    StartView(Box<StartViewMsg>),
+    /// Primary liveness heartbeat and linearizable read / lease probe.
+    Heartbeat {
+        /// Active configuration epoch.
+        epoch: EpochNumber,
+        /// Active view number.
+        view: ViewNumber,
+        /// Highest committed operation on the primary.
+        commit_op: OpNumber,
+        /// Monotonic probe sequence for correlating `HeartbeatAck` rounds.
+        read_seq: u64,
+    },
+    /// Backup confirmation responding to a [`VsrMessage::Heartbeat`].
+    HeartbeatAck {
+        /// Active configuration epoch.
+        epoch: EpochNumber,
+        /// Active view number.
+        view: ViewNumber,
+        /// Highest committed operation applied on the backup.
+        commit_op: OpNumber,
+        /// Echoed probe sequence from [`VsrMessage::Heartbeat`].
+        read_seq: u64,
+        /// Responding replica identity.
+        replica: PeerId,
+    },
+    /// Log catch-up request sent by a lagging backup to the primary.
+    GetState {
+        /// Active configuration epoch.
+        epoch: EpochNumber,
+        /// Active view number.
+        view: ViewNumber,
+        /// Highest operation number currently present on the backup.
+        from_op: OpNumber,
+    },
+    /// Log catch-up response carrying missing entries.
+    NewState(Box<NewStateMsg>),
+    /// Epoch catch-up notification for lagging voters or newly promoted voters.
+    EpochTransition(Box<EpochTransitionMsg>),
+}
+
+#[derive(Serialize)]
+struct EnvelopeSignable<'a> {
+    version: u8,
+    group_id: GroupId,
+    sender: PeerId,
+    message: &'a VsrMessage,
+}
+
+/// Ed25519-signed VSR protocol envelope routed to a specific [`GroupId`].
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SignedVsrEnvelope {
+    /// Wire version byte (`VSR_WIRE_VERSION`).
+    pub version: u8,
+    /// Target VSR consensus group identifier.
+    pub group_id: GroupId,
+    /// Claimed sender identity matching `signature`.
+    pub sender: PeerId,
+    /// Inner VSR protocol payload.
+    pub message: VsrMessage,
+    /// Ed25519 signature over `(VSR_MSG_SIGNING_DOMAIN, version, group_id, sender, message)`.
+    #[serde(with = "sig_bytes")]
+    pub signature: [u8; 64],
+}
+
+impl SignedVsrEnvelope {
+    /// Signs `message` for `group_id` using `signer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError::Encode`] if canonical serialization fails.
+    pub fn sign(
+        group_id: GroupId,
+        message: VsrMessage,
+        signer: &impl ClaimSigner,
+    ) -> Result<Self, VsrError> {
+        let sender = signer.peer_id();
+        let signable = canonical_signable(
+            VSR_MSG_SIGNING_DOMAIN,
+            &EnvelopeSignable {
+                version: VSR_WIRE_VERSION,
+                group_id,
+                sender,
+                message: &message,
+            },
+        )?;
+        let signature = signer.sign(&signable);
+        Ok(Self {
+            version: VSR_WIRE_VERSION,
+            group_id,
+            sender,
+            message,
+            signature,
+        })
+    }
+
+    /// Verifies protocol version, canonical signing bytes, and Ed25519 signature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError::UnsupportedVersion`] or [`VsrError::InvalidSignature`].
+    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), VsrError> {
+        if self.version != VSR_WIRE_VERSION {
+            return Err(VsrError::UnsupportedVersion {
+                got: self.version,
+                expected: VSR_WIRE_VERSION,
+            });
+        }
+        let signable = canonical_signable(
+            VSR_MSG_SIGNING_DOMAIN,
+            &EnvelopeSignable {
+                version: self.version,
+                group_id: self.group_id,
+                sender: self.sender,
+                message: &self.message,
+            },
+        )?;
+        verifier
+            .verify(self.sender, &signable, &self.signature)
+            .map_err(|_| VsrError::InvalidSignature {
+                sender_short: self.sender.fmt_short(),
+            })
+    }
+
+    /// Encodes the signed envelope into bytes bounded by `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError::Encode`] or [`VsrError::FrameTooLarge`].
+    pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>, VsrError> {
+        let bytes = postcard::to_allocvec(self).map_err(|err| VsrError::Encode(err.to_string()))?;
+        if bytes.len() > max_bytes {
+            return Err(VsrError::FrameTooLarge {
+                len: bytes.len(),
+                max: max_bytes,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Decodes a bounded wire frame and verifies both its version and Ed25519 signature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError::FrameTooLarge`], [`VsrError::Decode`],
+    /// [`VsrError::UnsupportedVersion`], or [`VsrError::InvalidSignature`].
+    pub fn decode_and_verify(
+        bytes: &[u8],
+        max_bytes: usize,
+        verifier: &impl ClaimVerifier,
+    ) -> Result<Self, VsrError> {
+        if bytes.len() > max_bytes {
+            return Err(VsrError::FrameTooLarge {
+                len: bytes.len(),
+                max: max_bytes,
+            });
+        }
+        let envelope: Self =
+            postcard::from_bytes(bytes).map_err(|err| VsrError::Decode(err.to_string()))?;
+        envelope.verify(verifier)?;
+        Ok(envelope)
+    }
+}
+
+/// Metadata broadcast to non-voter peers indicating the active quorum-elected VSR leader.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct LeaderAnnouncement {
+    /// Target consensus group.
+    pub group_id: GroupId,
+    /// Current configuration epoch.
+    pub epoch: EpochNumber,
+    /// Current active view number.
+    pub view: ViewNumber,
+    /// Current primary replica for `(epoch, view)`.
+    pub primary: PeerId,
+    /// Committed operation height at announcement time.
+    pub commit_op: OpNumber,
+    /// BLAKE3 digest binding `(group_id, voters)` for this epoch.
+    pub config_hash: [u8; 32],
+}
+
+/// Signed [`LeaderAnnouncement`] verifiable by non-voter mesh peers over gossip or RPC.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SignedLeaderAnnouncement {
+    /// Wire version byte.
+    pub version: u8,
+    /// Announcement payload.
+    pub payload: LeaderAnnouncement,
+    /// Ed25519 signature produced by `payload.primary`.
+    #[serde(with = "sig_bytes")]
+    pub signature: [u8; 64],
+}
+
+impl SignedLeaderAnnouncement {
+    /// Signs a [`LeaderAnnouncement`] using `signer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError::SenderMismatch`] if `payload.primary != signer.peer_id()`,
+    /// or [`VsrError::Encode`] if serialization fails.
+    pub fn sign(payload: LeaderAnnouncement, signer: &impl ClaimSigner) -> Result<Self, VsrError> {
+        let signer_id = signer.peer_id();
+        if payload.primary != signer_id {
+            return Err(VsrError::SenderMismatch {
+                claimed_short: payload.primary.fmt_short(),
+                signer_short: signer_id.fmt_short(),
+            });
+        }
+        let signable = canonical_signable(VSR_ANNOUNCE_SIGNING_DOMAIN, &payload)?;
+        let signature = signer.sign(&signable);
+        Ok(Self {
+            version: VSR_WIRE_VERSION,
+            payload,
+            signature,
+        })
+    }
+
+    /// Verifies wire version and the Ed25519 signature produced by `payload.primary`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError::UnsupportedVersion`] or [`VsrError::InvalidSignature`].
+    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), VsrError> {
+        if self.version != VSR_WIRE_VERSION {
+            return Err(VsrError::UnsupportedVersion {
+                got: self.version,
+                expected: VSR_WIRE_VERSION,
+            });
+        }
+        let signable = canonical_signable(VSR_ANNOUNCE_SIGNING_DOMAIN, &self.payload)?;
+        verifier
+            .verify(self.payload.primary, &signable, &self.signature)
+            .map_err(|_| VsrError::InvalidSignature {
+                sender_short: self.payload.primary.fmt_short(),
+            })
+    }
+
+    /// Encodes the signed announcement into bytes bounded by `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError::Encode`] or [`VsrError::FrameTooLarge`].
+    pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>, VsrError> {
+        let bytes = postcard::to_allocvec(self).map_err(|err| VsrError::Encode(err.to_string()))?;
+        if bytes.len() > max_bytes {
+            return Err(VsrError::FrameTooLarge {
+                len: bytes.len(),
+                max: max_bytes,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Decodes a bounded wire frame and verifies version and signature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VsrError::FrameTooLarge`], [`VsrError::Decode`],
+    /// [`VsrError::UnsupportedVersion`], or [`VsrError::InvalidSignature`].
+    pub fn decode_and_verify(
+        bytes: &[u8],
+        max_bytes: usize,
+        verifier: &impl ClaimVerifier,
+    ) -> Result<Self, VsrError> {
+        if bytes.len() > max_bytes {
+            return Err(VsrError::FrameTooLarge {
+                len: bytes.len(),
+                max: max_bytes,
+            });
+        }
+        let ann: Self =
+            postcard::from_bytes(bytes).map_err(|err| VsrError::Decode(err.to_string()))?;
+        ann.verify(verifier)?;
+        Ok(ann)
+    }
+}
+
+fn canonical_signable<T: Serialize>(domain: &[u8], value: &T) -> Result<Vec<u8>, VsrError> {
+    let encoded = postcard::to_allocvec(value).map_err(|err| VsrError::Encode(err.to_string()))?;
+    let mut out = Vec::with_capacity(domain.len() + encoded.len());
+    out.extend_from_slice(domain);
+    out.extend_from_slice(&encoded);
+    Ok(out)
+}
+
+mod sig_bytes {
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(sig: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_bytes(sig)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SigVisitor;
+
+        impl serde::de::Visitor<'_> for SigVisitor {
+            type Value = [u8; 64];
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a 64-byte Ed25519 signature")
+            }
+
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                v.try_into()
+                    .map_err(|_| E::invalid_length(v.len(), &"64 bytes"))
+            }
+        }
+
+        deserializer.deserialize_bytes(SigVisitor)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::{ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, LogOperation, RequestId};
+
+    #[test]
+    fn signed_envelope_rejects_tamper_wrong_sender_and_bad_version() {
+        let alice = Ed25519Signer::from_seed([1u8; 32]);
+        let mallory = Ed25519Signer::from_seed([2u8; 32]);
+        let verifier = Ed25519Verifier;
+        let group = GroupId::from_label(b"test-group");
+
+        let msg = VsrMessage::Heartbeat {
+            epoch: EpochNumber(1),
+            view: ViewNumber(2),
+            commit_op: OpNumber(3),
+            read_seq: 9,
+        };
+        let env = SignedVsrEnvelope::sign(group, msg, &alice).expect("sign");
+        let encoded = env.encode(DEFAULT_MAX_VSR_FRAME_BYTES).expect("encode");
+        let decoded =
+            SignedVsrEnvelope::decode_and_verify(&encoded, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier)
+                .expect("decode valid");
+        assert_eq!(decoded, env);
+
+        let mut tampered_sender = env.clone();
+        tampered_sender.sender = mallory.peer_id();
+        assert!(matches!(
+            tampered_sender.verify(&verifier),
+            Err(VsrError::InvalidSignature { .. })
+        ));
+
+        let mut tampered_sig = env.clone();
+        tampered_sig.signature[0] ^= 0xff;
+        assert!(matches!(
+            tampered_sig.verify(&verifier),
+            Err(VsrError::InvalidSignature { .. })
+        ));
+
+        let mut bad_ver = env;
+        bad_ver.version = VSR_WIRE_VERSION + 1;
+        assert!(matches!(
+            bad_ver.verify(&verifier),
+            Err(VsrError::UnsupportedVersion { .. })
+        ));
+    }
+
+    #[test]
+    fn decode_never_panics_and_enforces_frame_limit() {
+        let alice = Ed25519Signer::from_seed([7u8; 32]);
+        let verifier = Ed25519Verifier;
+        let group = GroupId::from_bytes([9u8; 32]);
+
+        let oversized = SignedVsrEnvelope::sign(
+            group,
+            VsrMessage::Prepare(Box::new(PrepareMsg {
+                epoch: EpochNumber(0),
+                view: ViewNumber(0),
+                op: OpNumber(1),
+                entry: LogEntry {
+                    epoch: EpochNumber(0),
+                    view: ViewNumber(0),
+                    op: OpNumber(1),
+                    operation: LogOperation::Command {
+                        client_id: ClientId(1),
+                        request_id: RequestId(1),
+                        payload: vec![0xAA; 2048],
+                    },
+                },
+                commit_op: OpNumber(0),
+            })),
+            &alice,
+        )
+        .expect("sign oversized");
+        assert!(matches!(
+            oversized.encode(512),
+            Err(VsrError::FrameTooLarge { .. })
+        ));
+        assert!(matches!(
+            SignedVsrEnvelope::decode_and_verify(&[0xFF; 513], 512, &verifier),
+            Err(VsrError::FrameTooLarge { .. })
+        ));
+    }
+
+    proptest! {
+        #[test]
+        fn wire_roundtrip_and_fuzz_decode_safety(
+            seed in any::<[u8; 32]>(),
+            group in any::<[u8; 32]>(),
+            epoch in any::<u64>(),
+            view in any::<u64>(),
+            op in any::<u64>(),
+            read_seq in any::<u64>(),
+            garbage in prop::collection::vec(any::<u8>(), 0..512),
+        ) {
+            let signer = Ed25519Signer::from_seed(seed);
+            let verifier = Ed25519Verifier;
+            let gid = GroupId::from_bytes(group);
+
+            let env = SignedVsrEnvelope::sign(
+                gid,
+                VsrMessage::Heartbeat {
+                    epoch: EpochNumber(epoch),
+                    view: ViewNumber(view),
+                    commit_op: OpNumber(op),
+                    read_seq,
+                },
+                &signer,
+            ).expect("sign");
+            let bytes = env.encode(DEFAULT_MAX_VSR_FRAME_BYTES).expect("encode");
+            let round = SignedVsrEnvelope::decode_and_verify(&bytes, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier).expect("verify");
+            prop_assert_eq!(round, env);
+
+            let ann = SignedLeaderAnnouncement::sign(
+                LeaderAnnouncement {
+                    group_id: gid,
+                    epoch: EpochNumber(epoch),
+                    view: ViewNumber(view),
+                    primary: signer.peer_id(),
+                    commit_op: OpNumber(op),
+                    config_hash: group,
+                },
+                &signer,
+            ).expect("sign ann");
+            let ann_bytes = ann.encode(DEFAULT_MAX_VSR_FRAME_BYTES).expect("encode ann");
+            let ann_round = SignedLeaderAnnouncement::decode_and_verify(&ann_bytes, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier).expect("verify ann");
+            prop_assert_eq!(ann_round, ann);
+
+            let _ = SignedVsrEnvelope::decode_and_verify(&garbage, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier);
+            let _ = SignedLeaderAnnouncement::decode_and_verify(&garbage, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier);
+        }
+    }
+}

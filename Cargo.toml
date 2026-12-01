@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/membermesh-core",
+    "crates/membermesh-vsr",
     "crates/membermesh",
     "crates/membermesh-testkit",
     "crates/membermesh-cli",
