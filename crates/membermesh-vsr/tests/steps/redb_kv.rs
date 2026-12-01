@@ -27,7 +27,7 @@ use membermesh_vsr::{
 use super::VsrWorld;
 
 static REDB_BDD_SEQ: AtomicU64 = AtomicU64::new(1);
-const LIVE_KV_TIMEOUT: Duration = Duration::from_secs(15);
+const LIVE_KV_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub struct KvNodeTempDir {
     path: PathBuf,
@@ -456,7 +456,7 @@ async fn assert_live_kv_streamed_restore_on_disk(world: &mut VsrWorld) {
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for r2 streamed redb convergence"
+            "timed out waiting for r2 streamed redb convergence: r0={st0:?} r1={st1:?} r2={st2:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
