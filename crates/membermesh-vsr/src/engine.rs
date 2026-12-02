@@ -530,8 +530,8 @@ impl<S: StateMachine> VsrEngine<S> {
             }
             if entry.op <= persisted.commit_op {
                 let token = FencingToken {
-                    epoch: persisted.epoch,
-                    view: persisted.view,
+                    epoch: entry.epoch,
+                    view: entry.view,
                     commit_op: entry.op,
                 };
                 if let LogOperation::Command {
@@ -1759,8 +1759,8 @@ impl<S: StateMachine> VsrEngine<S> {
 
             if let Some(entry) = self.log.get(&op).cloned() {
                 let token = FencingToken {
-                    epoch: self.epoch,
-                    view: self.view,
+                    epoch: entry.epoch,
+                    view: entry.view,
                     commit_op: op,
                 };
                 match entry.operation {
@@ -1892,7 +1892,12 @@ impl<S: StateMachine> VsrEngine<S> {
         if view < self.view {
             return;
         }
-        if view > self.view {
+        if (view > self.view || (view == self.view && self.status == ReplicaStatus::ViewChange))
+            && self.status != ReplicaStatus::Recovering
+        {
+            if self.status == ReplicaStatus::ViewChange {
+                self.view_change_started_at = now;
+            }
             let get_state = VsrMessage::GetState {
                 epoch: self.epoch,
                 view,
@@ -2566,7 +2571,9 @@ impl<S: StateMachine> VsrEngine<S> {
 
         if msg.snapshot_op > self.snapshot_op {
             if let Some(ref snap_bytes) = msg.snapshot {
-                if msg.view > self.view {
+                if msg.view > self.view
+                    || (msg.view == self.view && self.status == ReplicaStatus::ViewChange)
+                {
                     self.view = msg.view;
                     self.last_normal_view = msg.view;
                     self.status = ReplicaStatus::Normal;
@@ -2606,7 +2613,9 @@ impl<S: StateMachine> VsrEngine<S> {
             return;
         }
 
-        if msg.view > self.view {
+        if msg.view > self.view
+            || (msg.view == self.view && self.status == ReplicaStatus::ViewChange)
+        {
             self.view = msg.view;
             self.last_normal_view = msg.view;
             self.status = ReplicaStatus::Normal;
@@ -2842,8 +2851,8 @@ impl<S: StateMachine> VsrEngine<S> {
             }
             if entry.op <= self.commit_op {
                 let token = FencingToken {
-                    epoch: self.epoch,
-                    view: self.view,
+                    epoch: entry.epoch,
+                    view: entry.view,
                     commit_op: entry.op,
                 };
                 if let LogOperation::Command {
@@ -3034,15 +3043,17 @@ impl<S: StateMachine> VsrEngine<S> {
         actions: &mut Vec<VsrAction<S::Output>>,
         signer: &impl ClaimSigner,
     ) {
+        if descriptor.total_bytes > self.vsr_config.max_snapshot_bytes
+            || !descriptor.verify_bytes(&bytes)
+        {
+            return;
+        }
+        self.snapshot_cache
+            .insert(descriptor.clone(), Arc::from(bytes.as_slice()));
         let Some(ref incoming) = self.incoming_snapshot else {
             return;
         };
         if incoming.assembler.descriptor() != descriptor {
-            return;
-        }
-        if descriptor.total_bytes > self.vsr_config.max_snapshot_bytes
-            || !descriptor.verify_bytes(&bytes)
-        {
             return;
         }
         let Some(incoming) = self.incoming_snapshot.take() else {
@@ -3068,6 +3079,13 @@ impl<S: StateMachine> VsrEngine<S> {
         actions: &mut Vec<VsrAction<S::Output>>,
         signer: &impl ClaimSigner,
     ) {
+        if self.status == ReplicaStatus::Normal || self.primary() == Some(source) {
+            self.last_primary_activity = now;
+        }
+        if self.status == ReplicaStatus::ViewChange {
+            self.view_change_started_at = now;
+        }
+
         if let Some((_, cached)) = self.snapshot_cache.get(&descriptor.blake3_hash) {
             let bytes = cached.to_vec();
             self.complete_pending_snapshot_install(
@@ -3085,17 +3103,14 @@ impl<S: StateMachine> VsrEngine<S> {
         if let Some(ref mut existing) = self.incoming_snapshot
             && existing.assembler.descriptor().blake3_hash == descriptor.blake3_hash
         {
-            let source_changed = existing.source != source;
             existing.source = source;
             existing.pending = pending;
-            if source_changed {
-                actions.push(VsrAction::SnapshotNeeded {
-                    from: source,
-                    descriptor,
-                });
-                if !self.streaming_transport {
-                    self.pump_snapshot_requests(now, actions, signer);
-                }
+            actions.push(VsrAction::SnapshotNeeded {
+                from: source,
+                descriptor,
+            });
+            if !self.streaming_transport {
+                self.pump_snapshot_requests(now, actions, signer);
             }
             return;
         }
@@ -3296,7 +3311,9 @@ impl<S: StateMachine> VsrEngine<S> {
                 if self.config.primary_for_view(view) != Some(source) {
                     return;
                 }
-                if view > self.view {
+                if view > self.view
+                    || (view == self.view && self.status == ReplicaStatus::ViewChange)
+                {
                     self.view = view;
                     self.last_normal_view = view;
                     self.status = ReplicaStatus::Normal;

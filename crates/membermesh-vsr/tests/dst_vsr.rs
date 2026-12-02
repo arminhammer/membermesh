@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use membermesh_vsr::{
-    CasCondition, ClientId, FencingToken, GroupId, KvCommand, KvMutation, KvResponse,
+    CasCondition, ClientId, EpochNumber, FencingToken, GroupId, KvCommand, KvMutation, KvResponse,
     LeaderOnlyStateMachine, OpNumber, RedbKvStateMachine, ReplicaConfig, ReplicaStatus, RequestId,
     StateMachine, ViewNumber, VsrConfig, VsrError, VsrFaultProfile, VsrSimCluster,
 };
@@ -832,4 +832,77 @@ fn dst_redb_mvcc_kv_wiped_recovery_and_epoch_reconfiguration() {
     assert_eq!(r3.epoch().0, 1);
     assert_eq!(r3.status(), ReplicaStatus::Normal);
     assert_eq!(r3.state_machine().snapshot(), r0_snap);
+}
+
+#[test]
+fn dst_redb_mvcc_kv_cross_view_catchup_produces_identical_fencing_tokens_and_snapshots() {
+    let mut cluster = VsrSimCluster::new(
+        &["r0", "r1", "r2"],
+        GroupId::from_label(b"dst-redb-cross-view-token"),
+        VsrConfig::lan(),
+        |_| RedbKvStateMachine::in_memory().expect("in_memory redb"),
+        109,
+    )
+    .expect("init redb cluster");
+
+    // Isolate r2 while r0 & r1 commit op 1 in view 0 and r2 times out into ViewChange(view 1).
+    cluster.isolate("r2");
+    cluster.propose(
+        "r0",
+        ClientId(1),
+        RequestId(1),
+        KvCommand::Put {
+            key: b"k1".to_vec(),
+            value: b"v1".to_vec(),
+        }
+        .encode()
+        .unwrap(),
+    );
+    cluster
+        .advance_by(500)
+        .expect("commit op 1 on r0/r1 and advance r2 into view 1");
+    assert_eq!(cluster.engine("r0").unwrap().commit_op(), OpNumber(1));
+    assert!(cluster.engine("r2").unwrap().view() >= ViewNumber(1));
+
+    // Heal partition and converge across view >= 1.
+    cluster.heal_all();
+    cluster
+        .run_until_quiescent(3_000)
+        .expect("cross-view catch-up converges");
+
+    let e0 = cluster.engine("r0").unwrap();
+    let e1 = cluster.engine("r1").unwrap();
+    let e2 = cluster.engine("r2").unwrap();
+    assert!(e0.view() >= ViewNumber(1));
+    assert_eq!(e1.view(), e0.view());
+    assert_eq!(e2.view(), e0.view());
+    assert_eq!(e2.commit_op(), OpNumber(1));
+
+    let expected_snap = e0.state_machine().snapshot();
+    assert_eq!(e1.state_machine().snapshot(), expected_snap);
+    assert_eq!(e2.state_machine().snapshot(), expected_snap);
+
+    let expected_token = FencingToken {
+        epoch: EpochNumber(0),
+        view: ViewNumber(0),
+        commit_op: OpNumber(1),
+    };
+    assert_eq!(
+        e0.state_machine()
+            .reader()
+            .get(b"k1")
+            .unwrap()
+            .unwrap()
+            .fencing_token,
+        expected_token
+    );
+    assert_eq!(
+        e2.state_machine()
+            .reader()
+            .get(b"k1")
+            .unwrap()
+            .unwrap()
+            .fencing_token,
+        expected_token
+    );
 }
