@@ -30,7 +30,6 @@ const META_COMPACTED_KEY: &str = "compacted_revision";
 const META_TOKEN_KEY: &str = "last_token";
 
 const SNAPSHOT_MAGIC: [u8; 4] = *b"MKV1";
-const SNAPSHOT_HEADER_LEN: usize = 60;
 const MAX_SNAPSHOT_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Versioned key-value entry stored by [`RedbKvStateMachine`].
@@ -441,9 +440,7 @@ impl RedbKvStateMachine {
         let current_count = current.len().map_err(map_redb_err)?;
         let history_count = history.len().map_err(map_redb_err)?;
 
-        writer
-            .write_all(&SNAPSHOT_MAGIC)
-            .map_err(|err| StateMachineError::with_cause("I/O failed", err))?;
+        writer.write_all(&SNAPSHOT_MAGIC).map_err(io_failed)?;
         write_u64_le(writer, revision)?;
         write_u64_le(writer, compacted_revision)?;
         write_u64_le(writer, token.epoch.0)?;
@@ -460,46 +457,35 @@ impl RedbKvStateMachine {
         for row in history.iter().map_err(map_redb_err)? {
             let (key_guard, val_guard) = row.map_err(map_redb_err)?;
             let (raw_key, rev) = key_guard.value();
-            let ver: MvccVersion = postcard::from_bytes(val_guard.value()).map_err(|err| {
-                StateMachineError::failed(format!("corrupt history entry: {err}"))
-            })?;
+            let ver: MvccVersion = decode_record(val_guard.value(), "corrupt history entry")?;
             let rec = HistoryRecord {
                 key: raw_key.to_vec(),
                 revision: rev,
                 version: ver,
             };
-            let encoded = postcard::to_allocvec(&rec)
-                .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
+            let encoded = encode_record(&rec)?;
             write_len_prefixed_record(writer, &encoded)?;
         }
 
-        writer
-            .flush()
-            .map_err(|err| StateMachineError::with_cause("I/O failed", err))
+        writer.flush().map_err(io_failed)
     }
 
     fn decode_snapshot(&self, reader: &mut dyn Read) -> Result<(), StateMachineError> {
-        let mut header = [0u8; SNAPSHOT_HEADER_LEN];
-        reader.read_exact(&mut header).map_err(|err| {
-            StateMachineError::failed(format!("truncated KV snapshot header: {err}"))
-        })?;
-
-        let magic = header
-            .get(..4)
-            .ok_or_else(|| StateMachineError::failed("missing KV snapshot magic".to_owned()))?;
+        let mut magic = [0u8; 4];
+        reader.read_exact(&mut magic).map_err(io_failed)?;
         if magic != SNAPSHOT_MAGIC {
             return Err(StateMachineError::failed(
                 "invalid RedbKvStateMachine snapshot magic".to_owned(),
             ));
         }
 
-        let revision = read_u64_from_slice(&header, 4)?;
-        let compacted_revision = read_u64_from_slice(&header, 12)?;
-        let epoch = EpochNumber(read_u64_from_slice(&header, 20)?);
-        let view = ViewNumber(read_u64_from_slice(&header, 28)?);
-        let commit_op = OpNumber(read_u64_from_slice(&header, 36)?);
-        let current_count = read_u64_from_slice(&header, 44)?;
-        let history_count = read_u64_from_slice(&header, 52)?;
+        let revision = read_u64(reader)?;
+        let compacted_revision = read_u64(reader)?;
+        let epoch = EpochNumber(read_u64(reader)?);
+        let view = ViewNumber(read_u64(reader)?);
+        let commit_op = OpNumber(read_u64(reader)?);
+        let current_count = read_u64(reader)?;
+        let history_count = read_u64(reader)?;
         let token = FencingToken {
             epoch,
             view,
@@ -516,9 +502,7 @@ impl RedbKvStateMachine {
 
             for _ in 0..current_count {
                 let rec_bytes = read_len_prefixed_record(reader)?;
-                let entry: KvEntry = postcard::from_bytes(&rec_bytes).map_err(|err| {
-                    StateMachineError::failed(format!("invalid KvEntry in snapshot: {err}"))
-                })?;
+                let entry: KvEntry = decode_record(&rec_bytes, "invalid KvEntry in snapshot")?;
                 current
                     .insert(entry.key.as_slice(), rec_bytes.as_slice())
                     .map_err(map_redb_err)?;
@@ -526,11 +510,9 @@ impl RedbKvStateMachine {
 
             for _ in 0..history_count {
                 let rec_bytes = read_len_prefixed_record(reader)?;
-                let rec: HistoryRecord = postcard::from_bytes(&rec_bytes).map_err(|err| {
-                    StateMachineError::failed(format!("invalid HistoryRecord in snapshot: {err}"))
-                })?;
-                let ver_bytes = postcard::to_allocvec(&rec.version)
-                    .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
+                let rec: HistoryRecord =
+                    decode_record(&rec_bytes, "invalid HistoryRecord in snapshot")?;
+                let ver_bytes = encode_record(&rec.version)?;
                 history
                     .insert((rec.key.as_slice(), rec.revision), ver_bytes.as_slice())
                     .map_err(map_redb_err)?;
@@ -545,9 +527,7 @@ impl RedbKvStateMachine {
                         "unexpected trailing bytes in RedbKvStateMachine snapshot".to_owned(),
                     ));
                 }
-                Err(err) => {
-                    return Err(StateMachineError::with_cause("I/O failed", err));
-                }
+                Err(err) => return Err(io_failed(err)),
             }
 
             write_meta_state(&mut meta, revision, compacted_revision, token)?;
@@ -655,9 +635,7 @@ impl KvReadHandle {
             return Ok(None);
         };
         let (_, val_guard) = last_row.map_err(map_redb_err)?;
-        let ver: MvccVersion = postcard::from_bytes(val_guard.value()).map_err(|err| {
-            StateMachineError::failed(format!("corrupt MVCC history value: {err}"))
-        })?;
+        let ver: MvccVersion = decode_record(val_guard.value(), "corrupt MVCC history value")?;
         match ver {
             MvccVersion::Put(entry) => Ok(Some(entry)),
             MvccVersion::Tombstone { .. } => Ok(None),
@@ -685,8 +663,7 @@ impl KvReadHandle {
             if !key_guard.value().starts_with(prefix) {
                 break;
             }
-            let entry: KvEntry = postcard::from_bytes(val_guard.value())
-                .map_err(|err| StateMachineError::failed(format!("corrupt KvEntry: {err}")))?;
+            let entry: KvEntry = decode_record(val_guard.value(), "corrupt KvEntry")?;
             results.push(entry);
         }
         Ok(results)
@@ -738,9 +715,7 @@ impl KvReadHandle {
                 active_key = Some(row_key.to_vec());
             }
 
-            let ver: MvccVersion = postcard::from_bytes(val_guard.value()).map_err(|err| {
-                StateMachineError::failed(format!("corrupt MVCC history entry: {err}"))
-            })?;
+            let ver: MvccVersion = decode_record(val_guard.value(), "corrupt MVCC history entry")?;
             active_version = Some(ver);
         }
 
@@ -764,8 +739,7 @@ impl KvReadHandle {
         let mut results = Vec::new();
         for row in current.range(start..end).map_err(map_redb_err)? {
             let (_, val_guard) = row.map_err(map_redb_err)?;
-            let entry: KvEntry = postcard::from_bytes(val_guard.value())
-                .map_err(|err| StateMachineError::failed(format!("corrupt KvEntry: {err}")))?;
+            let entry: KvEntry = decode_record(val_guard.value(), "corrupt KvEntry")?;
             results.push(entry);
         }
         Ok(results)
@@ -780,9 +754,7 @@ impl KvReadHandle {
         let txn = self.db.begin_read().map_err(map_redb_err)?;
         let current = txn.open_table(KV_CURRENT).map_err(map_redb_err)?;
         let count = current.len().map_err(map_redb_err)?;
-        usize::try_from(count).map_err(|err| {
-            StateMachineError::failed("kv entry count exceeds usize".to_owned()).because(err)
-        })
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
     }
 
     /// Returns `true` if no live keys exist in the database.
@@ -1094,8 +1066,7 @@ fn init_schema(db: &Database) -> Result<(), StateMachineError> {
                 .map_err(map_redb_err)?;
         }
         if meta.get(META_TOKEN_KEY).map_err(map_redb_err)?.is_none() {
-            let tok_bytes = postcard::to_allocvec(&FencingToken::default())
-                .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
+            let tok_bytes = encode_record(&FencingToken::default())?;
             meta.insert(META_TOKEN_KEY, tok_bytes.as_slice())
                 .map_err(map_redb_err)?;
         }
@@ -1105,6 +1076,29 @@ fn init_schema(db: &Database) -> Result<(), StateMachineError> {
 
 fn map_redb_err<E: std::fmt::Display>(err: E) -> StateMachineError {
     StateMachineError::failed(err.to_string())
+}
+
+fn io_failed(err: std::io::Error) -> StateMachineError {
+    StateMachineError::with_cause("I/O failed", err)
+}
+
+fn record_too_large(len: usize) -> StateMachineError {
+    StateMachineError::failed(format!(
+        "KV record length {len} exceeds maximum {MAX_SNAPSHOT_RECORD_BYTES}"
+    ))
+}
+
+fn encode_record<T: Serialize>(value: &T) -> Result<Vec<u8>, StateMachineError> {
+    postcard::to_allocvec(value)
+        .map_err(|err| StateMachineError::with_cause("failed to encode record", err))
+}
+
+fn decode_record<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    what: &str,
+) -> Result<T, StateMachineError> {
+    postcard::from_bytes(bytes)
+        .map_err(|err| StateMachineError::with_cause(format!("{what} record"), err))
 }
 
 fn read_meta_u64(
@@ -1126,8 +1120,7 @@ fn read_meta_token(
     let Some(guard) = table.get(META_TOKEN_KEY).map_err(map_redb_err)? else {
         return Ok(FencingToken::default());
     };
-    postcard::from_bytes(guard.value())
-        .map_err(|err| StateMachineError::failed(format!("corrupt fencing token metadata: {err}")))
+    decode_record(guard.value(), "corrupt fencing token metadata")
 }
 
 fn write_meta_state(
@@ -1142,8 +1135,7 @@ fn write_meta_state(
     table
         .insert(META_COMPACTED_KEY, &compacted_revision.to_le_bytes()[..])
         .map_err(map_redb_err)?;
-    let tok_bytes = postcard::to_allocvec(&token)
-        .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
+    let tok_bytes = encode_record(&token)?;
     table
         .insert(META_TOKEN_KEY, tok_bytes.as_slice())
         .map_err(map_redb_err)?;
@@ -1157,8 +1149,7 @@ fn read_current_entry(
     let Some(guard) = table.get(key).map_err(map_redb_err)? else {
         return Ok(None);
     };
-    let entry: KvEntry = postcard::from_bytes(guard.value())
-        .map_err(|err| StateMachineError::failed(format!("corrupt KvEntry: {err}")))?;
+    let entry: KvEntry = decode_record(guard.value(), "corrupt KvEntry")?;
     Ok(Some(entry))
 }
 
@@ -1182,14 +1173,12 @@ fn apply_put(
         version,
         fencing_token,
     };
-    let entry_bytes = postcard::to_allocvec(&entry)
-        .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
+    let entry_bytes = encode_record(&entry)?;
     current
         .insert(key, entry_bytes.as_slice())
         .map_err(map_redb_err)?;
 
-    let hist_bytes = postcard::to_allocvec(&MvccVersion::Put(entry.clone()))
-        .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
+    let hist_bytes = encode_record(&MvccVersion::Put(entry.clone()))?;
     history
         .insert((key, revision), hist_bytes.as_slice())
         .map_err(map_redb_err)?;
@@ -1207,8 +1196,7 @@ fn write_history_tombstone(
         mod_revision,
         fencing_token,
     };
-    let bytes = postcard::to_allocvec(&tombstone)
-        .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
+    let bytes = encode_record(&tombstone)?;
     history
         .insert((key, mod_revision), bytes.as_slice())
         .map_err(map_redb_err)?;
@@ -1243,9 +1231,8 @@ fn compact_history(
                 if let (Some(k), Some((prev_rev, _))) = (cur_key.as_ref(), candidate_below.take()) {
                     to_delete.push((k.clone(), prev_rev));
                 }
-                let ver: MvccVersion = postcard::from_bytes(val_guard.value()).map_err(|err| {
-                    StateMachineError::failed(format!("corrupt MVCC history entry: {err}"))
-                })?;
+                let ver: MvccVersion =
+                    decode_record(val_guard.value(), "corrupt MVCC history entry")?;
                 let is_tombstone = matches!(ver, MvccVersion::Tombstone { .. });
                 candidate_below = Some((row_rev, is_tombstone));
             }
@@ -1283,54 +1270,38 @@ fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn write_u64_le(writer: &mut dyn Write, v: u64) -> Result<(), StateMachineError> {
-    writer
-        .write_all(&v.to_le_bytes())
-        .map_err(|err| StateMachineError::with_cause("I/O failed", err))
+    writer.write_all(&v.to_le_bytes()).map_err(io_failed)
 }
 
 fn write_len_prefixed_record(
     writer: &mut dyn Write,
     payload: &[u8],
 ) -> Result<(), StateMachineError> {
-    let len_u32 = u32::try_from(payload.len()).map_err(|err| {
-        StateMachineError::failed("snapshot record exceeds u32".to_owned()).because(err)
-    })?;
+    if payload.len() > MAX_SNAPSHOT_RECORD_BYTES {
+        return Err(record_too_large(payload.len()));
+    }
+    let len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
     writer
         .write_all(&len_u32.to_le_bytes())
-        .map_err(|err| StateMachineError::with_cause("I/O failed", err))?;
-    writer
-        .write_all(payload)
-        .map_err(|err| StateMachineError::with_cause("I/O failed", err))
+        .map_err(io_failed)?;
+    writer.write_all(payload).map_err(io_failed)
 }
 
-fn read_u64_from_slice(buf: &[u8], offset: usize) -> Result<u64, StateMachineError> {
-    let end = offset
-        .checked_add(8)
-        .ok_or_else(|| StateMachineError::failed("header offset overflow".to_owned()))?;
-    let bytes: [u8; 8] = buf
-        .get(offset..end)
-        .and_then(|s| s.try_into().ok())
-        .ok_or_else(|| StateMachineError::failed("corrupt header u64 slice".to_owned()))?;
+fn read_u64(reader: &mut dyn Read) -> Result<u64, StateMachineError> {
+    let mut bytes = [0u8; 8];
+    reader.read_exact(&mut bytes).map_err(io_failed)?;
     Ok(u64::from_le_bytes(bytes))
 }
 
 fn read_len_prefixed_record(reader: &mut dyn Read) -> Result<Vec<u8>, StateMachineError> {
     let mut len_buf = [0u8; 4];
-    reader
-        .read_exact(&mut len_buf)
-        .map_err(|err| StateMachineError::failed(format!("truncated KV record length: {err}")))?;
-    let len = usize::try_from(u32::from_le_bytes(len_buf)).map_err(|err| {
-        StateMachineError::failed("KV record length exceeds usize".to_owned()).because(err)
-    })?;
+    reader.read_exact(&mut len_buf).map_err(io_failed)?;
+    let len = usize::try_from(u32::from_le_bytes(len_buf)).unwrap_or(usize::MAX);
     if len > MAX_SNAPSHOT_RECORD_BYTES {
-        return Err(StateMachineError::failed(format!(
-            "KV record length {len} exceeds maximum {MAX_SNAPSHOT_RECORD_BYTES}"
-        )));
+        return Err(record_too_large(len));
     }
     let mut payload = vec![0u8; len];
-    reader
-        .read_exact(&mut payload)
-        .map_err(|err| StateMachineError::failed(format!("truncated KV record payload: {err}")))?;
+    reader.read_exact(&mut payload).map_err(io_failed)?;
     Ok(payload)
 }
 
@@ -1704,5 +1675,227 @@ mod tests {
         target.restore(&[]).expect("empty reset");
         assert!(target.reader().is_empty().unwrap());
         assert_eq!(target.reader().revision().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_snapshot_never_holds_a_record_that_restore_would_refuse() {
+        let oversized = vec![0_u8; MAX_SNAPSHOT_RECORD_BYTES + 1];
+        let error = write_len_prefixed_record(&mut Vec::new(), &oversized).expect_err("too large");
+        assert!(error.to_string().contains("exceeds maximum"), "{error}");
+    }
+
+    fn run(sm: &mut RedbKvStateMachine, op: u64, command: &KvCommand) -> KvResponse {
+        sm.apply(tok(op), &command.encode().expect("encode"))
+    }
+
+    fn put(key: &[u8], value: &[u8]) -> KvCommand {
+        KvCommand::Put {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        }
+    }
+
+    /// Overwrites stored bytes, as disk corruption would.
+    fn corrupt(sm: &RedbKvStateMachine, key: &[u8]) {
+        let txn = sm.db.begin_write().expect("begin");
+        {
+            let mut current = txn.open_table(KV_CURRENT).expect("current");
+            current.insert(key, &b"\xff"[..]).expect("insert");
+            let mut history = txn.open_table(KV_HISTORY).expect("history");
+            history.insert((key, 1), &b"\xff"[..]).expect("insert");
+        }
+        txn.commit().expect("commit");
+    }
+
+    fn corrupt_meta(sm: &RedbKvStateMachine, key: &str) {
+        let txn = sm.db.begin_write().expect("begin");
+        txn.open_table(KV_META)
+            .expect("meta")
+            .insert(key, &b"\xff"[..])
+            .expect("insert");
+        txn.commit().expect("commit");
+    }
+
+    #[test]
+    fn a_command_that_cannot_be_decoded_is_rejected() {
+        let mut sm = RedbKvStateMachine::in_memory().expect("in_memory");
+        let response = sm.apply(tok(1), b"\xff\xff");
+        assert!(
+            matches!(&response, KvResponse::Rejected { reason } if reason.contains("invalid KvCommand")),
+            "{response:?}"
+        );
+    }
+
+    #[test]
+    fn writes_that_change_nothing_keep_the_revision() {
+        let mut sm = RedbKvStateMachine::in_memory().expect("in_memory");
+        assert_eq!(
+            run(&mut sm, 1, &KvCommand::Delete { key: b"a".to_vec() }),
+            KvResponse::Delete {
+                revision: 0,
+                deleted: None
+            }
+        );
+        assert_eq!(
+            run(
+                &mut sm,
+                2,
+                &KvCommand::Batch {
+                    mutations: Vec::new()
+                }
+            ),
+            KvResponse::Batch {
+                revision: 0,
+                applied: 0
+            }
+        );
+        run(&mut sm, 3, &put(b"a", b"1"));
+        run(&mut sm, 4, &KvCommand::Compact { up_to_revision: 1 });
+        assert_eq!(
+            run(&mut sm, 5, &KvCommand::Compact { up_to_revision: 1 }),
+            KvResponse::Compact {
+                compacted_revision: 1,
+                pruned_entries: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_swap_can_delete_or_confirm_absence() {
+        let mut sm = RedbKvStateMachine::in_memory().expect("in_memory");
+        let absent = KvCommand::CompareAndSwap {
+            key: b"a".to_vec(),
+            expected: CasCondition::MustNotExist,
+            new_value: None,
+        };
+        assert!(matches!(
+            run(&mut sm, 1, &absent),
+            KvResponse::CompareAndSwap {
+                swapped: true,
+                current: None,
+                ..
+            }
+        ));
+        run(&mut sm, 2, &put(b"a", b"1"));
+        let delete = KvCommand::CompareAndSwap {
+            key: b"a".to_vec(),
+            expected: CasCondition::ValueEquals(b"1".to_vec()),
+            new_value: None,
+        };
+        assert!(matches!(
+            run(&mut sm, 3, &delete),
+            KvResponse::CompareAndSwap { swapped: true, .. }
+        ));
+        assert_eq!(sm.reader().get(b"a").expect("get"), None);
+    }
+
+    #[test]
+    fn reads_report_corrupt_records() {
+        let mut sm = RedbKvStateMachine::in_memory().expect("in_memory");
+        run(&mut sm, 1, &put(b"a", b"1"));
+        corrupt(&sm, b"a");
+        let reader = sm.reader();
+        assert!(reader.get(b"a").is_err());
+        assert!(reader.get_at(b"a", 1).is_err());
+        assert!(reader.scan_prefix(b"a").is_err());
+        assert!(reader.scan_prefix_at(b"a", 1).is_err());
+        assert!(reader.scan_range(b"a", b"b").is_err());
+        assert!(sm.snapshot().is_err());
+        assert!(matches!(
+            run(&mut sm, 2, &put(b"a", b"2")),
+            KvResponse::Rejected { .. }
+        ));
+        assert!(matches!(
+            run(&mut sm, 3, &KvCommand::Compact { up_to_revision: 1 }),
+            KvResponse::Rejected { .. }
+        ));
+    }
+
+    #[test]
+    fn reads_report_corrupt_metadata() {
+        let sm = RedbKvStateMachine::in_memory().expect("in_memory");
+        corrupt_meta(&sm, META_REVISION_KEY);
+        corrupt_meta(&sm, META_TOKEN_KEY);
+        assert!(sm.reader().revision().is_err());
+        assert!(sm.reader().last_fencing_token().is_err());
+    }
+
+    #[test]
+    fn missing_metadata_reads_as_the_initial_state() {
+        let sm = RedbKvStateMachine::in_memory().expect("in_memory");
+        let txn = sm.db.begin_write().expect("begin");
+        txn.delete_table(KV_META).expect("delete");
+        txn.open_table(KV_META).expect("recreate");
+        txn.commit().expect("commit");
+        assert_eq!(sm.reader().revision().expect("revision"), 0);
+        assert_eq!(
+            sm.reader().last_fencing_token().expect("token"),
+            FencingToken::default()
+        );
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_created_is_an_error() {
+        let missing = std::env::temp_dir().join("membermesh-no-such-dir/kv.redb");
+        assert!(RedbKvStateMachine::open(missing).is_err());
+    }
+
+    #[test]
+    fn a_damaged_snapshot_is_refused() {
+        let mut sm = RedbKvStateMachine::in_memory().expect("in_memory");
+        run(&mut sm, 1, &put(b"a", b"1"));
+        let good = sm.snapshot().expect("snapshot");
+        let mut restored = RedbKvStateMachine::in_memory().expect("in_memory");
+
+        for len in 1..good.len() {
+            let truncated = good.get(..len).expect("prefix");
+            assert!(restored.restore(truncated).is_err(), "kept {len} bytes");
+        }
+        let mut trailing = good.clone();
+        trailing.push(0);
+        let error = restored.restore(&trailing).expect_err("trailing");
+        assert!(error.to_string().contains("trailing"), "{error}");
+        let mut huge = good;
+        // The first record length follows the 4-byte magic and seven u64 header fields.
+        huge.get_mut(60..64)
+            .expect("length")
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        let error = restored.restore(&huge).expect_err("huge record");
+        assert!(error.to_string().contains("exceeds maximum"), "{error}");
+    }
+
+    #[test]
+    fn a_failing_snapshot_stream_is_reported() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("unplugged"))
+            }
+        }
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("unplugged"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sm = RedbKvStateMachine::in_memory().expect("in_memory");
+        assert!(sm.encode_snapshot(&mut Broken).is_err());
+        assert!(sm.decode_snapshot(&mut Broken).is_err());
+    }
+
+    #[test]
+    fn a_prefix_of_all_ff_bytes_has_no_upper_bound() {
+        assert_eq!(prefix_upper_bound(&[0xff, 0xff]), None);
+        assert_eq!(prefix_upper_bound(&[1, 0xff]), Some(vec![2]));
+        let mut sm = RedbKvStateMachine::in_memory().expect("in_memory");
+        run(&mut sm, 1, &put(&[0xff, 1], b"v"));
+        assert_eq!(sm.reader().scan_prefix(&[0xff]).expect("scan").len(), 1);
+        assert_eq!(
+            sm.reader().scan_prefix_at(&[0xff], 1).expect("scan").len(),
+            1
+        );
     }
 }
