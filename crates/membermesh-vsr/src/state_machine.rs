@@ -1,6 +1,7 @@
+use crate::StateMachineError;
 use std::fmt;
 
-use crate::{FencingToken, VsrError};
+use crate::FencingToken;
 
 /// Deterministic replicated state machine driven by [`crate::VsrEngine`].
 ///
@@ -20,8 +21,8 @@ pub trait StateMachine: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::StateMachine`] if `snapshot` is corrupt or invalid.
-    fn restore(&mut self, snapshot: &[u8]) -> Result<(), VsrError>;
+    /// Returns [`StateMachineError`] if `snapshot` is corrupt or invalid.
+    fn restore(&mut self, snapshot: &[u8]) -> Result<(), StateMachineError>;
 
     /// Streams a deterministic snapshot into `writer`.
     ///
@@ -29,12 +30,12 @@ pub trait StateMachine: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Storage`] or [`VsrError::StateMachine`] on write failure.
-    fn write_snapshot(&self, writer: &mut dyn std::io::Write) -> Result<(), VsrError> {
+    /// Returns [`StateMachineError`] on write failure.
+    fn write_snapshot(&self, writer: &mut dyn std::io::Write) -> Result<(), StateMachineError> {
         let bytes = self.snapshot();
         writer
             .write_all(&bytes)
-            .map_err(|err| VsrError::Storage(err.to_string()))
+            .map_err(|err| StateMachineError::with_cause("snapshot stream failed", err))
     }
 
     /// Restores state-machine state by streaming from `reader`.
@@ -43,12 +44,12 @@ pub trait StateMachine: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Storage`] or [`VsrError::StateMachine`] on read or restore failure.
-    fn read_snapshot(&mut self, reader: &mut dyn std::io::Read) -> Result<(), VsrError> {
+    /// Returns [`StateMachineError`] on read or restore failure.
+    fn read_snapshot(&mut self, reader: &mut dyn std::io::Read) -> Result<(), StateMachineError> {
         let mut buf = Vec::new();
         reader
             .read_to_end(&mut buf)
-            .map_err(|err| VsrError::Storage(err.to_string()))?;
+            .map_err(|err| StateMachineError::with_cause("snapshot stream failed", err))?;
         self.restore(&buf)
     }
 }
@@ -71,9 +72,9 @@ impl StateMachine for LeaderOnlyStateMachine {
         Vec::new()
     }
 
-    fn restore(&mut self, snapshot: &[u8]) -> Result<(), VsrError> {
+    fn restore(&mut self, snapshot: &[u8]) -> Result<(), StateMachineError> {
         if !snapshot.is_empty() {
-            return Err(VsrError::StateMachine(
+            return Err(StateMachineError::failed(
                 "LeaderOnlyStateMachine expects empty snapshot".to_owned(),
             ));
         }

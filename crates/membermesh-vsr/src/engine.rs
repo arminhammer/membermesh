@@ -1,3 +1,4 @@
+use crate::{ConfigError, EngineError, ProposeError, ReadError, ReconfigureError};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -12,7 +13,7 @@ use crate::{
     PersistedState, PrepareMsg, RecoveryPrimaryState, RecoveryResponseMsg, ReplicaConfig,
     ReplicaStatus, RequestId, SignedLeaderAnnouncement, SignedVsrEnvelope, SnapshotChunkMsg,
     SnapshotDescriptor, SnapshotRecord, StartViewMsg, StateMachine, ViewNumber, VsrConfig,
-    VsrError, VsrMessage,
+    VsrMessage,
     snapshot::{SnapshotAssembler, SnapshotCache},
 };
 
@@ -133,7 +134,7 @@ pub enum VsrAction<O> {
         /// Caller-supplied read identifier.
         read_id: u64,
         /// Reason the read could not be safely served.
-        error: VsrError,
+        error: ReadError,
     },
     /// Client write proposal was rejected locally.
     ProposalRejected {
@@ -142,12 +143,12 @@ pub enum VsrAction<O> {
         /// Originating request identifier.
         request_id: RequestId,
         /// Rejection reason.
-        error: VsrError,
+        error: ProposeError,
     },
     /// Reconfiguration proposal was rejected locally.
     ReconfigurationRejected {
         /// Rejection reason.
-        error: VsrError,
+        error: ReconfigureError,
     },
     /// Local replica observed an updated primary or epoch/view leader transition.
     LeaderChanged {
@@ -351,7 +352,7 @@ impl<S: StateMachine> VsrEngine<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::InvalidConfiguration`] if `vsr_config` is invalid or `local_id` is
+    /// Returns [`EngineError`] if `vsr_config` is invalid or `local_id` is
     /// not a member of `config`.
     pub fn new(
         group_id: GroupId,
@@ -360,12 +361,14 @@ impl<S: StateMachine> VsrEngine<S> {
         vsr_config: VsrConfig,
         state_machine: S,
         now: SimInstant,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, EngineError> {
         vsr_config.validate()?;
         if !config.contains(local_id) {
-            return Err(VsrError::NotVoter {
-                peer_short: local_id.fmt_short(),
-            });
+            return Err(ConfigError::invalid(format!(
+                "peer {} is not a voter in the active configuration",
+                local_id.fmt_short()
+            ))
+            .into());
         }
         Ok(Self {
             group_id,
@@ -416,7 +419,7 @@ impl<S: StateMachine> VsrEngine<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::InvalidConfiguration`] if `vsr_config` is invalid.
+    /// Returns [`EngineError`] if `vsr_config` is invalid.
     pub fn new_joining(
         group_id: GroupId,
         local_id: PeerId,
@@ -424,7 +427,7 @@ impl<S: StateMachine> VsrEngine<S> {
         vsr_config: VsrConfig,
         state_machine: S,
         now: SimInstant,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, EngineError> {
         vsr_config.validate()?;
         Ok(Self {
             group_id,
@@ -475,7 +478,7 @@ impl<S: StateMachine> VsrEngine<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::InvalidConfiguration`] if `vsr_config` is invalid.
+    /// Returns [`EngineError`] if `vsr_config` is invalid.
     pub fn new_recovering(
         group_id: GroupId,
         local_id: PeerId,
@@ -484,7 +487,7 @@ impl<S: StateMachine> VsrEngine<S> {
         state_machine: S,
         nonce: u64,
         now: SimInstant,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, EngineError> {
         let mut engine = Self::new_joining(
             group_id,
             local_id,
@@ -504,8 +507,8 @@ impl<S: StateMachine> VsrEngine<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::InvalidConfiguration`] if `vsr_config` is invalid, or
-    /// [`VsrError::StateMachine`] if restoring `persisted.snapshot` fails.
+    /// Returns [`EngineError`] if `vsr_config` is invalid, or
+    /// [`EngineError`] if restoring `persisted.snapshot` fails.
     pub fn from_persisted(
         group_id: GroupId,
         local_id: PeerId,
@@ -513,7 +516,7 @@ impl<S: StateMachine> VsrEngine<S> {
         mut state_machine: S,
         persisted: PersistedState,
         now: SimInstant,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, EngineError> {
         vsr_config.validate()?;
         if persisted.snapshot_op.0 > 0 || !persisted.snapshot.is_empty() {
             state_machine.restore(&persisted.snapshot)?;
@@ -1045,7 +1048,7 @@ impl<S: StateMachine> VsrEngine<S> {
             if let Some(pr) = self.pending_reads.remove(&seq) {
                 actions.push(VsrAction::ReadFailed {
                     read_id: pr.read_id,
-                    error: VsrError::LeaseExpired,
+                    error: ReadError::lease_expired(),
                 });
             }
         }
@@ -1130,9 +1133,7 @@ impl<S: StateMachine> VsrEngine<S> {
             actions.push(VsrAction::ProposalRejected {
                 client_id,
                 request_id,
-                error: VsrError::NotNormal {
-                    status: self.status,
-                },
+                error: ProposeError::not_normal(self.status),
             });
             return;
         }
@@ -1140,10 +1141,7 @@ impl<S: StateMachine> VsrEngine<S> {
             actions.push(VsrAction::ProposalRejected {
                 client_id,
                 request_id,
-                error: VsrError::NotPrimary {
-                    view: self.view,
-                    primary: self.primary(),
-                },
+                error: ProposeError::not_primary(self.view, self.primary()),
             });
             return;
         }
@@ -1151,7 +1149,7 @@ impl<S: StateMachine> VsrEngine<S> {
             actions.push(VsrAction::ProposalRejected {
                 client_id,
                 request_id,
-                error: VsrError::ReconfigurationInProgress,
+                error: ProposeError::reconfiguration_in_progress(),
             });
             return;
         }
@@ -1180,7 +1178,7 @@ impl<S: StateMachine> VsrEngine<S> {
             actions.push(VsrAction::ProposalRejected {
                 client_id,
                 request_id,
-                error: VsrError::InvalidConfiguration("max_inflight_prepares reached".to_owned()),
+                error: ProposeError::overloaded(),
             });
             return;
         }
@@ -1248,30 +1246,25 @@ impl<S: StateMachine> VsrEngine<S> {
     ) {
         if self.status != ReplicaStatus::Normal {
             actions.push(VsrAction::ReconfigurationRejected {
-                error: VsrError::NotNormal {
-                    status: self.status,
-                },
+                error: ReconfigureError::not_normal(self.status),
             });
             return;
         }
         if !self.is_primary() {
             actions.push(VsrAction::ReconfigurationRejected {
-                error: VsrError::NotPrimary {
-                    view: self.view,
-                    primary: self.primary(),
-                },
+                error: ReconfigureError::not_primary(self.view, self.primary()),
             });
             return;
         }
         if self.pending_reconfig.is_some() {
             actions.push(VsrAction::ReconfigurationRejected {
-                error: VsrError::ReconfigurationInProgress,
+                error: ReconfigureError::in_progress(),
             });
             return;
         }
         if new_config == self.config {
             actions.push(VsrAction::ReconfigurationRejected {
-                error: VsrError::InvalidConfiguration(
+                error: ReconfigureError::invalid(
                     "new_config is identical to active config".to_owned(),
                 ),
             });
@@ -1336,19 +1329,14 @@ impl<S: StateMachine> VsrEngine<S> {
         if self.status != ReplicaStatus::Normal {
             actions.push(VsrAction::ReadFailed {
                 read_id,
-                error: VsrError::NotNormal {
-                    status: self.status,
-                },
+                error: ReadError::not_normal(self.status),
             });
             return;
         }
         if !self.is_primary() {
             actions.push(VsrAction::ReadFailed {
                 read_id,
-                error: VsrError::NotPrimary {
-                    view: self.view,
-                    primary: self.primary(),
-                },
+                error: ReadError::not_primary(self.view, self.primary()),
             });
             return;
         }
@@ -1398,19 +1386,14 @@ impl<S: StateMachine> VsrEngine<S> {
         if self.status != ReplicaStatus::Normal {
             actions.push(VsrAction::ReadFailed {
                 read_id,
-                error: VsrError::NotNormal {
-                    status: self.status,
-                },
+                error: ReadError::not_normal(self.status),
             });
             return;
         }
         if !self.is_primary() {
             actions.push(VsrAction::ReadFailed {
                 read_id,
-                error: VsrError::NotPrimary {
-                    view: self.view,
-                    primary: self.primary(),
-                },
+                error: ReadError::not_primary(self.view, self.primary()),
             });
             return;
         }
@@ -1422,7 +1405,7 @@ impl<S: StateMachine> VsrEngine<S> {
         } else {
             actions.push(VsrAction::ReadFailed {
                 read_id,
-                error: VsrError::LeaseExpired,
+                error: ReadError::lease_expired(),
             });
         }
     }
@@ -3551,10 +3534,7 @@ impl<S: StateMachine> VsrEngine<S> {
         for (_, pr) in reads {
             actions.push(VsrAction::ReadFailed {
                 read_id: pr.read_id,
-                error: VsrError::NotPrimary {
-                    view: self.view,
-                    primary: self.primary(),
-                },
+                error: ReadError::not_primary(self.view, self.primary()),
             });
         }
     }
@@ -3687,9 +3667,9 @@ mod tests {
         assert!(acts.iter().any(|a| matches!(
             a,
             VsrAction::ProposalRejected {
-                error: VsrError::NotPrimary { .. },
+                error,
                 ..
-            }
+            } if error.is_not_primary()
         )));
 
         let read_acts = r1.handle_input(
@@ -3702,8 +3682,8 @@ mod tests {
             a,
             VsrAction::ReadFailed {
                 read_id: 99,
-                error: VsrError::NotPrimary { .. }
-            }
+                error
+            } if error.is_not_primary()
         )));
     }
 }

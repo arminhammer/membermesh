@@ -1,3 +1,4 @@
+use crate::{SnapshotError, TransportError, WireError};
 use std::{
     future::Future,
     pin::Pin,
@@ -18,8 +19,7 @@ use tracing::{Instrument as _, debug, info_span};
 
 use crate::{
     ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, FencingToken, GroupId, OpNumber, RequestId,
-    SignedVsrEnvelope, SnapshotDescriptor, VsrError, snapshot::SnapshotAssembler,
-    telemetry::VsrMetrics,
+    SignedVsrEnvelope, SnapshotDescriptor, snapshot::SnapshotAssembler, telemetry::VsrMetrics,
 };
 
 /// ALPN identifier for direct `/membermesh/vsr/1` consensus envelopes and write forwarding.
@@ -123,23 +123,19 @@ impl VsrProtocol {
         (proto, cell)
     }
 
-    async fn serve_connection(&self, conn: Connection) -> Result<(), VsrError> {
+    async fn serve_connection(&self, conn: Connection) -> Result<(), TransportError> {
         let Some(handler) = self.handler.get() else {
-            return Err(VsrError::Closed);
+            return Err(TransportError::closed());
         };
         let remote_peer = peer_id_from_endpoint(conn.remote_id());
-        let (mut send, mut recv) = conn
-            .accept_bi()
-            .await
-            .map_err(|err| VsrError::Transport(err.to_string()))?;
+        let (mut send, mut recv) = conn.accept_bi().await.map_err(TransportError::connection)?;
 
         let raw = read_bounded_frame(
             &mut recv,
             self.max_frame_bytes.saturating_add(RPC_ENVELOPE_OVERHEAD),
         )
         .await?;
-        let rpc: VsrRpcFrame =
-            postcard::from_bytes(&raw).map_err(|err| VsrError::Decode(err.to_string()))?;
+        let rpc: VsrRpcFrame = postcard::from_bytes(&raw).map_err(WireError::decode)?;
 
         match rpc {
             VsrRpcFrame::Protocol(env_bytes) => {
@@ -150,13 +146,10 @@ impl VsrProtocol {
                     &IrohVerifier,
                 )?;
                 if env.sender != remote_peer {
-                    return Err(VsrError::InvalidSignature {
-                        sender_short: remote_peer.fmt_short(),
-                    });
+                    return Err(WireError::invalid_signature(remote_peer.fmt_short()).into());
                 }
                 handler.on_envelope(remote_peer, env);
-                send.finish()
-                    .map_err(|err| VsrError::Transport(err.to_string()))?;
+                send.finish().map_err(TransportError::connection)?;
             }
             VsrRpcFrame::ForwardPropose {
                 client_id,
@@ -169,16 +162,14 @@ impl VsrProtocol {
                     .await;
                 let encoded = encode_rpc_value(&reply)?;
                 write_bounded_frame(&mut send, &encoded).await?;
-                send.finish()
-                    .map_err(|err| VsrError::Transport(err.to_string()))?;
+                send.finish().map_err(TransportError::connection)?;
             }
             VsrRpcFrame::ForwardRead { linearizable } => {
                 self.metrics.record_rpc_received("forward_read");
                 let reply = handler.on_forward_read(remote_peer, linearizable).await;
                 let encoded = encode_rpc_value(&reply)?;
                 write_bounded_frame(&mut send, &encoded).await?;
-                send.finish()
-                    .map_err(|err| VsrError::Transport(err.to_string()))?;
+                send.finish().map_err(TransportError::connection)?;
             }
             VsrRpcFrame::StreamSnapshot {
                 group_id,
@@ -197,8 +188,7 @@ impl VsrProtocol {
                     &mut send,
                 )
                 .await?;
-                send.finish()
-                    .map_err(|err| VsrError::Transport(err.to_string()))?;
+                send.finish().map_err(TransportError::connection)?;
             }
         }
         let _ = conn.closed().await;
@@ -218,7 +208,7 @@ impl VsrProtocol {
         blake3_hash: [u8; 32],
         start_chunk: u32,
         send: &mut SendStream,
-    ) -> Result<(), VsrError> {
+    ) -> Result<(), TransportError> {
         let Some((desc, bytes)) = handler
             .on_stream_snapshot(remote_peer, group_id, snapshot_op, blake3_hash)
             .await
@@ -244,30 +234,30 @@ impl VsrProtocol {
         let started = Instant::now();
         let mut sent_bytes = 0_u64;
 
-        let res: Result<(), VsrError> = async {
+        let res: Result<(), TransportError> = async {
             let header = encode_rpc_value(&StreamSnapshotHeader::Ready(desc.clone()))?;
             write_bounded_frame(send, &header).await?;
 
-            let total_chunks = desc.chunk_count().ok_or_else(|| {
-                VsrError::CorruptSnapshot("invalid snapshot chunk count".to_owned())
-            })?;
+            let total_chunks = desc
+                .chunk_count()
+                .ok_or_else(|| SnapshotError::corrupt("invalid snapshot chunk count".to_owned()))?;
             for chunk_index in start_chunk..total_chunks {
                 let expected_len = desc.expected_chunk_len(chunk_index).ok_or_else(|| {
-                    VsrError::CorruptSnapshot(format!("invalid chunk index {chunk_index}"))
+                    SnapshotError::corrupt(format!("invalid chunk index {chunk_index}"))
                 })?;
                 let start = usize::try_from(
                     u64::from(chunk_index)
                         .checked_mul(u64::from(desc.chunk_size))
                         .ok_or_else(|| {
-                            VsrError::CorruptSnapshot("chunk offset overflow".to_owned())
+                            SnapshotError::corrupt("chunk offset overflow".to_owned())
                         })?,
                 )
-                .map_err(|_| VsrError::CorruptSnapshot("chunk offset exceeds usize".to_owned()))?;
+                .map_err(|_| SnapshotError::corrupt("chunk offset exceeds usize".to_owned()))?;
                 let end = start
                     .checked_add(expected_len)
-                    .ok_or_else(|| VsrError::CorruptSnapshot("chunk end overflow".to_owned()))?;
+                    .ok_or_else(|| SnapshotError::corrupt("chunk end overflow".to_owned()))?;
                 let slice = bytes.get(start..end).ok_or_else(|| {
-                    VsrError::CorruptSnapshot("snapshot slice out of bounds".to_owned())
+                    SnapshotError::corrupt("snapshot slice out of bounds".to_owned())
                 })?;
                 let chunk_blake3 = *blake3::hash(slice).as_bytes();
                 let frame = encode_rpc_value(&StreamSnapshotChunk {
@@ -337,16 +327,15 @@ impl VsrTransportClient {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if encoding fails, the RPC times out, or QUIC transport fails.
+    /// Returns [`TransportError`] if encoding fails, the RPC times out, or QUIC transport fails.
     pub async fn send_envelope(
         &self,
         to: PeerId,
         envelope: &SignedVsrEnvelope,
-    ) -> Result<(), VsrError> {
+    ) -> Result<(), TransportError> {
         let env_bytes = envelope.encode(self.max_frame_bytes)?;
         let rpc_bytes = encode_rpc_value(&VsrRpcFrame::Protocol(env_bytes))?;
-        let target =
-            endpoint_id_from_peer(to).map_err(|err| VsrError::Transport(err.to_string()))?;
+        let target = endpoint_id_from_peer(to).map_err(TransportError::connection)?;
         let target_short = to.fmt_short();
         let span = info_span!("membermesh.vsr.rpc.send", kind = "protocol", target = %target_short);
 
@@ -356,33 +345,30 @@ impl VsrTransportClient {
                     .inflight
                     .acquire()
                     .await
-                    .map_err(|_| VsrError::Closed)?;
+                    .map_err(|_| TransportError::closed())?;
                 let conn = self
                     .endpoint
                     .connect(EndpointAddr::new(target), VSR_ALPN)
                     .await
-                    .map_err(|err| VsrError::Transport(err.to_string()))?;
-                let (mut send, mut recv) = conn
-                    .open_bi()
-                    .await
-                    .map_err(|err| VsrError::Transport(err.to_string()))?;
+                    .map_err(TransportError::connection)?;
+                let (mut send, mut recv) =
+                    conn.open_bi().await.map_err(TransportError::connection)?;
                 write_bounded_frame(&mut send, &rpc_bytes).await?;
-                send.finish()
-                    .map_err(|err| VsrError::Transport(err.to_string()))?;
+                send.finish().map_err(TransportError::connection)?;
                 // Wait for peer FIN so the connection isn't torn down before the frame is read.
                 let _ = recv.read_to_end(16).await;
-                Ok::<(), VsrError>(())
+                Ok::<(), TransportError>(())
             };
             tokio::time::timeout(self.rpc_timeout, fut)
                 .await
-                .map_err(|_| VsrError::RpcTimeout)?
+                .map_err(|_| TransportError::timeout())?
         }
         .instrument(span)
         .await;
 
         let outcome = match &res {
             Ok(()) => "ok",
-            Err(VsrError::RpcTimeout) => "timeout",
+            Err(err) if err.is_timeout() => "timeout",
             Err(_) => "err",
         };
         self.metrics.record_rpc_sent("protocol", outcome);
@@ -395,7 +381,7 @@ impl VsrTransportClient {
         client_id: ClientId,
         request_id: RequestId,
         payload: Vec<u8>,
-    ) -> Result<ForwardProposeReply, VsrError> {
+    ) -> Result<ForwardProposeReply, TransportError> {
         let frame = VsrRpcFrame::ForwardPropose {
             client_id,
             request_id,
@@ -408,7 +394,7 @@ impl VsrTransportClient {
         &self,
         to: PeerId,
         linearizable: bool,
-    ) -> Result<ForwardReadReply, VsrError> {
+    ) -> Result<ForwardReadReply, TransportError> {
         let frame = VsrRpcFrame::ForwardRead { linearizable };
         self.request_rpc(to, "forward_read", &frame).await
     }
@@ -420,19 +406,18 @@ impl VsrTransportClient {
         to: PeerId,
         group_id: GroupId,
         assembler: &mut SnapshotAssembler,
-    ) -> Result<(), VsrError> {
+    ) -> Result<(), TransportError> {
         let desc = assembler.descriptor().clone();
         let total_chunks = desc
             .chunk_count()
             .filter(|&c| c > 0)
-            .ok_or_else(|| VsrError::CorruptSnapshot("invalid snapshot descriptor".to_owned()))?;
+            .ok_or_else(|| SnapshotError::corrupt("invalid snapshot descriptor".to_owned()))?;
         let start_chunk = assembler.first_missing_chunk();
         if start_chunk >= total_chunks {
             return Ok(());
         }
 
-        let target =
-            endpoint_id_from_peer(to).map_err(|err| VsrError::Transport(err.to_string()))?;
+        let target = endpoint_id_from_peer(to).map_err(TransportError::connection)?;
         let target_short = to.fmt_short();
         let req_bytes = encode_rpc_value(&VsrRpcFrame::StreamSnapshot {
             group_id,
@@ -456,34 +441,28 @@ impl VsrTransportClient {
         let started = Instant::now();
         let mut recv_bytes = 0_u64;
 
-        let res: Result<(), VsrError> = async {
+        let res: Result<(), TransportError> = async {
             let _permit = self
                 .inflight
                 .acquire()
                 .await
-                .map_err(|_| VsrError::Closed)?;
+                .map_err(|_| TransportError::closed())?;
             let conn = tokio::time::timeout(
                 self.rpc_timeout,
                 self.endpoint.connect(EndpointAddr::new(target), VSR_ALPN),
             )
             .await
-            .map_err(|_| VsrError::RpcTimeout)?
-            .map_err(|err| VsrError::Transport(err.to_string()))?;
+            .map_err(|_| TransportError::timeout())?
+            .map_err(TransportError::connection)?;
 
             let remote_peer = peer_id_from_endpoint(conn.remote_id());
             if remote_peer != to {
-                return Err(VsrError::InvalidSignature {
-                    sender_short: remote_peer.fmt_short(),
-                });
+                return Err(WireError::invalid_signature(remote_peer.fmt_short()).into());
             }
 
-            let (mut send, mut recv) = conn
-                .open_bi()
-                .await
-                .map_err(|err| VsrError::Transport(err.to_string()))?;
+            let (mut send, mut recv) = conn.open_bi().await.map_err(TransportError::connection)?;
             write_bounded_frame(&mut send, &req_bytes).await?;
-            send.finish()
-                .map_err(|err| VsrError::Transport(err.to_string()))?;
+            send.finish().map_err(TransportError::connection)?;
 
             let header_bytes = tokio::time::timeout(
                 self.rpc_timeout,
@@ -493,17 +472,20 @@ impl VsrTransportClient {
                 ),
             )
             .await
-            .map_err(|_| VsrError::RpcTimeout)??;
-            let header: StreamSnapshotHeader = postcard::from_bytes(&header_bytes)
-                .map_err(|err| VsrError::Decode(err.to_string()))?;
+            .map_err(|_| TransportError::timeout())??;
+            let header: StreamSnapshotHeader =
+                postcard::from_bytes(&header_bytes).map_err(WireError::decode)?;
             let server_desc = match header {
                 StreamSnapshotHeader::Ready(d) => d,
-                StreamSnapshotHeader::NotFound(reason) => return Err(VsrError::Storage(reason)),
+                StreamSnapshotHeader::NotFound(reason) => {
+                    return Err(TransportError::not_found(reason));
+                }
             };
             if server_desc != desc {
-                return Err(VsrError::CorruptSnapshot(
+                return Err(SnapshotError::corrupt(
                     "peer returned mismatched snapshot descriptor".to_owned(),
-                ));
+                )
+                .into());
             }
 
             for _ in start_chunk..total_chunks {
@@ -512,9 +494,9 @@ impl VsrTransportClient {
                     read_bounded_frame(&mut recv, chunk_frame_limit),
                 )
                 .await
-                .map_err(|_| VsrError::RpcTimeout)??;
-                let chunk: StreamSnapshotChunk = postcard::from_bytes(&chunk_bytes)
-                    .map_err(|err| VsrError::Decode(err.to_string()))?;
+                .map_err(|_| TransportError::timeout())??;
+                let chunk: StreamSnapshotChunk =
+                    postcard::from_bytes(&chunk_bytes).map_err(WireError::decode)?;
                 let payload_len = u64::try_from(chunk.data.len()).unwrap_or(0);
                 assembler.insert_chunk(chunk.chunk_index, chunk.chunk_blake3, chunk.data)?;
                 recv_bytes = recv_bytes.saturating_add(payload_len);
@@ -526,7 +508,7 @@ impl VsrTransportClient {
 
         let outcome = match &res {
             Ok(()) => "ok",
-            Err(VsrError::RpcTimeout) => "timeout",
+            Err(err) if err.is_timeout() => "timeout",
             Err(_) => "err",
         };
         self.metrics.record_rpc_sent("stream_snapshot", outcome);
@@ -539,19 +521,19 @@ impl VsrTransportClient {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] on size limit violation, corruption, timeout, or transport failure.
+    /// Returns [`TransportError`] on size limit violation, corruption, timeout, or transport failure.
     pub async fn pull_snapshot_stream(
         &self,
         to: PeerId,
         group_id: GroupId,
         descriptor: &SnapshotDescriptor,
         max_snapshot_bytes: u64,
-    ) -> Result<Vec<u8>, VsrError> {
+    ) -> Result<Vec<u8>, TransportError> {
         let mut assembler =
             SnapshotAssembler::new(descriptor.clone(), max_snapshot_bytes, self.max_frame_bytes)?;
         self.pull_snapshot_stream_into(to, group_id, &mut assembler)
             .await?;
-        assembler.finish()
+        Ok(assembler.finish()?)
     }
 
     async fn request_rpc<R: serde::de::DeserializeOwned>(
@@ -559,10 +541,9 @@ impl VsrTransportClient {
         to: PeerId,
         kind: &'static str,
         frame: &VsrRpcFrame,
-    ) -> Result<R, VsrError> {
+    ) -> Result<R, TransportError> {
         let encoded = encode_rpc_value(frame)?;
-        let target =
-            endpoint_id_from_peer(to).map_err(|err| VsrError::Transport(err.to_string()))?;
+        let target = endpoint_id_from_peer(to).map_err(TransportError::connection)?;
         let target_short = to.fmt_short();
         let span = info_span!("membermesh.vsr.rpc.send", kind, target = %target_short);
 
@@ -572,38 +553,34 @@ impl VsrTransportClient {
                     .inflight
                     .acquire()
                     .await
-                    .map_err(|_| VsrError::Closed)?;
+                    .map_err(|_| TransportError::closed())?;
                 let conn = self
                     .endpoint
                     .connect(EndpointAddr::new(target), VSR_ALPN)
                     .await
-                    .map_err(|err| VsrError::Transport(err.to_string()))?;
-                let (mut send, mut recv) = conn
-                    .open_bi()
-                    .await
-                    .map_err(|err| VsrError::Transport(err.to_string()))?;
+                    .map_err(TransportError::connection)?;
+                let (mut send, mut recv) =
+                    conn.open_bi().await.map_err(TransportError::connection)?;
                 write_bounded_frame(&mut send, &encoded).await?;
-                send.finish()
-                    .map_err(|err| VsrError::Transport(err.to_string()))?;
+                send.finish().map_err(TransportError::connection)?;
                 let reply_bytes = read_bounded_frame(
                     &mut recv,
                     self.max_frame_bytes.saturating_add(RPC_ENVELOPE_OVERHEAD),
                 )
                 .await?;
-                let reply: R = postcard::from_bytes(&reply_bytes)
-                    .map_err(|err| VsrError::Decode(err.to_string()))?;
-                Ok::<R, VsrError>(reply)
+                let reply: R = postcard::from_bytes(&reply_bytes).map_err(WireError::decode)?;
+                Ok::<R, TransportError>(reply)
             };
             tokio::time::timeout(self.rpc_timeout, fut)
                 .await
-                .map_err(|_| VsrError::RpcTimeout)?
+                .map_err(|_| TransportError::timeout())?
         }
         .instrument(span)
         .await;
 
         let outcome = match &res {
             Ok(_) => "ok",
-            Err(VsrError::RpcTimeout) => "timeout",
+            Err(err) if err.is_timeout() => "timeout",
             Err(_) => "err",
         };
         self.metrics.record_rpc_sent(kind, outcome);
@@ -611,40 +588,38 @@ impl VsrTransportClient {
     }
 }
 
-fn encode_rpc_value<T: Serialize>(value: &T) -> Result<Vec<u8>, VsrError> {
-    postcard::to_allocvec(value).map_err(|err| VsrError::Encode(err.to_string()))
+fn encode_rpc_value<T: Serialize>(value: &T) -> Result<Vec<u8>, WireError> {
+    postcard::to_allocvec(value).map_err(WireError::encode)
 }
 
-async fn read_bounded_frame(recv: &mut RecvStream, max_bytes: usize) -> Result<Vec<u8>, VsrError> {
+async fn read_bounded_frame(
+    recv: &mut RecvStream,
+    max_bytes: usize,
+) -> Result<Vec<u8>, TransportError> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf)
         .await
-        .map_err(|err| VsrError::Transport(err.to_string()))?;
+        .map_err(TransportError::connection)?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > max_bytes {
-        return Err(VsrError::FrameTooLarge {
-            len,
-            max: max_bytes,
-        });
+        return Err(WireError::frame_too_large(len, max_bytes).into());
     }
     let mut buf = vec![0u8; len];
     recv.read_exact(&mut buf)
         .await
-        .map_err(|err| VsrError::Transport(err.to_string()))?;
+        .map_err(TransportError::connection)?;
     Ok(buf)
 }
 
-async fn write_bounded_frame(send: &mut SendStream, payload: &[u8]) -> Result<(), VsrError> {
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| VsrError::FrameTooLarge {
-        len: payload.len(),
-        max: u32::MAX as usize,
-    })?;
+async fn write_bounded_frame(send: &mut SendStream, payload: &[u8]) -> Result<(), TransportError> {
+    let len_u32 = u32::try_from(payload.len())
+        .map_err(|_| WireError::frame_too_large(payload.len(), u32::MAX as usize))?;
     send.write_all(&len_u32.to_be_bytes())
         .await
-        .map_err(|err| VsrError::Transport(err.to_string()))?;
+        .map_err(TransportError::connection)?;
     send.write_all(payload)
         .await
-        .map_err(|err| VsrError::Transport(err.to_string()))?;
+        .map_err(TransportError::connection)?;
     Ok(())
 }
 
@@ -780,14 +755,14 @@ mod tests {
         assert_eq!(assembler.finish().expect("verified full snapshot"), payload);
         assert_eq!(handler.serve_count.load(Ordering::Relaxed), 1);
 
-        // Missing snapshot hash cleanly returns Err(VsrError::Storage(_)).
+        // Missing snapshot hash cleanly returns Err(ref e if e.is_not_found()).
         let mut missing_desc = desc;
         missing_desc.blake3_hash[0] ^= 0xFF;
         let err = client
             .pull_snapshot_stream(server_peer, group_id, &missing_desc, 64 * 1024 * 1024)
             .await
             .expect_err("missing snapshot should fail");
-        assert!(matches!(err, VsrError::Storage(_)));
+        assert!(matches!(err, ref e if e.is_not_found()));
 
         let _ = router.shutdown().await;
         client_ep.close().await;

@@ -1,9 +1,8 @@
+use crate::ConfigError;
 use std::{collections::BTreeSet, fmt};
 
 use membermesh::core::PeerId;
 use serde::{Deserialize, Serialize};
-
-use crate::VsrError;
 
 /// Default maximum encoded VSR frame size in bytes (256 KiB).
 pub const DEFAULT_MAX_VSR_FRAME_BYTES: usize = 256 * 1024;
@@ -215,17 +214,17 @@ impl ReplicaConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::InvalidConfiguration`] if `voters` is empty or contains duplicates.
-    pub fn new(voters: Vec<PeerId>) -> Result<Self, VsrError> {
+    /// Returns [`ConfigError`] if `voters` is empty or contains duplicates.
+    pub fn new(voters: Vec<PeerId>) -> Result<Self, ConfigError> {
         if voters.is_empty() {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "voter set must contain at least one replica".to_owned(),
             ));
         }
         let mut seen = BTreeSet::new();
         for peer in &voters {
             if !seen.insert(*peer) {
-                return Err(VsrError::InvalidConfiguration(format!(
+                return Err(ConfigError::invalid(format!(
                     "duplicate voter {} in replica configuration",
                     peer.fmt_short()
                 )));
@@ -503,46 +502,46 @@ impl VsrConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::InvalidConfiguration`] if timers, lease bounds, or limits are invalid.
-    pub fn validate(&self) -> Result<(), VsrError> {
+    /// Returns [`ConfigError`] if timers, lease bounds, or limits are invalid.
+    pub fn validate(&self) -> Result<(), ConfigError> {
         if self.heartbeat_interval_ms == 0 {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "heartbeat_interval_ms must be greater than zero".to_owned(),
             ));
         }
         if self.view_change_timeout_ms <= self.heartbeat_interval_ms {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "view_change_timeout_ms must exceed heartbeat_interval_ms".to_owned(),
             ));
         }
         if self.lease_duration_ms >= self.view_change_timeout_ms {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "lease_duration_ms must stay strictly less than view_change_timeout_ms".to_owned(),
             ));
         }
         if self.max_frame_bytes < 1024 {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "max_frame_bytes must be at least 1024 bytes".to_owned(),
             ));
         }
         if self.max_inflight_prepares == 0 {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "max_inflight_prepares must be greater than zero".to_owned(),
             ));
         }
         if self.snapshot_chunk_bytes < 256 {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "snapshot_chunk_bytes must be at least 256 bytes".to_owned(),
             ));
         }
         if self.snapshot_chunk_bytes.saturating_add(512) > self.max_frame_bytes {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "snapshot_chunk_bytes plus framing overhead must not exceed max_frame_bytes"
                     .to_owned(),
             ));
         }
         if self.max_snapshot_bytes < u64::try_from(self.snapshot_chunk_bytes).unwrap_or(u64::MAX) {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "max_snapshot_bytes must be at least snapshot_chunk_bytes".to_owned(),
             ));
         }

@@ -19,7 +19,7 @@ use membermesh_vsr::{
     ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, Ed25519Signer, Ed25519Verifier, EpochNumber,
     FileWalStorage, GroupId, LeaderAnnouncement, LeaderOnlyStateMachine, LogOperation, OpNumber,
     PersistedState, ReplicaConfig, RequestId, SignedLeaderAnnouncement, SignedVsrEnvelope,
-    ViewNumber, VsrConfig, VsrError, VsrMessage, VsrSimCluster,
+    ViewNumber, VsrConfig, VsrMessage, VsrSimCluster, WireError,
 };
 
 #[derive(Default, World)]
@@ -54,7 +54,7 @@ pub struct VsrWorld {
     pub kv_stores: BTreeMap<String, membermesh_vsr::VsrKvStore>,
     pub kv_dirs: BTreeMap<String, redb_kv::KvNodeTempDir>,
     pub wal_fault: Option<Arc<AtomicBool>>,
-    pub proposal_errors: Vec<membermesh_vsr::VsrError>,
+    pub proposal_errors: Vec<membermesh_vsr::ProposeError>,
 }
 
 impl std::fmt::Debug for VsrWorld {
@@ -465,7 +465,7 @@ fn assert_tampered_wire_rejected(world: &mut VsrWorld) {
         let res =
             SignedVsrEnvelope::decode_and_verify(bytes, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier);
         assert!(
-            matches!(res, Err(VsrError::InvalidSignature { .. })),
+            res.as_ref().is_err_and(WireError::is_invalid_signature),
             "expected InvalidSignature for tampered envelope, got {res:?}"
         );
     }
@@ -476,7 +476,7 @@ fn assert_tampered_wire_rejected(world: &mut VsrWorld) {
             &verifier,
         );
         assert!(
-            matches!(res, Err(VsrError::InvalidSignature { .. })),
+            res.as_ref().is_err_and(WireError::is_invalid_signature),
             "expected InvalidSignature for tampered announcement, got {res:?}"
         );
     }

@@ -1,3 +1,4 @@
+use crate::{ConfigError, EngineError, ProposeError, ReadError};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap},
@@ -10,7 +11,7 @@ use crate::{
     ClientId, Ed25519Signer, Ed25519Verifier, EpochNumber, FencingToken, GroupId, LogOperation,
     MemoryStorage, OpNumber, PersistId, PersistRequest, ReplicaConfig, ReplicaStatus, RequestId,
     SignedLeaderAnnouncement, SignedVsrEnvelope, StateMachine, ViewNumber, VsrAction, VsrConfig,
-    VsrEngine, VsrError, VsrInput, VsrStorage as _,
+    VsrEngine, VsrInput, VsrStorage as _,
 };
 
 #[derive(Clone, Debug)]
@@ -91,8 +92,8 @@ struct SimReplica<S: StateMachine> {
     crashed: bool,
     scheduled_wakeup: Option<SimInstant>,
     committed: BTreeMap<OpNumber, (FencingToken, S::Output)>,
-    read_results: BTreeMap<u64, Result<FencingToken, VsrError>>,
-    rejected_proposals: Vec<(ClientId, RequestId, VsrError)>,
+    read_results: BTreeMap<u64, Result<FencingToken, ReadError>>,
+    rejected_proposals: Vec<(ClientId, RequestId, ProposeError)>,
     announcements: Vec<SignedLeaderAnnouncement>,
     recovery_count: u64,
 }
@@ -118,14 +119,14 @@ impl<S: StateMachine> VsrSimCluster<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if `names` is empty/duplicated or `vsr_config` is invalid.
+    /// Returns [`EngineError`] if `names` is empty/duplicated or `vsr_config` is invalid.
     pub fn new(
         names: &[&str],
         group_id: GroupId,
         vsr_config: VsrConfig,
         mut mk_sm: impl FnMut(&str) -> S,
         seed: u64,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, EngineError> {
         let signers: Vec<(&str, Ed25519Signer)> = names
             .iter()
             .map(|&name| {
@@ -198,12 +199,12 @@ impl<S: StateMachine> VsrSimCluster<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if `name` already exists or `vsr_config` is invalid.
-    pub fn add_joining_replica(&mut self, name: &str, sm: S) -> Result<PeerId, VsrError> {
+    /// Returns [`EngineError`] if `name` already exists or `vsr_config` is invalid.
+    pub fn add_joining_replica(&mut self, name: &str, sm: S) -> Result<PeerId, EngineError> {
         if self.replicas.contains_key(name) {
-            return Err(VsrError::InvalidConfiguration(format!(
+            return Err(EngineError::from(ConfigError::invalid(format!(
                 "replica `{name}` already exists in simulator"
-            )));
+            ))));
         }
         let key_seed: [u8; 32] = *blake3::hash(name.as_bytes()).as_bytes();
         let signer = Ed25519Signer::from_seed(key_seed);
@@ -218,7 +219,9 @@ impl<S: StateMachine> VsrSimCluster<S> {
                     .next()
                     .map(|r| r.engine.config().clone())
             })
-            .ok_or_else(|| VsrError::InvalidConfiguration("no existing replicas".to_owned()))?;
+            .ok_or_else(|| {
+                EngineError::from(ConfigError::invalid("no existing replicas".to_owned()))
+            })?;
 
         let engine = VsrEngine::new_joining(
             self.group_id,
@@ -291,7 +294,11 @@ impl<S: StateMachine> VsrSimCluster<S> {
 
     /// Returns a read outcome on `name` for `read_id`, if completed.
     #[must_use]
-    pub fn read_result(&self, name: &str, read_id: u64) -> Option<&Result<FencingToken, VsrError>> {
+    pub fn read_result(
+        &self,
+        name: &str,
+        read_id: u64,
+    ) -> Option<&Result<FencingToken, ReadError>> {
         self.replicas
             .get(name)
             .and_then(|r| r.read_results.get(&read_id))
@@ -299,7 +306,7 @@ impl<S: StateMachine> VsrSimCluster<S> {
 
     /// Returns all rejected proposals observed on `name`.
     #[must_use]
-    pub fn rejected_proposals(&self, name: &str) -> Option<&[(ClientId, RequestId, VsrError)]> {
+    pub fn rejected_proposals(&self, name: &str) -> Option<&[(ClientId, RequestId, ProposeError)]> {
         self.replicas
             .get(name)
             .map(|r| r.rejected_proposals.as_slice())
@@ -330,12 +337,12 @@ impl<S: StateMachine> VsrSimCluster<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if `name` is missing or snapshot persistence fails.
-    pub fn compact_replica(&mut self, name: &str) -> Result<bool, VsrError> {
+    /// Returns [`EngineError`] if `name` is missing or snapshot persistence fails.
+    pub fn compact_replica(&mut self, name: &str) -> Result<bool, EngineError> {
         let Some(rep) = self.replicas.get_mut(name) else {
-            return Err(VsrError::InvalidConfiguration(format!(
+            return Err(EngineError::from(ConfigError::invalid(format!(
                 "unknown replica `{name}`"
-            )));
+            ))));
         };
         let Some(snap) = rep.engine.compact_now() else {
             return Ok(false);
@@ -348,15 +355,15 @@ impl<S: StateMachine> VsrSimCluster<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if `name` is unknown, storage is corrupt, or engine restore fails.
-    pub fn restart_durable(&mut self, name: &str, sm: S) -> Result<(), VsrError> {
+    /// Returns [`EngineError`] if `name` is unknown, storage is corrupt, or engine restore fails.
+    pub fn restart_durable(&mut self, name: &str, sm: S) -> Result<(), EngineError> {
         let vsr_config = self.vsr_config.clone();
         let group_id = self.group_id;
         let now = self.now;
         let Some(rep) = self.replicas.get_mut(name) else {
-            return Err(VsrError::InvalidConfiguration(format!(
+            return Err(EngineError::from(ConfigError::invalid(format!(
                 "unknown replica `{name}`"
-            )));
+            ))));
         };
         let peer_id = rep.signer.peer_id();
         let persisted = rep.storage.load()?;
@@ -386,14 +393,14 @@ impl<S: StateMachine> VsrSimCluster<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if `name` is unknown or engine construction fails.
+    /// Returns [`EngineError`] if `name` is unknown or engine construction fails.
     pub fn restart_wiped(
         &mut self,
         name: &str,
         known_config: Option<ReplicaConfig>,
         nonce: Option<u64>,
         sm: S,
-    ) -> Result<(), VsrError> {
+    ) -> Result<(), EngineError> {
         let cfg = match known_config {
             Some(c) => c,
             None => self
@@ -404,9 +411,9 @@ impl<S: StateMachine> VsrSimCluster<S> {
                 .or_else(|| self.replicas.get(name))
                 .map(|r| r.engine.config().clone())
                 .ok_or_else(|| {
-                    VsrError::InvalidConfiguration(format!(
+                    EngineError::from(ConfigError::invalid(format!(
                         "unknown replica `{name}` and no known config"
-                    ))
+                    )))
                 })?,
         };
         let recovery_nonce = nonce.unwrap_or_else(|| self.rng.random());
@@ -414,9 +421,9 @@ impl<S: StateMachine> VsrSimCluster<S> {
         let group_id = self.group_id;
         let now = self.now;
         let Some(rep) = self.replicas.get_mut(name) else {
-            return Err(VsrError::InvalidConfiguration(format!(
+            return Err(EngineError::from(ConfigError::invalid(format!(
                 "unknown replica `{name}`"
-            )));
+            ))));
         };
         rep.storage.clear();
         let peer_id = rep.signer.peer_id();

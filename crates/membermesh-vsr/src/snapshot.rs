@@ -1,8 +1,9 @@
+use crate::SnapshotError;
 use std::{collections::BTreeMap, sync::Arc};
 
 use membermesh::core::SimInstant;
 
-use crate::{SnapshotDescriptor, VsrError};
+use crate::SnapshotDescriptor;
 
 const MAX_CACHED_SNAPSHOTS: usize = 3;
 const MIN_SNAPSHOT_CHUNK_BYTES: u32 = 256;
@@ -69,39 +70,37 @@ impl SnapshotAssembler {
         descriptor: SnapshotDescriptor,
         max_snapshot_bytes: u64,
         max_chunk_bytes: usize,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, SnapshotError> {
         if descriptor.total_bytes == 0 {
-            return Err(VsrError::CorruptSnapshot(
+            return Err(SnapshotError::corrupt(
                 "cannot assemble empty 0-byte snapshot descriptor".to_owned(),
             ));
         }
         if descriptor.total_bytes > max_snapshot_bytes {
-            return Err(VsrError::CorruptSnapshot(format!(
+            return Err(SnapshotError::corrupt(format!(
                 "snapshot size {} exceeds configured limit {}",
                 descriptor.total_bytes, max_snapshot_bytes
             )));
         }
         if descriptor.chunk_size < MIN_SNAPSHOT_CHUNK_BYTES {
-            return Err(VsrError::CorruptSnapshot(format!(
+            return Err(SnapshotError::corrupt(format!(
                 "snapshot chunk_size {} is below minimum {MIN_SNAPSHOT_CHUNK_BYTES}",
                 descriptor.chunk_size
             )));
         }
-        let chunk_size_usize = usize::try_from(descriptor.chunk_size).map_err(|_| {
-            VsrError::CorruptSnapshot("snapshot chunk_size exceeds usize".to_owned())
-        })?;
+        let chunk_size_usize = usize::try_from(descriptor.chunk_size)
+            .map_err(|_| SnapshotError::corrupt("snapshot chunk_size exceeds usize".to_owned()))?;
         if chunk_size_usize > max_chunk_bytes {
-            return Err(VsrError::CorruptSnapshot(format!(
+            return Err(SnapshotError::corrupt(format!(
                 "snapshot chunk_size {chunk_size_usize} exceeds max chunk limit {max_chunk_bytes}"
             )));
         }
         let total_chunks = descriptor
             .chunk_count()
             .filter(|&c| c > 0)
-            .ok_or_else(|| VsrError::CorruptSnapshot("invalid snapshot chunk count".to_owned()))?;
-        let chunks_len = usize::try_from(total_chunks).map_err(|_| {
-            VsrError::CorruptSnapshot("snapshot chunk count exceeds usize".to_owned())
-        })?;
+            .ok_or_else(|| SnapshotError::corrupt("invalid snapshot chunk count".to_owned()))?;
+        let chunks_len = usize::try_from(total_chunks)
+            .map_err(|_| SnapshotError::corrupt("snapshot chunk count exceeds usize".to_owned()))?;
         Ok(Self {
             descriptor,
             total_chunks,
@@ -134,9 +133,9 @@ impl SnapshotAssembler {
         chunk_index: u32,
         chunk_blake3: [u8; 32],
         data: Vec<u8>,
-    ) -> Result<bool, VsrError> {
+    ) -> Result<bool, SnapshotError> {
         if chunk_index >= self.total_chunks {
-            return Err(VsrError::CorruptSnapshot(format!(
+            return Err(SnapshotError::corrupt(format!(
                 "chunk index {chunk_index} out of bounds (total {})",
                 self.total_chunks
             )));
@@ -144,28 +143,27 @@ impl SnapshotAssembler {
         let expected_len = self
             .descriptor
             .expected_chunk_len(chunk_index)
-            .ok_or_else(|| {
-                VsrError::CorruptSnapshot(format!("invalid chunk index {chunk_index}"))
-            })?;
+            .ok_or_else(|| SnapshotError::corrupt(format!("invalid chunk index {chunk_index}")))?;
         if data.len() != expected_len {
-            return Err(VsrError::CorruptSnapshot(format!(
+            return Err(SnapshotError::corrupt(format!(
                 "chunk {chunk_index} length {} does not match expected {expected_len}",
                 data.len()
             )));
         }
         let actual_hash = *blake3::hash(&data).as_bytes();
         if actual_hash != chunk_blake3 {
-            return Err(VsrError::CorruptSnapshot(format!(
+            return Err(SnapshotError::corrupt(format!(
                 "chunk {chunk_index} BLAKE3 mismatch"
             )));
         }
         self.in_flight.remove(&chunk_index);
 
         let slot_idx = usize::try_from(chunk_index)
-            .map_err(|_| VsrError::CorruptSnapshot("chunk index exceeds usize".to_owned()))?;
-        let slot = self.chunks.get_mut(slot_idx).ok_or_else(|| {
-            VsrError::CorruptSnapshot(format!("chunk slot {chunk_index} missing"))
-        })?;
+            .map_err(|_| SnapshotError::corrupt("chunk index exceeds usize".to_owned()))?;
+        let slot = self
+            .chunks
+            .get_mut(slot_idx)
+            .ok_or_else(|| SnapshotError::corrupt(format!("chunk slot {chunk_index} missing")))?;
         if slot.is_some() {
             return Ok(false);
         }
@@ -206,25 +204,24 @@ impl SnapshotAssembler {
         selected
     }
 
-    pub(crate) fn finish(self) -> Result<Vec<u8>, VsrError> {
+    pub(crate) fn finish(self) -> Result<Vec<u8>, SnapshotError> {
         if !self.is_complete() {
-            return Err(VsrError::CorruptSnapshot(format!(
+            return Err(SnapshotError::corrupt(format!(
                 "incomplete snapshot: received {}/{} chunks",
                 self.received_count, self.total_chunks
             )));
         }
-        let capacity = usize::try_from(self.descriptor.total_bytes).map_err(|_| {
-            VsrError::CorruptSnapshot("snapshot total_bytes exceeds usize".to_owned())
-        })?;
+        let capacity = usize::try_from(self.descriptor.total_bytes)
+            .map_err(|_| SnapshotError::corrupt("snapshot total_bytes exceeds usize".to_owned()))?;
         let mut out = Vec::with_capacity(capacity);
         for (idx, maybe_chunk) in self.chunks.into_iter().enumerate() {
             let chunk = maybe_chunk.ok_or_else(|| {
-                VsrError::CorruptSnapshot(format!("missing chunk {idx} during finish"))
+                SnapshotError::corrupt(format!("missing chunk {idx} during finish"))
             })?;
             out.extend_from_slice(&chunk);
         }
         if !self.descriptor.verify_bytes(&out) {
-            return Err(VsrError::CorruptSnapshot(
+            return Err(SnapshotError::corrupt(
                 "full snapshot BLAKE3 or byte-length mismatch after reassembly".to_owned(),
             ));
         }
@@ -283,18 +280,12 @@ mod tests {
         let payload = vec![0xAB_u8; 600];
         let desc = SnapshotDescriptor::from_bytes(OpNumber(4), EpochNumber(0), &payload, 256);
 
-        assert!(matches!(
-            SnapshotAssembler::new(desc.clone(), 500, 1024),
-            Err(VsrError::CorruptSnapshot(_))
-        ));
+        assert!(SnapshotAssembler::new(desc.clone(), 500, 1024).is_err());
 
         let mut asm = SnapshotAssembler::new(desc.clone(), 4096, 1024).expect("asm");
         let bad_chunk = vec![0xCD_u8; 256];
         let claimed_hash = *blake3::hash(payload.get(..256).unwrap()).as_bytes();
-        assert!(matches!(
-            asm.insert_chunk(0, claimed_hash, bad_chunk),
-            Err(VsrError::CorruptSnapshot(_))
-        ));
+        assert!(asm.insert_chunk(0, claimed_hash, bad_chunk).is_err());
 
         // Insert valid chunk bytes with matching per-chunk hashes, against a descriptor with corrupted full hash.
         let mut wrong_desc = desc;
@@ -307,10 +298,7 @@ mod tests {
             let h = *blake3::hash(&slice).as_bytes();
             bad_full_asm.insert_chunk(idx, h, slice).expect("chunk");
         }
-        assert!(matches!(
-            bad_full_asm.finish(),
-            Err(VsrError::CorruptSnapshot(_))
-        ));
+        assert!(bad_full_asm.finish().is_err());
     }
 
     #[test]

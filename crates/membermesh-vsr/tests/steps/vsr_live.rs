@@ -22,7 +22,7 @@ use membermesh_testkit::cluster::{LocalIrohCluster, PartitionedHandler};
 use membermesh_vsr::{
     AutopilotConfig, ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, EpochNumber, FencingToken,
     FileWalStorage, GroupId, LeaderOnlyStateMachine, OpNumber, ReplicaConfig, RequestId,
-    StateMachine, VSR_ALPN, ViewNumber, VsrConfig, VsrEngine, VsrError, VsrRuntime,
+    StateMachine, StateMachineError, VSR_ALPN, ViewNumber, VsrConfig, VsrEngine, VsrRuntime,
     VsrRuntimeConfig, VsrStorage as _, WalLoadMode, discover_vsr_leader, telemetry,
 };
 use opentelemetry::{metrics::MeterProvider as _, trace::TracerProvider as _};
@@ -777,13 +777,13 @@ impl StateMachine for BlobKvStateMachine {
         postcard::to_allocvec(&self.entries).expect("encode blob snapshot")
     }
 
-    fn restore(&mut self, snapshot: &[u8]) -> Result<(), VsrError> {
+    fn restore(&mut self, snapshot: &[u8]) -> Result<(), StateMachineError> {
         if snapshot.is_empty() {
             self.entries.clear();
             return Ok(());
         }
         self.entries = postcard::from_bytes(snapshot)
-            .map_err(|err| VsrError::StateMachine(err.to_string()))?;
+            .map_err(|err| StateMachineError::with_cause("invalid snapshot", err))?;
         Ok(())
     }
 }

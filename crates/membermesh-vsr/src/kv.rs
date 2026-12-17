@@ -1,3 +1,4 @@
+use crate::{ProposeError, ReadError, StateMachineError, WireError};
 use std::{
     io::{Cursor, Read, Write},
     path::Path,
@@ -14,8 +15,7 @@ use redb::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ClientId, EpochNumber, FencingToken, OpNumber, RequestId, StateMachine, ViewNumber, VsrError,
-    VsrRuntime,
+    ClientId, EpochNumber, FencingToken, OpNumber, RequestId, StateMachine, ViewNumber, VsrRuntime,
 };
 
 const KV_CURRENT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv_current");
@@ -118,18 +118,18 @@ impl KvCommand {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Encode`] if serialization fails.
-    pub fn encode(&self) -> Result<Vec<u8>, VsrError> {
-        postcard::to_allocvec(self).map_err(|err| VsrError::Encode(err.to_string()))
+    /// Returns [`WireError`] if serialization fails.
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        postcard::to_allocvec(self).map_err(WireError::encode)
     }
 
     /// Decodes serialized bytes produced by [`Self::encode`].
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Decode`] if `bytes` is malformed.
-    pub fn decode(bytes: &[u8]) -> Result<Self, VsrError> {
-        postcard::from_bytes(bytes).map_err(|err| VsrError::Decode(err.to_string()))
+    /// Returns [`WireError`] if `bytes` is malformed.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        postcard::from_bytes(bytes).map_err(WireError::decode)
     }
 }
 
@@ -212,8 +212,8 @@ impl RedbKvStateMachine {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::StateMachine`] if `redb` cannot open or initialize the database file.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, VsrError> {
+    /// Returns [`StateMachineError`] if `redb` cannot open or initialize the database file.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StateMachineError> {
         let db = Database::create(path.as_ref()).map_err(map_redb_err)?;
         init_schema(&db)?;
         Ok(Self { db: Arc::new(db) })
@@ -225,8 +225,8 @@ impl RedbKvStateMachine {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::StateMachine`] if initialization fails.
-    pub fn in_memory() -> Result<Self, VsrError> {
+    /// Returns [`StateMachineError`] if initialization fails.
+    pub fn in_memory() -> Result<Self, StateMachineError> {
         let db = Database::builder()
             .create_with_backend(InMemoryBackend::new())
             .map_err(map_redb_err)?;
@@ -242,7 +242,11 @@ impl RedbKvStateMachine {
         }
     }
 
-    fn apply_inner(&self, token: FencingToken, command: &[u8]) -> Result<KvResponse, VsrError> {
+    fn apply_inner(
+        &self,
+        token: FencingToken,
+        command: &[u8],
+    ) -> Result<KvResponse, StateMachineError> {
         let cmd = match KvCommand::decode(command) {
             Ok(c) => c,
             Err(err) => {
@@ -398,7 +402,7 @@ impl RedbKvStateMachine {
         Ok(resp)
     }
 
-    fn reset_empty(&self) -> Result<(), VsrError> {
+    fn reset_empty(&self) -> Result<(), StateMachineError> {
         let write_txn = self.db.begin_write().map_err(map_redb_err)?;
         write_txn.delete_table(KV_CURRENT).map_err(map_redb_err)?;
         write_txn.delete_table(KV_HISTORY).map_err(map_redb_err)?;
@@ -433,14 +437,14 @@ impl StateMachine for RedbKvStateMachine {
         out
     }
 
-    fn restore(&mut self, snapshot: &[u8]) -> Result<(), VsrError> {
+    fn restore(&mut self, snapshot: &[u8]) -> Result<(), StateMachineError> {
         if snapshot.is_empty() {
             return self.reset_empty();
         }
         self.read_snapshot(&mut Cursor::new(snapshot))
     }
 
-    fn write_snapshot(&self, writer: &mut dyn Write) -> Result<(), VsrError> {
+    fn write_snapshot(&self, writer: &mut dyn Write) -> Result<(), StateMachineError> {
         let read_txn = self.db.begin_read().map_err(map_redb_err)?;
         let current = read_txn.open_table(KV_CURRENT).map_err(map_redb_err)?;
         let history = read_txn.open_table(KV_HISTORY).map_err(map_redb_err)?;
@@ -454,7 +458,7 @@ impl StateMachine for RedbKvStateMachine {
 
         writer
             .write_all(&SNAPSHOT_MAGIC)
-            .map_err(|err| VsrError::Storage(err.to_string()))?;
+            .map_err(|err| StateMachineError::with_cause("I/O failed", err))?;
         write_u64_le(writer, revision)?;
         write_u64_le(writer, compacted_revision)?;
         write_u64_le(writer, token.epoch.0)?;
@@ -471,34 +475,35 @@ impl StateMachine for RedbKvStateMachine {
         for row in history.iter().map_err(map_redb_err)? {
             let (key_guard, val_guard) = row.map_err(map_redb_err)?;
             let (raw_key, rev) = key_guard.value();
-            let ver: MvccVersion = postcard::from_bytes(val_guard.value())
-                .map_err(|err| VsrError::StateMachine(format!("corrupt history entry: {err}")))?;
+            let ver: MvccVersion = postcard::from_bytes(val_guard.value()).map_err(|err| {
+                StateMachineError::failed(format!("corrupt history entry: {err}"))
+            })?;
             let rec = HistoryRecord {
                 key: raw_key.to_vec(),
                 revision: rev,
                 version: ver,
             };
-            let encoded =
-                postcard::to_allocvec(&rec).map_err(|err| VsrError::Encode(err.to_string()))?;
+            let encoded = postcard::to_allocvec(&rec)
+                .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
             write_len_prefixed_record(writer, &encoded)?;
         }
 
         writer
             .flush()
-            .map_err(|err| VsrError::Storage(err.to_string()))
+            .map_err(|err| StateMachineError::with_cause("I/O failed", err))
     }
 
-    fn read_snapshot(&mut self, reader: &mut dyn Read) -> Result<(), VsrError> {
+    fn read_snapshot(&mut self, reader: &mut dyn Read) -> Result<(), StateMachineError> {
         let mut header = [0u8; SNAPSHOT_HEADER_LEN];
         reader.read_exact(&mut header).map_err(|err| {
-            VsrError::StateMachine(format!("truncated KV snapshot header: {err}"))
+            StateMachineError::failed(format!("truncated KV snapshot header: {err}"))
         })?;
 
         let magic = header
             .get(..4)
-            .ok_or_else(|| VsrError::StateMachine("missing KV snapshot magic".to_owned()))?;
+            .ok_or_else(|| StateMachineError::failed("missing KV snapshot magic".to_owned()))?;
         if magic != SNAPSHOT_MAGIC {
-            return Err(VsrError::StateMachine(
+            return Err(StateMachineError::failed(
                 "invalid RedbKvStateMachine snapshot magic".to_owned(),
             ));
         }
@@ -527,7 +532,7 @@ impl StateMachine for RedbKvStateMachine {
             for _ in 0..current_count {
                 let rec_bytes = read_len_prefixed_record(reader)?;
                 let entry: KvEntry = postcard::from_bytes(&rec_bytes).map_err(|err| {
-                    VsrError::StateMachine(format!("invalid KvEntry in snapshot: {err}"))
+                    StateMachineError::failed(format!("invalid KvEntry in snapshot: {err}"))
                 })?;
                 current
                     .insert(entry.key.as_slice(), rec_bytes.as_slice())
@@ -537,10 +542,10 @@ impl StateMachine for RedbKvStateMachine {
             for _ in 0..history_count {
                 let rec_bytes = read_len_prefixed_record(reader)?;
                 let rec: HistoryRecord = postcard::from_bytes(&rec_bytes).map_err(|err| {
-                    VsrError::StateMachine(format!("invalid HistoryRecord in snapshot: {err}"))
+                    StateMachineError::failed(format!("invalid HistoryRecord in snapshot: {err}"))
                 })?;
                 let ver_bytes = postcard::to_allocvec(&rec.version)
-                    .map_err(|err| VsrError::Encode(err.to_string()))?;
+                    .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
                 history
                     .insert((rec.key.as_slice(), rec.revision), ver_bytes.as_slice())
                     .map_err(map_redb_err)?;
@@ -551,12 +556,12 @@ impl StateMachine for RedbKvStateMachine {
             match reader.read(&mut extra) {
                 Ok(0) => {}
                 Ok(_) => {
-                    return Err(VsrError::StateMachine(
+                    return Err(StateMachineError::failed(
                         "unexpected trailing bytes in RedbKvStateMachine snapshot".to_owned(),
                     ));
                 }
                 Err(err) => {
-                    return Err(VsrError::Storage(err.to_string()));
+                    return Err(StateMachineError::with_cause("I/O failed", err));
                 }
             }
 
@@ -578,8 +583,8 @@ impl KvReadHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::StateMachine`] on storage read failure.
-    pub fn revision(&self) -> Result<u64, VsrError> {
+    /// Returns [`StateMachineError`] on storage read failure.
+    pub fn revision(&self) -> Result<u64, StateMachineError> {
         let txn = self.db.begin_read().map_err(map_redb_err)?;
         let meta = txn.open_table(KV_META).map_err(map_redb_err)?;
         read_meta_u64(&meta, META_REVISION_KEY)
@@ -589,8 +594,8 @@ impl KvReadHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::StateMachine`] on storage read failure.
-    pub fn compacted_revision(&self) -> Result<u64, VsrError> {
+    /// Returns [`StateMachineError`] on storage read failure.
+    pub fn compacted_revision(&self) -> Result<u64, StateMachineError> {
         let txn = self.db.begin_read().map_err(map_redb_err)?;
         let meta = txn.open_table(KV_META).map_err(map_redb_err)?;
         read_meta_u64(&meta, META_COMPACTED_KEY)
@@ -600,8 +605,8 @@ impl KvReadHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::StateMachine`] on storage read failure.
-    pub fn last_fencing_token(&self) -> Result<FencingToken, VsrError> {
+    /// Returns [`StateMachineError`] on storage read failure.
+    pub fn last_fencing_token(&self) -> Result<FencingToken, StateMachineError> {
         let txn = self.db.begin_read().map_err(map_redb_err)?;
         let meta = txn.open_table(KV_META).map_err(map_redb_err)?;
         read_meta_token(&meta)
@@ -611,8 +616,8 @@ impl KvReadHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::StateMachine`] on storage or decode failure.
-    pub fn get(&self, key: &[u8]) -> Result<Option<KvEntry>, VsrError> {
+    /// Returns [`StateMachineError`] on storage or decode failure.
+    pub fn get(&self, key: &[u8]) -> Result<Option<KvEntry>, StateMachineError> {
         let txn = self.db.begin_read().map_err(map_redb_err)?;
         let table = txn.open_table(KV_CURRENT).map_err(map_redb_err)?;
         read_current_entry(&table, key)
@@ -622,15 +627,13 @@ impl KvReadHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::StateMachine`] if `revision < compacted_revision` or on storage failure.
-    pub fn get_at(&self, key: &[u8], revision: u64) -> Result<Option<KvEntry>, VsrError> {
+    /// Returns [`StateMachineError`] if `revision < compacted_revision` or on storage failure.
+    pub fn get_at(&self, key: &[u8], revision: u64) -> Result<Option<KvEntry>, StateMachineError> {
         let txn = self.db.begin_read().map_err(map_redb_err)?;
         let meta = txn.open_table(KV_META).map_err(map_redb_err)?;
         let compacted = read_meta_u64(&meta, META_COMPACTED_KEY)?;
         if revision < compacted {
-            return Err(VsrError::StateMachine(format!(
-                "requested revision {revision} has been compacted (floor: {compacted})"
-            )));
+            return Err(StateMachineError::compacted(revision, compacted));
         }
 
         let history = txn.open_table(KV_HISTORY).map_err(map_redb_err)?;
@@ -641,8 +644,9 @@ impl KvReadHandle {
             return Ok(None);
         };
         let (_, val_guard) = last_row.map_err(map_redb_err)?;
-        let ver: MvccVersion = postcard::from_bytes(val_guard.value())
-            .map_err(|err| VsrError::StateMachine(format!("corrupt MVCC history value: {err}")))?;
+        let ver: MvccVersion = postcard::from_bytes(val_guard.value()).map_err(|err| {
+            StateMachineError::failed(format!("corrupt MVCC history value: {err}"))
+        })?;
         match ver {
             MvccVersion::Put(entry) => Ok(Some(entry)),
             MvccVersion::Tombstone { .. } => Ok(None),
@@ -653,8 +657,8 @@ impl KvReadHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::StateMachine`] on storage or decode failure.
-    pub fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, VsrError> {
+    /// Returns [`StateMachineError`] on storage or decode failure.
+    pub fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, StateMachineError> {
         let txn = self.db.begin_read().map_err(map_redb_err)?;
         let current = txn.open_table(KV_CURRENT).map_err(map_redb_err)?;
         let end_bound = prefix_upper_bound(prefix);
@@ -671,7 +675,7 @@ impl KvReadHandle {
                 break;
             }
             let entry: KvEntry = postcard::from_bytes(val_guard.value())
-                .map_err(|err| VsrError::StateMachine(format!("corrupt KvEntry: {err}")))?;
+                .map_err(|err| StateMachineError::failed(format!("corrupt KvEntry: {err}")))?;
             results.push(entry);
         }
         Ok(results)
@@ -681,15 +685,17 @@ impl KvReadHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::StateMachine`] if `revision < compacted_revision` or on storage failure.
-    pub fn scan_prefix_at(&self, prefix: &[u8], revision: u64) -> Result<Vec<KvEntry>, VsrError> {
+    /// Returns [`StateMachineError`] if `revision < compacted_revision` or on storage failure.
+    pub fn scan_prefix_at(
+        &self,
+        prefix: &[u8],
+        revision: u64,
+    ) -> Result<Vec<KvEntry>, StateMachineError> {
         let txn = self.db.begin_read().map_err(map_redb_err)?;
         let meta = txn.open_table(KV_META).map_err(map_redb_err)?;
         let compacted = read_meta_u64(&meta, META_COMPACTED_KEY)?;
         if revision < compacted {
-            return Err(VsrError::StateMachine(format!(
-                "requested revision {revision} has been compacted (floor: {compacted})"
-            )));
+            return Err(StateMachineError::compacted(revision, compacted));
         }
 
         let history = txn.open_table(KV_HISTORY).map_err(map_redb_err)?;
@@ -722,7 +728,7 @@ impl KvReadHandle {
             }
 
             let ver: MvccVersion = postcard::from_bytes(val_guard.value()).map_err(|err| {
-                VsrError::StateMachine(format!("corrupt MVCC history entry: {err}"))
+                StateMachineError::failed(format!("corrupt MVCC history entry: {err}"))
             })?;
             active_version = Some(ver);
         }
@@ -737,8 +743,8 @@ impl KvReadHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::StateMachine`] on storage or decode failure.
-    pub fn scan_range(&self, start: &[u8], end: &[u8]) -> Result<Vec<KvEntry>, VsrError> {
+    /// Returns [`StateMachineError`] on storage or decode failure.
+    pub fn scan_range(&self, start: &[u8], end: &[u8]) -> Result<Vec<KvEntry>, StateMachineError> {
         if start >= end {
             return Ok(Vec::new());
         }
@@ -748,7 +754,7 @@ impl KvReadHandle {
         for row in current.range(start..end).map_err(map_redb_err)? {
             let (_, val_guard) = row.map_err(map_redb_err)?;
             let entry: KvEntry = postcard::from_bytes(val_guard.value())
-                .map_err(|err| VsrError::StateMachine(format!("corrupt KvEntry: {err}")))?;
+                .map_err(|err| StateMachineError::failed(format!("corrupt KvEntry: {err}")))?;
             results.push(entry);
         }
         Ok(results)
@@ -758,21 +764,21 @@ impl KvReadHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::StateMachine`] on storage read failure.
-    pub fn len(&self) -> Result<usize, VsrError> {
+    /// Returns [`StateMachineError`] on storage read failure.
+    pub fn len(&self) -> Result<usize, StateMachineError> {
         let txn = self.db.begin_read().map_err(map_redb_err)?;
         let current = txn.open_table(KV_CURRENT).map_err(map_redb_err)?;
         let count = current.len().map_err(map_redb_err)?;
         usize::try_from(count)
-            .map_err(|_| VsrError::StateMachine("kv entry count exceeds usize".to_owned()))
+            .map_err(|_| StateMachineError::failed("kv entry count exceeds usize".to_owned()))
     }
 
     /// Returns `true` if no live keys exist in the database.
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::StateMachine`] on storage read failure.
-    pub fn is_empty(&self) -> Result<bool, VsrError> {
+    /// Returns [`StateMachineError`] on storage read failure.
+    pub fn is_empty(&self) -> Result<bool, StateMachineError> {
         Ok(self.len()? == 0)
     }
 }
@@ -825,12 +831,12 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if not primary, encoding fails, or commit times out.
+    /// Returns [`ProposeError`] if not primary, encoding fails, or commit times out.
     pub async fn put(
         &self,
         key: Vec<u8>,
         value: Vec<u8>,
-    ) -> Result<(FencingToken, KvResponse), VsrError> {
+    ) -> Result<(FencingToken, KvResponse), ProposeError> {
         let payload = KvCommand::Put { key, value }.encode()?;
         let res = self
             .runtime
@@ -843,12 +849,12 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if no primary is reachable or commit fails.
+    /// Returns [`ProposeError`] if no primary is reachable or commit fails.
     pub async fn put_or_forward(
         &self,
         key: Vec<u8>,
         value: Vec<u8>,
-    ) -> Result<FencingToken, VsrError> {
+    ) -> Result<FencingToken, ProposeError> {
         let payload = KvCommand::Put { key, value }.encode()?;
         let res = self
             .runtime
@@ -861,8 +867,8 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if not primary or commit fails.
-    pub async fn delete(&self, key: Vec<u8>) -> Result<(FencingToken, KvResponse), VsrError> {
+    /// Returns [`ProposeError`] if not primary or commit fails.
+    pub async fn delete(&self, key: Vec<u8>) -> Result<(FencingToken, KvResponse), ProposeError> {
         let payload = KvCommand::Delete { key }.encode()?;
         let res = self
             .runtime
@@ -875,8 +881,8 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if no primary is reachable or commit fails.
-    pub async fn delete_or_forward(&self, key: Vec<u8>) -> Result<FencingToken, VsrError> {
+    /// Returns [`ProposeError`] if no primary is reachable or commit fails.
+    pub async fn delete_or_forward(&self, key: Vec<u8>) -> Result<FencingToken, ProposeError> {
         let payload = KvCommand::Delete { key }.encode()?;
         let res = self
             .runtime
@@ -889,13 +895,13 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if not primary or commit fails.
+    /// Returns [`ProposeError`] if not primary or commit fails.
     pub async fn compare_and_swap(
         &self,
         key: Vec<u8>,
         expected: CasCondition,
         new_value: Option<Vec<u8>>,
-    ) -> Result<(FencingToken, KvResponse), VsrError> {
+    ) -> Result<(FencingToken, KvResponse), ProposeError> {
         let payload = KvCommand::CompareAndSwap {
             key,
             expected,
@@ -913,13 +919,13 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if no primary is reachable or commit fails.
+    /// Returns [`ProposeError`] if no primary is reachable or commit fails.
     pub async fn compare_and_swap_or_forward(
         &self,
         key: Vec<u8>,
         expected: CasCondition,
         new_value: Option<Vec<u8>>,
-    ) -> Result<FencingToken, VsrError> {
+    ) -> Result<FencingToken, ProposeError> {
         let payload = KvCommand::CompareAndSwap {
             key,
             expected,
@@ -937,11 +943,11 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if not primary or commit fails.
+    /// Returns [`ProposeError`] if not primary or commit fails.
     pub async fn batch(
         &self,
         mutations: Vec<KvMutation>,
-    ) -> Result<(FencingToken, KvResponse), VsrError> {
+    ) -> Result<(FencingToken, KvResponse), ProposeError> {
         let payload = KvCommand::Batch { mutations }.encode()?;
         let res = self
             .runtime
@@ -954,11 +960,11 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if no primary is reachable or commit fails.
+    /// Returns [`ProposeError`] if no primary is reachable or commit fails.
     pub async fn batch_or_forward(
         &self,
         mutations: Vec<KvMutation>,
-    ) -> Result<FencingToken, VsrError> {
+    ) -> Result<FencingToken, ProposeError> {
         let payload = KvCommand::Batch { mutations }.encode()?;
         let res = self
             .runtime
@@ -971,11 +977,11 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if not primary or commit fails.
+    /// Returns [`ProposeError`] if not primary or commit fails.
     pub async fn compact_revisions(
         &self,
         up_to_revision: u64,
-    ) -> Result<(FencingToken, KvResponse), VsrError> {
+    ) -> Result<(FencingToken, KvResponse), ProposeError> {
         let payload = KvCommand::Compact { up_to_revision }.encode()?;
         let res = self
             .runtime
@@ -988,11 +994,11 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if not primary or quorum read fails.
+    /// Returns [`ReadError`] if not primary or quorum read fails.
     pub async fn get_linearizable(
         &self,
         key: &[u8],
-    ) -> Result<(FencingToken, Option<KvEntry>), VsrError> {
+    ) -> Result<(FencingToken, Option<KvEntry>), ReadError> {
         let token = self.runtime.linearizable_read().await?;
         let entry = self.reader.get(key)?;
         Ok((token, entry))
@@ -1002,11 +1008,11 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if not primary or the leader lease expired.
+    /// Returns [`ReadError`] if not primary or the leader lease expired.
     pub async fn get_leased(
         &self,
         key: &[u8],
-    ) -> Result<(FencingToken, Option<KvEntry>), VsrError> {
+    ) -> Result<(FencingToken, Option<KvEntry>), ReadError> {
         let token = self.runtime.leased_read().await?;
         let entry = self.reader.get(key)?;
         Ok((token, entry))
@@ -1016,12 +1022,12 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if not primary, `revision` is compacted, or read fails.
+    /// Returns [`ReadError`] if not primary, `revision` is compacted, or read fails.
     pub async fn get_at_linearizable(
         &self,
         key: &[u8],
         revision: u64,
-    ) -> Result<(FencingToken, Option<KvEntry>), VsrError> {
+    ) -> Result<(FencingToken, Option<KvEntry>), ReadError> {
         let token = self.runtime.linearizable_read().await?;
         let entry = self.reader.get_at(key, revision)?;
         Ok((token, entry))
@@ -1031,11 +1037,11 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if not primary or read fails.
+    /// Returns [`ReadError`] if not primary or read fails.
     pub async fn scan_prefix_linearizable(
         &self,
         prefix: &[u8],
-    ) -> Result<(FencingToken, Vec<KvEntry>), VsrError> {
+    ) -> Result<(FencingToken, Vec<KvEntry>), ReadError> {
         let token = self.runtime.linearizable_read().await?;
         let entries = self.reader.scan_prefix(prefix)?;
         Ok((token, entries))
@@ -1045,19 +1051,19 @@ impl VsrKvStore {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if not primary or read fails.
+    /// Returns [`ReadError`] if not primary or read fails.
     pub async fn scan_range_linearizable(
         &self,
         start: &[u8],
         end: &[u8],
-    ) -> Result<(FencingToken, Vec<KvEntry>), VsrError> {
+    ) -> Result<(FencingToken, Vec<KvEntry>), ReadError> {
         let token = self.runtime.linearizable_read().await?;
         let entries = self.reader.scan_range(start, end)?;
         Ok((token, entries))
     }
 }
 
-fn init_schema(db: &Database) -> Result<(), VsrError> {
+fn init_schema(db: &Database) -> Result<(), StateMachineError> {
     let write_txn = db.begin_write().map_err(map_redb_err)?;
     {
         let _ = write_txn.open_table(KV_CURRENT).map_err(map_redb_err)?;
@@ -1077,7 +1083,7 @@ fn init_schema(db: &Database) -> Result<(), VsrError> {
         }
         if meta.get(META_TOKEN_KEY).map_err(map_redb_err)?.is_none() {
             let tok_bytes = postcard::to_allocvec(&FencingToken::default())
-                .map_err(|err| VsrError::Encode(err.to_string()))?;
+                .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
             meta.insert(META_TOKEN_KEY, tok_bytes.as_slice())
                 .map_err(map_redb_err)?;
         }
@@ -1085,32 +1091,32 @@ fn init_schema(db: &Database) -> Result<(), VsrError> {
     write_txn.commit().map_err(map_redb_err)
 }
 
-fn map_redb_err<E: std::fmt::Display>(err: E) -> VsrError {
-    VsrError::StateMachine(err.to_string())
+fn map_redb_err<E: std::fmt::Display>(err: E) -> StateMachineError {
+    StateMachineError::failed(err.to_string())
 }
 
 fn read_meta_u64(
     table: &impl redb::ReadableTable<&'static str, &'static [u8]>,
     key: &str,
-) -> Result<u64, VsrError> {
+) -> Result<u64, StateMachineError> {
     let Some(guard) = table.get(key).map_err(map_redb_err)? else {
         return Ok(0);
     };
     let bytes: [u8; 8] = guard
         .value()
         .try_into()
-        .map_err(|_| VsrError::StateMachine(format!("corrupt u64 metadata `{key}`")))?;
+        .map_err(|_| StateMachineError::failed(format!("corrupt u64 metadata `{key}`")))?;
     Ok(u64::from_le_bytes(bytes))
 }
 
 fn read_meta_token(
     table: &impl redb::ReadableTable<&'static str, &'static [u8]>,
-) -> Result<FencingToken, VsrError> {
+) -> Result<FencingToken, StateMachineError> {
     let Some(guard) = table.get(META_TOKEN_KEY).map_err(map_redb_err)? else {
         return Ok(FencingToken::default());
     };
     postcard::from_bytes(guard.value())
-        .map_err(|err| VsrError::StateMachine(format!("corrupt fencing token metadata: {err}")))
+        .map_err(|err| StateMachineError::failed(format!("corrupt fencing token metadata: {err}")))
 }
 
 fn write_meta_state(
@@ -1118,15 +1124,15 @@ fn write_meta_state(
     revision: u64,
     compacted_revision: u64,
     token: FencingToken,
-) -> Result<(), VsrError> {
+) -> Result<(), StateMachineError> {
     table
         .insert(META_REVISION_KEY, &revision.to_le_bytes()[..])
         .map_err(map_redb_err)?;
     table
         .insert(META_COMPACTED_KEY, &compacted_revision.to_le_bytes()[..])
         .map_err(map_redb_err)?;
-    let tok_bytes =
-        postcard::to_allocvec(&token).map_err(|err| VsrError::Encode(err.to_string()))?;
+    let tok_bytes = postcard::to_allocvec(&token)
+        .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
     table
         .insert(META_TOKEN_KEY, tok_bytes.as_slice())
         .map_err(map_redb_err)?;
@@ -1136,12 +1142,12 @@ fn write_meta_state(
 fn read_current_entry(
     table: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
     key: &[u8],
-) -> Result<Option<KvEntry>, VsrError> {
+) -> Result<Option<KvEntry>, StateMachineError> {
     let Some(guard) = table.get(key).map_err(map_redb_err)? else {
         return Ok(None);
     };
     let entry: KvEntry = postcard::from_bytes(guard.value())
-        .map_err(|err| VsrError::StateMachine(format!("corrupt KvEntry: {err}")))?;
+        .map_err(|err| StateMachineError::failed(format!("corrupt KvEntry: {err}")))?;
     Ok(Some(entry))
 }
 
@@ -1152,7 +1158,7 @@ fn apply_put(
     value: Vec<u8>,
     revision: u64,
     fencing_token: FencingToken,
-) -> Result<(KvEntry, Option<KvEntry>), VsrError> {
+) -> Result<(KvEntry, Option<KvEntry>), StateMachineError> {
     let previous = read_current_entry(current, key)?;
     let (create_revision, version) = match &previous {
         Some(prev) => (prev.create_revision, prev.version.saturating_add(1)),
@@ -1166,14 +1172,14 @@ fn apply_put(
         version,
         fencing_token,
     };
-    let entry_bytes =
-        postcard::to_allocvec(&entry).map_err(|err| VsrError::Encode(err.to_string()))?;
+    let entry_bytes = postcard::to_allocvec(&entry)
+        .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
     current
         .insert(key, entry_bytes.as_slice())
         .map_err(map_redb_err)?;
 
     let hist_bytes = postcard::to_allocvec(&MvccVersion::Put(entry.clone()))
-        .map_err(|err| VsrError::Encode(err.to_string()))?;
+        .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
     history
         .insert((key, revision), hist_bytes.as_slice())
         .map_err(map_redb_err)?;
@@ -1186,13 +1192,13 @@ fn write_history_tombstone(
     key: &[u8],
     mod_revision: u64,
     fencing_token: FencingToken,
-) -> Result<(), VsrError> {
+) -> Result<(), StateMachineError> {
     let tombstone = MvccVersion::Tombstone {
         mod_revision,
         fencing_token,
     };
-    let bytes =
-        postcard::to_allocvec(&tombstone).map_err(|err| VsrError::Encode(err.to_string()))?;
+    let bytes = postcard::to_allocvec(&tombstone)
+        .map_err(|err| StateMachineError::with_cause("failed to encode record", err))?;
     history
         .insert((key, mod_revision), bytes.as_slice())
         .map_err(map_redb_err)?;
@@ -1202,7 +1208,7 @@ fn write_history_tombstone(
 fn compact_history(
     history: &mut redb::Table<'_, (&'static [u8], u64), &'static [u8]>,
     up_to_revision: u64,
-) -> Result<usize, VsrError> {
+) -> Result<usize, StateMachineError> {
     let mut to_delete: Vec<(Vec<u8>, u64)> = Vec::new();
     {
         let mut cur_key: Option<Vec<u8>> = None;
@@ -1228,7 +1234,7 @@ fn compact_history(
                     to_delete.push((k.clone(), prev_rev));
                 }
                 let ver: MvccVersion = postcard::from_bytes(val_guard.value()).map_err(|err| {
-                    VsrError::StateMachine(format!("corrupt MVCC history entry: {err}"))
+                    StateMachineError::failed(format!("corrupt MVCC history entry: {err}"))
                 })?;
                 let is_tombstone = matches!(ver, MvccVersion::Tombstone { .. });
                 candidate_below = Some((row_rev, is_tombstone));
@@ -1266,50 +1272,53 @@ fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn write_u64_le(writer: &mut dyn Write, v: u64) -> Result<(), VsrError> {
+fn write_u64_le(writer: &mut dyn Write, v: u64) -> Result<(), StateMachineError> {
     writer
         .write_all(&v.to_le_bytes())
-        .map_err(|err| VsrError::Storage(err.to_string()))
+        .map_err(|err| StateMachineError::with_cause("I/O failed", err))
 }
 
-fn write_len_prefixed_record(writer: &mut dyn Write, payload: &[u8]) -> Result<(), VsrError> {
+fn write_len_prefixed_record(
+    writer: &mut dyn Write,
+    payload: &[u8],
+) -> Result<(), StateMachineError> {
     let len_u32 = u32::try_from(payload.len())
-        .map_err(|_| VsrError::Encode("snapshot record exceeds u32".to_owned()))?;
+        .map_err(|_| StateMachineError::failed("snapshot record exceeds u32".to_owned()))?;
     writer
         .write_all(&len_u32.to_le_bytes())
-        .map_err(|err| VsrError::Storage(err.to_string()))?;
+        .map_err(|err| StateMachineError::with_cause("I/O failed", err))?;
     writer
         .write_all(payload)
-        .map_err(|err| VsrError::Storage(err.to_string()))
+        .map_err(|err| StateMachineError::with_cause("I/O failed", err))
 }
 
-fn read_u64_from_slice(buf: &[u8], offset: usize) -> Result<u64, VsrError> {
+fn read_u64_from_slice(buf: &[u8], offset: usize) -> Result<u64, StateMachineError> {
     let end = offset
         .checked_add(8)
-        .ok_or_else(|| VsrError::StateMachine("header offset overflow".to_owned()))?;
+        .ok_or_else(|| StateMachineError::failed("header offset overflow".to_owned()))?;
     let bytes: [u8; 8] = buf
         .get(offset..end)
         .and_then(|s| s.try_into().ok())
-        .ok_or_else(|| VsrError::StateMachine("corrupt header u64 slice".to_owned()))?;
+        .ok_or_else(|| StateMachineError::failed("corrupt header u64 slice".to_owned()))?;
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn read_len_prefixed_record(reader: &mut dyn Read) -> Result<Vec<u8>, VsrError> {
+fn read_len_prefixed_record(reader: &mut dyn Read) -> Result<Vec<u8>, StateMachineError> {
     let mut len_buf = [0u8; 4];
     reader
         .read_exact(&mut len_buf)
-        .map_err(|err| VsrError::StateMachine(format!("truncated KV record length: {err}")))?;
+        .map_err(|err| StateMachineError::failed(format!("truncated KV record length: {err}")))?;
     let len = usize::try_from(u32::from_le_bytes(len_buf))
-        .map_err(|_| VsrError::StateMachine("KV record length exceeds usize".to_owned()))?;
+        .map_err(|_| StateMachineError::failed("KV record length exceeds usize".to_owned()))?;
     if len > MAX_SNAPSHOT_RECORD_BYTES {
-        return Err(VsrError::StateMachine(format!(
+        return Err(StateMachineError::failed(format!(
             "KV record length {len} exceeds maximum {MAX_SNAPSHOT_RECORD_BYTES}"
         )));
     }
     let mut payload = vec![0u8; len];
     reader
         .read_exact(&mut payload)
-        .map_err(|err| VsrError::StateMachine(format!("truncated KV record payload: {err}")))?;
+        .map_err(|err| StateMachineError::failed(format!("truncated KV record payload: {err}")))?;
     Ok(payload)
 }
 
@@ -1625,14 +1634,8 @@ mod tests {
                 pruned_entries,
             } if pruned_entries >= 4
         ));
-        assert!(matches!(
-            reader.get_at(b"app/a", 4),
-            Err(VsrError::StateMachine(_))
-        ));
-        assert!(matches!(
-            reader.scan_prefix_at(b"app/", 5),
-            Err(VsrError::StateMachine(_))
-        ));
+        assert!(reader.get_at(b"app/a", 4).is_err());
+        assert!(reader.scan_prefix_at(b"app/", 5).is_err());
         assert_eq!(reader.get_at(b"app/c", 6).unwrap().unwrap().value, b"c1");
     }
 
@@ -1686,10 +1689,7 @@ mod tests {
         if let Some(b0) = bad.first_mut() {
             *b0 ^= 0xFF;
         }
-        assert!(matches!(
-            target.restore(&bad),
-            Err(VsrError::StateMachine(_))
-        ));
+        assert!(target.restore(&bad).is_err());
         target.restore(&[]).expect("empty reset");
         assert!(target.reader().is_empty().unwrap());
         assert_eq!(target.reader().revision().unwrap(), 0);

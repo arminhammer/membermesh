@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use membermesh_vsr::{
     CasCondition, ClientId, EpochNumber, FencingToken, GroupId, KvCommand, KvMutation, KvResponse,
     LeaderOnlyStateMachine, OpNumber, RedbKvStateMachine, ReplicaConfig, ReplicaStatus, RequestId,
-    StateMachine, ViewNumber, VsrConfig, VsrError, VsrFaultProfile, VsrSimCluster,
+    StateMachine, StateMachineError, ViewNumber, VsrConfig, VsrFaultProfile, VsrSimCluster,
 };
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -35,13 +35,13 @@ impl StateMachine for KvStateMachine {
         postcard::to_allocvec(&self.map).expect("serialize KV snapshot")
     }
 
-    fn restore(&mut self, snapshot: &[u8]) -> Result<(), VsrError> {
+    fn restore(&mut self, snapshot: &[u8]) -> Result<(), StateMachineError> {
         if snapshot.is_empty() {
             self.map.clear();
             return Ok(());
         }
         self.map = postcard::from_bytes(snapshot)
-            .map_err(|err| VsrError::StateMachine(err.to_string()))?;
+            .map_err(|err| StateMachineError::with_cause("invalid snapshot", err))?;
         Ok(())
     }
 }
@@ -128,7 +128,7 @@ fn dst_partition_view_change_lease_expiry_and_heal() {
         cluster.request_leased_read("r0", 2);
         assert!(matches!(
             cluster.read_result("r0", 2),
-            Some(Err(VsrError::LeaseExpired))
+            Some(Err(e)) if e.is_lease_expired()
         ));
         cluster.request_linearizable_read("r0", 3);
         cluster.advance_by(400).expect("read timeout");
@@ -751,7 +751,7 @@ fn dst_redb_mvcc_kv_replication_cas_failover_and_streaming_compaction() {
     );
     assert!(matches!(
         r2_reader.get_at(b"cfg/timeout", 1),
-        Err(VsrError::StateMachine(_))
+        Err(ref e) if e.is_compacted()
     ));
     let svc_keys: Vec<_> = r2_reader
         .scan_prefix(b"svc/")

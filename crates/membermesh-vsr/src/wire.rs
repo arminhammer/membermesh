@@ -1,10 +1,10 @@
+use crate::WireError;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use membermesh::core::{ClaimError, ClaimSigner, ClaimVerifier, PeerId};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     EpochNumber, GroupId, LogEntry, OpNumber, ReplicaConfig, SnapshotDescriptor, ViewNumber,
-    VsrError,
 };
 
 /// Wire format version for VSR protocol frames and announcements.
@@ -361,12 +361,12 @@ impl SignedVsrEnvelope {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Encode`] if canonical serialization fails.
+    /// Returns [`WireError`] if canonical serialization fails.
     pub fn sign(
         group_id: GroupId,
         message: VsrMessage,
         signer: &impl ClaimSigner,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, WireError> {
         let sender = signer.peer_id();
         let signable = canonical_signable(
             VSR_MSG_SIGNING_DOMAIN,
@@ -391,13 +391,13 @@ impl SignedVsrEnvelope {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::UnsupportedVersion`] or [`VsrError::InvalidSignature`].
-    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), VsrError> {
+    /// Returns [`WireError`] or [`WireError`].
+    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), WireError> {
         if self.version != VSR_WIRE_VERSION {
-            return Err(VsrError::UnsupportedVersion {
-                got: self.version,
-                expected: VSR_WIRE_VERSION,
-            });
+            return Err(WireError::unsupported_version(
+                self.version,
+                VSR_WIRE_VERSION,
+            ));
         }
         let signable = canonical_signable(
             VSR_MSG_SIGNING_DOMAIN,
@@ -410,23 +410,18 @@ impl SignedVsrEnvelope {
         )?;
         verifier
             .verify(self.sender, &signable, &self.signature)
-            .map_err(|_| VsrError::InvalidSignature {
-                sender_short: self.sender.fmt_short(),
-            })
+            .map_err(|_| WireError::invalid_signature(self.sender.fmt_short()))
     }
 
     /// Encodes the signed envelope into bytes bounded by `max_bytes`.
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Encode`] or [`VsrError::FrameTooLarge`].
-    pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>, VsrError> {
-        let bytes = postcard::to_allocvec(self).map_err(|err| VsrError::Encode(err.to_string()))?;
+    /// Returns [`WireError`] or [`WireError`].
+    pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>, WireError> {
+        let bytes = postcard::to_allocvec(self).map_err(WireError::encode)?;
         if bytes.len() > max_bytes {
-            return Err(VsrError::FrameTooLarge {
-                len: bytes.len(),
-                max: max_bytes,
-            });
+            return Err(WireError::frame_too_large(bytes.len(), max_bytes));
         }
         Ok(bytes)
     }
@@ -435,21 +430,17 @@ impl SignedVsrEnvelope {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::FrameTooLarge`], [`VsrError::Decode`],
-    /// [`VsrError::UnsupportedVersion`], or [`VsrError::InvalidSignature`].
+    /// Returns [`WireError`], [`WireError`],
+    /// [`WireError`], or [`WireError`].
     pub fn decode_and_verify(
         bytes: &[u8],
         max_bytes: usize,
         verifier: &impl ClaimVerifier,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, WireError> {
         if bytes.len() > max_bytes {
-            return Err(VsrError::FrameTooLarge {
-                len: bytes.len(),
-                max: max_bytes,
-            });
+            return Err(WireError::frame_too_large(bytes.len(), max_bytes));
         }
-        let envelope: Self =
-            postcard::from_bytes(bytes).map_err(|err| VsrError::Decode(err.to_string()))?;
+        let envelope: Self = postcard::from_bytes(bytes).map_err(WireError::decode)?;
         envelope.verify(verifier)?;
         Ok(envelope)
     }
@@ -489,15 +480,15 @@ impl SignedLeaderAnnouncement {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::SenderMismatch`] if `payload.primary != signer.peer_id()`,
-    /// or [`VsrError::Encode`] if serialization fails.
-    pub fn sign(payload: LeaderAnnouncement, signer: &impl ClaimSigner) -> Result<Self, VsrError> {
+    /// Returns [`WireError`] if `payload.primary != signer.peer_id()`,
+    /// or [`WireError`] if serialization fails.
+    pub fn sign(payload: LeaderAnnouncement, signer: &impl ClaimSigner) -> Result<Self, WireError> {
         let signer_id = signer.peer_id();
         if payload.primary != signer_id {
-            return Err(VsrError::SenderMismatch {
-                claimed_short: payload.primary.fmt_short(),
-                signer_short: signer_id.fmt_short(),
-            });
+            return Err(WireError::sender_mismatch(
+                payload.primary.fmt_short(),
+                signer_id.fmt_short(),
+            ));
         }
         let signable = canonical_signable(VSR_ANNOUNCE_SIGNING_DOMAIN, &payload)?;
         let signature = signer.sign(&signable);
@@ -512,34 +503,29 @@ impl SignedLeaderAnnouncement {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::UnsupportedVersion`] or [`VsrError::InvalidSignature`].
-    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), VsrError> {
+    /// Returns [`WireError`] or [`WireError`].
+    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), WireError> {
         if self.version != VSR_WIRE_VERSION {
-            return Err(VsrError::UnsupportedVersion {
-                got: self.version,
-                expected: VSR_WIRE_VERSION,
-            });
+            return Err(WireError::unsupported_version(
+                self.version,
+                VSR_WIRE_VERSION,
+            ));
         }
         let signable = canonical_signable(VSR_ANNOUNCE_SIGNING_DOMAIN, &self.payload)?;
         verifier
             .verify(self.payload.primary, &signable, &self.signature)
-            .map_err(|_| VsrError::InvalidSignature {
-                sender_short: self.payload.primary.fmt_short(),
-            })
+            .map_err(|_| WireError::invalid_signature(self.payload.primary.fmt_short()))
     }
 
     /// Encodes the signed announcement into bytes bounded by `max_bytes`.
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Encode`] or [`VsrError::FrameTooLarge`].
-    pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>, VsrError> {
-        let bytes = postcard::to_allocvec(self).map_err(|err| VsrError::Encode(err.to_string()))?;
+    /// Returns [`WireError`] or [`WireError`].
+    pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>, WireError> {
+        let bytes = postcard::to_allocvec(self).map_err(WireError::encode)?;
         if bytes.len() > max_bytes {
-            return Err(VsrError::FrameTooLarge {
-                len: bytes.len(),
-                max: max_bytes,
-            });
+            return Err(WireError::frame_too_large(bytes.len(), max_bytes));
         }
         Ok(bytes)
     }
@@ -548,28 +534,24 @@ impl SignedLeaderAnnouncement {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::FrameTooLarge`], [`VsrError::Decode`],
-    /// [`VsrError::UnsupportedVersion`], or [`VsrError::InvalidSignature`].
+    /// Returns [`WireError`], [`WireError`],
+    /// [`WireError`], or [`WireError`].
     pub fn decode_and_verify(
         bytes: &[u8],
         max_bytes: usize,
         verifier: &impl ClaimVerifier,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, WireError> {
         if bytes.len() > max_bytes {
-            return Err(VsrError::FrameTooLarge {
-                len: bytes.len(),
-                max: max_bytes,
-            });
+            return Err(WireError::frame_too_large(bytes.len(), max_bytes));
         }
-        let ann: Self =
-            postcard::from_bytes(bytes).map_err(|err| VsrError::Decode(err.to_string()))?;
+        let ann: Self = postcard::from_bytes(bytes).map_err(WireError::decode)?;
         ann.verify(verifier)?;
         Ok(ann)
     }
 }
 
-fn canonical_signable<T: Serialize>(domain: &[u8], value: &T) -> Result<Vec<u8>, VsrError> {
-    let encoded = postcard::to_allocvec(value).map_err(|err| VsrError::Encode(err.to_string()))?;
+fn canonical_signable<T: Serialize>(domain: &[u8], value: &T) -> Result<Vec<u8>, WireError> {
+    let encoded = postcard::to_allocvec(value).map_err(WireError::encode)?;
     let mut out = Vec::with_capacity(domain.len() + encoded.len());
     out.extend_from_slice(domain);
     out.extend_from_slice(&encoded);
@@ -644,21 +626,21 @@ mod tests {
         tampered_sender.sender = mallory.peer_id();
         assert!(matches!(
             tampered_sender.verify(&verifier),
-            Err(VsrError::InvalidSignature { .. })
+            Err(ref e) if e.is_invalid_signature()
         ));
 
         let mut tampered_sig = env.clone();
         tampered_sig.signature[0] ^= 0xff;
         assert!(matches!(
             tampered_sig.verify(&verifier),
-            Err(VsrError::InvalidSignature { .. })
+            Err(ref e) if e.is_invalid_signature()
         ));
 
         let mut bad_ver = env;
         bad_ver.version = VSR_WIRE_VERSION + 1;
         assert!(matches!(
             bad_ver.verify(&verifier),
-            Err(VsrError::UnsupportedVersion { .. })
+            Err(ref e) if e.is_unsupported_version()
         ));
     }
 
@@ -691,11 +673,11 @@ mod tests {
         .expect("sign oversized");
         assert!(matches!(
             oversized.encode(512),
-            Err(VsrError::FrameTooLarge { .. })
+            Err(ref e) if e.is_frame_too_large()
         ));
         assert!(matches!(
             SignedVsrEnvelope::decode_and_verify(&[0xFF; 513], 512, &verifier),
-            Err(VsrError::FrameTooLarge { .. })
+            Err(ref e) if e.is_frame_too_large()
         ));
     }
 

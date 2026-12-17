@@ -1,3 +1,7 @@
+use crate::{
+    CompactError, ConfigError, ProposeError, ReadError, ReconfigureError, RuntimeClosedError,
+    StorageError, TransportError,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, OnceLock},
@@ -16,8 +20,8 @@ use crate::{
     AutopilotConfig, ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, EpochNumber, FencingToken, GroupId,
     LeaderAnnouncement, OpNumber, PersistId, PersistRequest, ReplicaConfig, ReplicaStatus,
     RequestId, SignedLeaderAnnouncement, SignedVsrEnvelope, SnapshotDescriptor, SnapshotRecord,
-    StateMachine, ViewNumber, VsrAction, VsrEngine, VsrError, VsrInput, VsrStorage,
-    compute_autopilot_step, discover_vsr_leader, encode_leader_announcement_metadata,
+    StateMachine, ViewNumber, VsrAction, VsrEngine, VsrInput, VsrStorage, compute_autopilot_step,
+    discover_vsr_leader, encode_leader_announcement_metadata,
     snapshot::SnapshotAssembler,
     telemetry::VsrMetrics,
     transport::{
@@ -172,7 +176,7 @@ enum RuntimeCmd<O> {
         client_id: ClientId,
         request_id: RequestId,
         payload: Vec<u8>,
-        reply: oneshot::Sender<Result<VsrCommitResult<O>, VsrError>>,
+        reply: oneshot::Sender<Result<VsrCommitResult<O>, ProposeError>>,
     },
     ProposeOrRedirect {
         client_id: ClientId,
@@ -182,7 +186,7 @@ enum RuntimeCmd<O> {
     },
     ReadLocal {
         linearizable: bool,
-        reply: oneshot::Sender<Result<FencingToken, VsrError>>,
+        reply: oneshot::Sender<Result<FencingToken, ReadError>>,
     },
     ReadOrRedirect {
         linearizable: bool,
@@ -190,10 +194,10 @@ enum RuntimeCmd<O> {
     },
     Reconfigure {
         new_config: ReplicaConfig,
-        reply: oneshot::Sender<Result<(EpochNumber, ReplicaConfig), VsrError>>,
+        reply: oneshot::Sender<Result<(EpochNumber, ReplicaConfig), ReconfigureError>>,
     },
     Compact {
-        reply: oneshot::Sender<Result<Option<OpNumber>, VsrError>>,
+        reply: oneshot::Sender<Result<Option<OpNumber>, CompactError>>,
     },
     Status {
         reply: oneshot::Sender<VsrStatusSnapshot>,
@@ -208,7 +212,7 @@ enum InternalVsrMsg<O> {
     InboundEnvelope(Box<SignedVsrEnvelope>),
     PersistDone {
         id: PersistId,
-        err: Option<String>,
+        err: Option<StorageError>,
     },
     AutopilotSample {
         members: Vec<MemberView>,
@@ -222,7 +226,7 @@ enum InternalVsrMsg<O> {
     },
     SnapshotDownloaded {
         descriptor: SnapshotDescriptor,
-        result: Result<Vec<u8>, VsrError>,
+        result: Result<Vec<u8>, TransportError>,
     },
 }
 
@@ -230,7 +234,7 @@ enum StorageOp {
     Persist(Box<PersistRequest>),
     Compact {
         snap: Box<SnapshotRecord>,
-        done: Option<oneshot::Sender<Result<Option<OpNumber>, VsrError>>>,
+        done: Option<oneshot::Sender<Result<Option<OpNumber>, CompactError>>>,
     },
 }
 
@@ -463,13 +467,13 @@ impl<S: StateMachine> VsrRuntime<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if `config.autopilot` configuration validation fails.
+    /// Returns [`ConfigError`] if `config.autopilot` configuration validation fails.
     pub fn prepare(
         endpoint: Endpoint,
         engine: VsrEngine<S>,
         storage: Box<dyn VsrStorage>,
         config: VsrRuntimeConfig,
-    ) -> Result<(PreparedVsrRuntime<S>, VsrProtocol), VsrError> {
+    ) -> Result<(PreparedVsrRuntime<S>, VsrProtocol), ConfigError> {
         if let Some(ref autopilot) = config.autopilot {
             autopilot.validate()?;
         }
@@ -493,13 +497,13 @@ impl<S: StateMachine> VsrRuntime<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if not primary or quorum does not commit in time.
+    /// Returns [`ProposeError`] if not primary or quorum does not commit in time.
     pub async fn propose(
         &self,
         client_id: ClientId,
         request_id: RequestId,
         payload: Vec<u8>,
-    ) -> Result<VsrCommitResult<S::Output>, VsrError> {
+    ) -> Result<VsrCommitResult<S::Output>, ProposeError> {
         let span = info_span!(
             "membermesh.vsr.propose",
             client_id = client_id.0,
@@ -514,11 +518,11 @@ impl<S: StateMachine> VsrRuntime<S> {
                     payload,
                     reply: reply_tx,
                 }))
-                .map_err(|_| VsrError::Closed)?;
+                .map_err(|_| ProposeError::closed())?;
             tokio::time::timeout(self.config.rpc_timeout, reply_rx)
                 .await
-                .map_err(|_| VsrError::RpcTimeout)?
-                .map_err(|_| VsrError::Closed)?
+                .map_err(|_| ProposeError::timeout())?
+                .map_err(|_| ProposeError::closed())?
         }
         .instrument(span)
         .await
@@ -528,13 +532,13 @@ impl<S: StateMachine> VsrRuntime<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if no primary is reachable within `max_forward_hops` or timeout expires.
+    /// Returns [`ProposeError`] if no primary is reachable within `max_forward_hops` or timeout expires.
     pub async fn propose_or_forward(
         &self,
         client_id: ClientId,
         request_id: RequestId,
         payload: Vec<u8>,
-    ) -> Result<VsrForwardedCommit, VsrError> {
+    ) -> Result<VsrForwardedCommit, ProposeError> {
         let mut target_hint: Option<PeerId> = None;
 
         for hop in 0..self.config.max_forward_hops.max(1) {
@@ -547,8 +551,8 @@ impl<S: StateMachine> VsrRuntime<S> {
                         payload: payload.clone(),
                         reply: reply_tx,
                     }))
-                    .map_err(|_| VsrError::Closed)?;
-                match reply_rx.await.map_err(|_| VsrError::Closed)? {
+                    .map_err(|_| ProposeError::closed())?;
+                match reply_rx.await.map_err(|_| ProposeError::closed())? {
                     ForwardProposeReply::Committed { op, token } => {
                         return Ok(VsrForwardedCommit { op, token });
                     }
@@ -556,7 +560,7 @@ impl<S: StateMachine> VsrRuntime<S> {
                         target_hint = primary.filter(|&p| p != self.local_id);
                     }
                     ForwardProposeReply::Rejected(reason) => {
-                        return Err(VsrError::InvalidConfiguration(reason));
+                        return Err(ProposeError::rejected(reason));
                     }
                 }
             }
@@ -582,25 +586,25 @@ impl<S: StateMachine> VsrRuntime<S> {
                         target_hint = primary.filter(|&p| p != self.local_id);
                     }
                     Ok(ForwardProposeReply::Rejected(reason)) => {
-                        return Err(VsrError::InvalidConfiguration(reason));
+                        return Err(ProposeError::rejected(reason));
                     }
                     Err(_) if hop + 1 < self.config.max_forward_hops.max(1) => {}
-                    Err(err) => return Err(err),
+                    Err(err) => return Err(err.into()),
                 }
             }
 
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        Err(VsrError::RpcTimeout)
+        Err(ProposeError::timeout())
     }
 
     /// Executes a quorum-backed linearizable `ReadIndex` read directly on this replica (must be primary).
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if not primary or quorum read times out.
-    pub async fn linearizable_read(&self) -> Result<FencingToken, VsrError> {
+    /// Returns [`ReadError`] if not primary or quorum read times out.
+    pub async fn linearizable_read(&self) -> Result<FencingToken, ReadError> {
         self.local_read(true).await
     }
 
@@ -608,31 +612,31 @@ impl<S: StateMachine> VsrRuntime<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if not primary or the lease has expired.
-    pub async fn leased_read(&self) -> Result<FencingToken, VsrError> {
+    /// Returns [`ReadError`] if not primary or the lease has expired.
+    pub async fn leased_read(&self) -> Result<FencingToken, ReadError> {
         self.local_read(false).await
     }
 
-    async fn local_read(&self, linearizable: bool) -> Result<FencingToken, VsrError> {
+    async fn local_read(&self, linearizable: bool) -> Result<FencingToken, ReadError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(InternalVsrMsg::Command(RuntimeCmd::ReadLocal {
                 linearizable,
                 reply: reply_tx,
             }))
-            .map_err(|_| VsrError::Closed)?;
+            .map_err(|_| ReadError::closed())?;
         tokio::time::timeout(self.config.rpc_timeout, reply_rx)
             .await
-            .map_err(|_| VsrError::RpcTimeout)?
-            .map_err(|_| VsrError::Closed)?
+            .map_err(|_| ReadError::timeout())?
+            .map_err(|_| ReadError::closed())?
     }
 
     /// Executes a linearizable or leased read locally or forwards over `/membermesh/vsr/1` to the primary.
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if no primary is reachable or the read fails.
-    pub async fn read_or_forward(&self, linearizable: bool) -> Result<FencingToken, VsrError> {
+    /// Returns [`ReadError`] if no primary is reachable or the read fails.
+    pub async fn read_or_forward(&self, linearizable: bool) -> Result<FencingToken, ReadError> {
         let mut target_hint: Option<PeerId> = None;
 
         for hop in 0..self.config.max_forward_hops.max(1) {
@@ -643,14 +647,14 @@ impl<S: StateMachine> VsrRuntime<S> {
                         linearizable,
                         reply: reply_tx,
                     }))
-                    .map_err(|_| VsrError::Closed)?;
-                match reply_rx.await.map_err(|_| VsrError::Closed)? {
+                    .map_err(|_| ReadError::closed())?;
+                match reply_rx.await.map_err(|_| ReadError::closed())? {
                     ForwardReadReply::Ready(tok) => return Ok(tok),
                     ForwardReadReply::Redirect { primary } => {
                         target_hint = primary.filter(|&p| p != self.local_id);
                     }
                     ForwardReadReply::Failed(msg) => {
-                        return Err(VsrError::InvalidConfiguration(msg));
+                        return Err(ReadError::rejected(msg));
                     }
                 }
             }
@@ -670,84 +674,84 @@ impl<S: StateMachine> VsrRuntime<S> {
                         target_hint = primary.filter(|&p| p != self.local_id);
                     }
                     Ok(ForwardReadReply::Failed(msg)) => {
-                        return Err(VsrError::InvalidConfiguration(msg));
+                        return Err(ReadError::rejected(msg));
                     }
                     Err(_) if hop + 1 < self.config.max_forward_hops.max(1) => {}
-                    Err(err) => return Err(err),
+                    Err(err) => return Err(err.into()),
                 }
             }
 
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        Err(VsrError::RpcTimeout)
+        Err(ReadError::timeout())
     }
 
     /// Proposes a single-step voter committee reconfiguration on the active VSR primary.
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if rejected or timed out.
+    /// Returns [`ReconfigureError`] if rejected or timed out.
     pub async fn propose_reconfiguration(
         &self,
         new_config: ReplicaConfig,
-    ) -> Result<(EpochNumber, ReplicaConfig), VsrError> {
+    ) -> Result<(EpochNumber, ReplicaConfig), ReconfigureError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(InternalVsrMsg::Command(RuntimeCmd::Reconfigure {
                 new_config,
                 reply: reply_tx,
             }))
-            .map_err(|_| VsrError::Closed)?;
+            .map_err(|_| ReconfigureError::closed())?;
         tokio::time::timeout(self.config.rpc_timeout, reply_rx)
             .await
-            .map_err(|_| VsrError::RpcTimeout)?
-            .map_err(|_| VsrError::Closed)?
+            .map_err(|_| ReconfigureError::timeout())?
+            .map_err(|_| ReconfigureError::closed())?
     }
 
     /// Triggers an immediate snapshot compaction through `applied_op`.
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Closed`] if the runtime has stopped.
-    pub async fn compact_now(&self) -> Result<Option<OpNumber>, VsrError> {
+    /// Returns [`CompactError`] if the runtime has stopped.
+    pub async fn compact_now(&self) -> Result<Option<OpNumber>, CompactError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(InternalVsrMsg::Command(RuntimeCmd::Compact {
                 reply: reply_tx,
             }))
-            .map_err(|_| VsrError::Closed)?;
-        reply_rx.await.map_err(|_| VsrError::Closed)?
+            .map_err(|_| CompactError::closed())?;
+        reply_rx.await.map_err(|_| CompactError::closed())?
     }
 
     /// Returns a point-in-time [`VsrStatusSnapshot`] of this replica.
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Closed`] if the runtime has stopped.
-    pub async fn status(&self) -> Result<VsrStatusSnapshot, VsrError> {
+    /// Returns [`RuntimeClosedError`] if the runtime has stopped.
+    pub async fn status(&self) -> Result<VsrStatusSnapshot, RuntimeClosedError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(InternalVsrMsg::Command(RuntimeCmd::Status {
                 reply: reply_tx,
             }))
-            .map_err(|_| VsrError::Closed)?;
-        reply_rx.await.map_err(|_| VsrError::Closed)
+            .map_err(|_| RuntimeClosedError::closed())?;
+        reply_rx.await.map_err(|_| RuntimeClosedError::closed())
     }
 
     /// Returns a serialized snapshot of the local [`StateMachine`].
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Closed`] if the runtime has stopped.
-    pub async fn state_machine_snapshot(&self) -> Result<Vec<u8>, VsrError> {
+    /// Returns [`RuntimeClosedError`] if the runtime has stopped.
+    pub async fn state_machine_snapshot(&self) -> Result<Vec<u8>, RuntimeClosedError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(InternalVsrMsg::Command(RuntimeCmd::SnapshotBytes {
                 reply: reply_tx,
             }))
-            .map_err(|_| VsrError::Closed)?;
-        reply_rx.await.map_err(|_| VsrError::Closed)
+            .map_err(|_| RuntimeClosedError::closed())?;
+        reply_rx.await.map_err(|_| RuntimeClosedError::closed())
     }
 
     /// Subscribes to [`VsrEvent`] notifications emitted by this runtime.
@@ -790,9 +794,9 @@ async fn run_storage_worker<O: Send + 'static>(
                 let started = Instant::now();
                 let res = tokio::task::spawn_blocking(move || {
                     let Ok(mut guard) = storage_ref.lock() else {
-                        return Err("vsr storage mutex poisoned".to_owned());
+                        return Err(StorageError::failed("vsr storage mutex poisoned"));
                     };
-                    guard.persist(&req).map_err(|err| err.to_string())
+                    guard.persist(&req)
                 })
                 .instrument(span)
                 .await;
@@ -801,7 +805,9 @@ async fn run_storage_worker<O: Send + 'static>(
                 let err = match res {
                     Ok(Ok(())) => None,
                     Ok(Err(msg)) => Some(msg),
-                    Err(join_err) => Some(join_err.to_string()),
+                    Err(join_err) => {
+                        Some(StorageError::with_cause("persist task failed", join_err))
+                    }
                 };
                 let _ = actor_tx.send(InternalVsrMsg::PersistDone { id, err });
             }
@@ -811,9 +817,9 @@ async fn run_storage_worker<O: Send + 'static>(
                 let storage_ref = Arc::clone(&storage);
                 let res = tokio::task::spawn_blocking(move || {
                     let Ok(mut guard) = storage_ref.lock() else {
-                        return Err("vsr storage mutex poisoned".to_owned());
+                        return Err(StorageError::failed("vsr storage mutex poisoned"));
                     };
-                    guard.save_snapshot(&snap).map_err(|err| err.to_string())
+                    guard.save_snapshot(&snap)
                 })
                 .instrument(span)
                 .await;
@@ -825,11 +831,14 @@ async fn run_storage_worker<O: Send + 'static>(
                     }
                     Ok(Err(err)) => {
                         debug!("vsr compaction save failed: {err}");
-                        Err(VsrError::Storage(err))
+                        Err(CompactError::from(err))
                     }
                     Err(err) => {
                         debug!("vsr compaction task panicked: {err}");
-                        Err(VsrError::Storage(err.to_string()))
+                        Err(CompactError::from(StorageError::with_cause(
+                            "compaction task failed",
+                            err,
+                        )))
                     }
                 };
                 if let Some(tx) = done {
@@ -856,11 +865,11 @@ struct VsrActorInit<S: StateMachine> {
 
 type PendingProposal<O> = (
     Instant,
-    oneshot::Sender<Result<VsrCommitResult<O>, VsrError>>,
+    oneshot::Sender<Result<VsrCommitResult<O>, ProposeError>>,
 );
 type PendingReconfig = (
     ReplicaConfig,
-    oneshot::Sender<Result<(EpochNumber, ReplicaConfig), VsrError>>,
+    oneshot::Sender<Result<(EpochNumber, ReplicaConfig), ReconfigureError>>,
 );
 
 struct ActorCtx<S: StateMachine> {
@@ -878,7 +887,7 @@ struct ActorCtx<S: StateMachine> {
     started_at: tokio::time::Instant,
     next_wakeup: Option<tokio::time::Instant>,
     pending_proposals: HashMap<(ClientId, RequestId), PendingProposal<S::Output>>,
-    pending_reads: HashMap<u64, oneshot::Sender<Result<FencingToken, VsrError>>>,
+    pending_reads: HashMap<u64, oneshot::Sender<Result<FencingToken, ReadError>>>,
     next_read_seq: u64,
     pending_reconfig: Option<PendingReconfig>,
     missing_since: BTreeMap<PeerId, Instant>,
@@ -887,7 +896,7 @@ struct ActorCtx<S: StateMachine> {
     published_initial_leader: bool,
     active_snapshot_pull: Option<[u8; 32]>,
     /// Set by the first failed WAL write; the replica takes no further part in consensus.
-    storage_failure: Option<String>,
+    storage_failure: Option<StorageError>,
 }
 
 impl<S: StateMachine> ActorCtx<S> {
@@ -949,49 +958,48 @@ impl<S: StateMachine> ActorCtx<S> {
         let view = self.engine.view();
         let primary = self.engine.primary();
         for (_, (_, reply)) in self.pending_proposals.drain() {
-            let _ = reply.send(Err(VsrError::NotPrimary { view, primary }));
+            let _ = reply.send(Err(ProposeError::not_primary(view, primary)));
         }
     }
 
     /// Stops the replica after a failed WAL write and fails everything waiting on it.
     ///
     /// Carrying on would let later writes be acknowledged on top of a gap in the log.
-    fn halt(&mut self, reason: String) {
-        error!("vsr replica halted, WAL write failed: {reason}");
-        let failure = VsrError::Storage(reason.clone());
+    fn halt(&mut self, failure: StorageError) {
+        error!("vsr replica halted, WAL write failed: {failure}");
         for (_, (_, reply)) in self.pending_proposals.drain() {
-            let _ = reply.send(Err(failure.clone()));
+            let _ = reply.send(Err(failure.clone().into()));
         }
         for (_, reply) in self.pending_reads.drain() {
-            let _ = reply.send(Err(failure.clone()));
+            let _ = reply.send(Err(failure.clone().into()));
         }
         if let Some((_, reply)) = self.pending_reconfig.take() {
-            let _ = reply.send(Err(failure));
+            let _ = reply.send(Err(failure.clone().into()));
         }
-        self.storage_failure = Some(reason);
+        self.storage_failure = Some(failure);
     }
 
     /// Answers a command on a halted replica. Status queries are still served.
-    fn refuse(cmd: RuntimeCmd<S::Output>, reason: &str) -> Option<RuntimeCmd<S::Output>> {
-        let failure = VsrError::Storage(reason.to_owned());
+    fn refuse(cmd: RuntimeCmd<S::Output>, failure: &StorageError) -> Option<RuntimeCmd<S::Output>> {
+        let failure = failure.clone();
         match cmd {
             RuntimeCmd::ProposeLocal { reply, .. } => {
-                let _ = reply.send(Err(failure));
+                let _ = reply.send(Err(failure.into()));
             }
             RuntimeCmd::ProposeOrRedirect { reply, .. } => {
                 let _ = reply.send(ForwardProposeReply::Rejected(failure.to_string()));
             }
             RuntimeCmd::ReadLocal { reply, .. } => {
-                let _ = reply.send(Err(failure));
+                let _ = reply.send(Err(failure.into()));
             }
             RuntimeCmd::ReadOrRedirect { reply, .. } => {
                 let _ = reply.send(ForwardReadReply::Failed(failure.to_string()));
             }
             RuntimeCmd::Reconfigure { reply, .. } => {
-                let _ = reply.send(Err(failure));
+                let _ = reply.send(Err(failure.into()));
             }
             RuntimeCmd::Compact { reply } => {
-                let _ = reply.send(Err(failure));
+                let _ = reply.send(Err(failure.into()));
             }
             cmd @ (RuntimeCmd::Status { .. } | RuntimeCmd::SnapshotBytes { .. }) => {
                 return Some(cmd);
@@ -1122,7 +1130,7 @@ impl<S: StateMachine> ActorCtx<S> {
 
     fn handle_command(&mut self, cmd: RuntimeCmd<S::Output>) {
         let cmd = match self.storage_failure {
-            Some(ref reason) => match Self::refuse(cmd, reason) {
+            Some(ref failure) => match Self::refuse(cmd, failure) {
                 Some(cmd) => cmd,
                 None => return,
             },
@@ -1169,9 +1177,9 @@ impl<S: StateMachine> ActorCtx<S> {
                             op: res.op,
                             token: res.token,
                         },
-                        Ok(Err(VsrError::NotPrimary { primary, .. })) => {
-                            ForwardProposeReply::Redirect { primary }
-                        }
+                        Ok(Err(err)) if err.is_not_primary() => ForwardProposeReply::Redirect {
+                            primary: err.primary(),
+                        },
                         Ok(Err(err)) => ForwardProposeReply::Rejected(err.to_string()),
                         Err(_) => ForwardProposeReply::Rejected("vsr actor closed".to_owned()),
                     };
@@ -1215,9 +1223,9 @@ impl<S: StateMachine> ActorCtx<S> {
                 tokio::spawn(async move {
                     let mapped = match rx.await {
                         Ok(Ok(tok)) => ForwardReadReply::Ready(tok),
-                        Ok(Err(VsrError::NotPrimary { primary, .. })) => {
-                            ForwardReadReply::Redirect { primary }
-                        }
+                        Ok(Err(err)) if err.is_not_primary() => ForwardReadReply::Redirect {
+                            primary: err.primary(),
+                        },
                         Ok(Err(err)) => ForwardReadReply::Failed(err.to_string()),
                         Err(_) => ForwardReadReply::Failed("vsr actor closed".to_owned()),
                     };
@@ -1226,7 +1234,7 @@ impl<S: StateMachine> ActorCtx<S> {
             }
             RuntimeCmd::Reconfigure { new_config, reply } => {
                 if self.pending_reconfig.is_some() {
-                    let _ = reply.send(Err(VsrError::ReconfigurationInProgress));
+                    let _ = reply.send(Err(ReconfigureError::in_progress()));
                     return;
                 }
                 self.pending_reconfig = Some((new_config.clone(), reply));
@@ -1242,7 +1250,7 @@ impl<S: StateMachine> ActorCtx<S> {
                         snap: Box::new(snap),
                         done: Some(reply),
                     }) {
-                        let _ = reply.send(Err(VsrError::Closed));
+                        let _ = reply.send(Err(CompactError::closed()));
                     }
                 } else {
                     let _ = reply.send(Ok(None));
@@ -1372,7 +1380,7 @@ impl<S: StateMachine> ActorCtx<S> {
         let group_id = self.config.group_id;
         let actor_tx = self.actor_tx.clone();
         tokio::spawn(async move {
-            let mut last_err: Option<VsrError> = None;
+            let mut last_err: Option<TransportError> = None;
             let mut completed = false;
             for _attempt in 0..3_u8 {
                 match transport
@@ -1389,10 +1397,10 @@ impl<S: StateMachine> ActorCtx<S> {
                 }
             }
             let result = if completed {
-                assembler.finish()
+                assembler.finish().map_err(TransportError::from)
             } else {
                 Err(last_err.unwrap_or_else(|| {
-                    VsrError::Transport("snapshot stream failed without details".to_owned())
+                    TransportError::unreachable_peer("snapshot stream failed without details")
                 }))
             };
             let _ = actor_tx.send(InternalVsrMsg::SnapshotDownloaded { descriptor, result });
@@ -1456,7 +1464,7 @@ async fn run_vsr_actor<S: StateMachine>(mut init: VsrActorInit<S>) {
                     }
                     InternalVsrMsg::PersistDone { id, err } => {
                         if let Some(msg) = err {
-                            ctx.halt(format!("persist {}: {msg}", id.0));
+                            ctx.halt(msg);
                         } else {
                             ctx.drive(VsrInput::Persisted { id });
                         }

@@ -1,3 +1,4 @@
+use crate::StorageError;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -7,7 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{EpochNumber, LogEntry, OpNumber, PersistRequest, ReplicaConfig, ViewNumber, VsrError};
+use crate::{EpochNumber, LogEntry, OpNumber, PersistRequest, ReplicaConfig, ViewNumber};
 
 const WAL_MAGIC: [u8; 4] = *b"MVW1";
 const SNAP_MAGIC: [u8; 4] = *b"MVS1";
@@ -17,7 +18,7 @@ const MAX_WAL_RECORD_BYTES: usize = 128 * 1024 * 1024;
 /// Behavior when encountering an incomplete trailing WAL frame during [`FileWalStorage::open`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum WalLoadMode {
-    /// Reject any truncated trailing frame or checksum mismatch as [`VsrError::CorruptStorage`].
+    /// Reject any truncated trailing frame or checksum mismatch as [`StorageError`].
     Strict,
     /// Safely truncate an incomplete trailing EOF write while rejecting mid-file corruption or bad checksums.
     #[default]
@@ -70,22 +71,22 @@ pub trait VsrStorage: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Storage`] or [`VsrError::CorruptStorage`] on I/O or integrity failure.
-    fn load(&self) -> Result<Option<PersistedState>, VsrError>;
+    /// Returns [`StorageError`] or [`StorageError`] on I/O or integrity failure.
+    fn load(&self) -> Result<Option<PersistedState>, StorageError>;
 
     /// Durably appends the metadata and log delta described by `req`.
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Storage`] on I/O or serialization failure.
-    fn persist(&mut self, req: &PersistRequest) -> Result<(), VsrError>;
+    /// Returns [`StorageError`] on I/O or serialization failure.
+    fn persist(&mut self, req: &PersistRequest) -> Result<(), StorageError>;
 
     /// Atomically persists a snapshot and compacts WAL entries at or below `snap.snapshot_op`.
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Storage`] on I/O or serialization failure.
-    fn save_snapshot(&mut self, snap: &SnapshotRecord) -> Result<(), VsrError>;
+    /// Returns [`StorageError`] on I/O or serialization failure.
+    fn save_snapshot(&mut self, snap: &SnapshotRecord) -> Result<(), StorageError>;
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -142,18 +143,18 @@ impl MemoryStorage {
 }
 
 impl VsrStorage for MemoryStorage {
-    fn load(&self) -> Result<Option<PersistedState>, VsrError> {
+    fn load(&self) -> Result<Option<PersistedState>, StorageError> {
         Ok(self.state.clone())
     }
 
-    fn persist(&mut self, req: &PersistRequest) -> Result<(), VsrError> {
+    fn persist(&mut self, req: &PersistRequest) -> Result<(), StorageError> {
         let rec = WalRecord::from(req);
         let next = apply_wal_record(self.state.take(), &rec);
         self.state = Some(next);
         Ok(())
     }
 
-    fn save_snapshot(&mut self, snap: &SnapshotRecord) -> Result<(), VsrError> {
+    fn save_snapshot(&mut self, snap: &SnapshotRecord) -> Result<(), StorageError> {
         self.snapshot = Some(snap.clone());
         let mut entries: Vec<LogEntry> = self
             .state
@@ -223,11 +224,11 @@ impl FileWalStorage {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Storage`] on OS I/O errors or [`VsrError::CorruptStorage`] if any
+    /// Returns [`StorageError`] on OS I/O errors or [`StorageError`] if any
     /// snapshot or WAL record fails checksum/magic verification (or has a torn tail in [`WalLoadMode::Strict`]).
-    pub fn open(dir: impl AsRef<Path>, mode: WalLoadMode) -> Result<Self, VsrError> {
+    pub fn open(dir: impl AsRef<Path>, mode: WalLoadMode) -> Result<Self, StorageError> {
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir).map_err(|err| VsrError::Storage(err.to_string()))?;
+        fs::create_dir_all(&dir).map_err(StorageError::from)?;
 
         let snapshot_path = dir.join("snapshot.bin");
         let wal_path = dir.join("wal.log");
@@ -284,11 +285,11 @@ impl FileWalStorage {
 }
 
 impl VsrStorage for FileWalStorage {
-    fn load(&self) -> Result<Option<PersistedState>, VsrError> {
+    fn load(&self) -> Result<Option<PersistedState>, StorageError> {
         Ok(self.state.clone())
     }
 
-    fn persist(&mut self, req: &PersistRequest) -> Result<(), VsrError> {
+    fn persist(&mut self, req: &PersistRequest) -> Result<(), StorageError> {
         let rec = WalRecord::from(req);
         if let (Some(snap_op), Some(snap_bytes)) = (req.snapshot_op, req.snapshot.as_ref()) {
             let snap = SnapshotRecord {
@@ -303,8 +304,7 @@ impl VsrStorage for FileWalStorage {
             let snap_frame = encode_framed_record(SNAP_MAGIC, &snap)?;
             let snap_tmp = self.dir.join("snapshot.bin.tmp");
             write_all_synced(&snap_tmp, &snap_frame)?;
-            fs::rename(&snap_tmp, &self.snapshot_path)
-                .map_err(|err| VsrError::Storage(err.to_string()))?;
+            fs::rename(&snap_tmp, &self.snapshot_path).map_err(StorageError::from)?;
             sync_dir(&self.dir)?;
 
             let next = apply_wal_record(self.state.take(), &rec);
@@ -326,8 +326,7 @@ impl VsrStorage for FileWalStorage {
                 let wal_frame = encode_framed_record(WAL_MAGIC, &tail_rec)?;
                 write_all_synced(&wal_tmp, &wal_frame)?;
             }
-            fs::rename(&wal_tmp, &self.wal_path)
-                .map_err(|err| VsrError::Storage(err.to_string()))?;
+            fs::rename(&wal_tmp, &self.wal_path).map_err(StorageError::from)?;
             sync_dir(&self.dir)?;
 
             self.state = Some(next);
@@ -339,23 +338,20 @@ impl VsrStorage for FileWalStorage {
             .create(true)
             .append(true)
             .open(&self.wal_path)
-            .map_err(|err| VsrError::Storage(err.to_string()))?;
-        file.write_all(&frame)
-            .map_err(|err| VsrError::Storage(err.to_string()))?;
-        file.sync_data()
-            .map_err(|err| VsrError::Storage(err.to_string()))?;
+            .map_err(StorageError::from)?;
+        file.write_all(&frame).map_err(StorageError::from)?;
+        file.sync_data().map_err(StorageError::from)?;
 
         let next = apply_wal_record(self.state.take(), &rec);
         self.state = Some(next);
         Ok(())
     }
 
-    fn save_snapshot(&mut self, snap: &SnapshotRecord) -> Result<(), VsrError> {
+    fn save_snapshot(&mut self, snap: &SnapshotRecord) -> Result<(), StorageError> {
         let snap_frame = encode_framed_record(SNAP_MAGIC, snap)?;
         let snap_tmp = self.dir.join("snapshot.bin.tmp");
         write_all_synced(&snap_tmp, &snap_frame)?;
-        fs::rename(&snap_tmp, &self.snapshot_path)
-            .map_err(|err| VsrError::Storage(err.to_string()))?;
+        fs::rename(&snap_tmp, &self.snapshot_path).map_err(StorageError::from)?;
         sync_dir(&self.dir)?;
 
         let tail_entries: Vec<LogEntry> = self
@@ -396,7 +392,7 @@ impl VsrStorage for FileWalStorage {
             let wal_frame = encode_framed_record(WAL_MAGIC, &rec)?;
             write_all_synced(&wal_tmp, &wal_frame)?;
         }
-        fs::rename(&wal_tmp, &self.wal_path).map_err(|err| VsrError::Storage(err.to_string()))?;
+        fs::rename(&wal_tmp, &self.wal_path).map_err(StorageError::from)?;
         sync_dir(&self.dir)?;
 
         let mut entries = tail_entries;
@@ -511,12 +507,13 @@ fn apply_wal_record(prev: Option<PersistedState>, rec: &WalRecord) -> PersistedS
     }
 }
 
-fn encode_framed_record<T: Serialize>(magic: [u8; 4], value: &T) -> Result<Vec<u8>, VsrError> {
-    let payload = postcard::to_allocvec(value).map_err(|err| VsrError::Encode(err.to_string()))?;
+fn encode_framed_record<T: Serialize>(magic: [u8; 4], value: &T) -> Result<Vec<u8>, StorageError> {
+    let payload = postcard::to_allocvec(value)
+        .map_err(|err| StorageError::with_cause("failed to encode record", err))?;
     let payload_len = u32::try_from(payload.len())
-        .map_err(|_| VsrError::Storage("WAL record payload exceeds u32".to_owned()))?;
+        .map_err(|_| StorageError::failed("WAL record payload exceeds u32".to_owned()))?;
     if payload.len() > MAX_WAL_RECORD_BYTES {
-        return Err(VsrError::Storage(format!(
+        return Err(StorageError::failed(format!(
             "WAL record size {} exceeds maximum {MAX_WAL_RECORD_BYTES}",
             payload.len()
         )));
@@ -530,25 +527,21 @@ fn encode_framed_record<T: Serialize>(magic: [u8; 4], value: &T) -> Result<Vec<u
     Ok(frame)
 }
 
-fn write_all_synced(path: &Path, bytes: &[u8]) -> Result<(), VsrError> {
+fn write_all_synced(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(path)
-        .map_err(|err| VsrError::Storage(err.to_string()))?;
-    file.write_all(bytes)
-        .map_err(|err| VsrError::Storage(err.to_string()))?;
-    file.sync_all()
-        .map_err(|err| VsrError::Storage(err.to_string()))?;
+        .map_err(StorageError::from)?;
+    file.write_all(bytes).map_err(StorageError::from)?;
+    file.sync_all().map_err(StorageError::from)?;
     Ok(())
 }
 
-fn sync_dir(dir: &Path) -> Result<(), VsrError> {
-    let handle = File::open(dir).map_err(|err| VsrError::Storage(err.to_string()))?;
-    handle
-        .sync_all()
-        .map_err(|err| VsrError::Storage(err.to_string()))?;
+fn sync_dir(dir: &Path) -> Result<(), StorageError> {
+    let handle = File::open(dir).map_err(StorageError::from)?;
+    handle.sync_all().map_err(StorageError::from)?;
     Ok(())
 }
 
@@ -561,10 +554,10 @@ fn decode_framed_record<T: for<'de> Deserialize<'de>>(
     bytes: &[u8],
     offset: usize,
     expected_magic: [u8; 4],
-) -> Result<DecodeFrameResult<T>, VsrError> {
+) -> Result<DecodeFrameResult<T>, StorageError> {
     let slice = bytes
         .get(offset..)
-        .ok_or_else(|| VsrError::CorruptStorage("offset out of bounds".to_owned()))?;
+        .ok_or_else(|| StorageError::corrupt("offset out of bounds".to_owned()))?;
 
     let Some(header) = slice.get(..RECORD_HEADER_LEN) else {
         return Ok(DecodeFrameResult::TruncatedTail);
@@ -572,27 +565,27 @@ fn decode_framed_record<T: for<'de> Deserialize<'de>>(
     let magic_bytes: [u8; 4] = header
         .get(..4)
         .and_then(|s| s.try_into().ok())
-        .ok_or_else(|| VsrError::CorruptStorage("invalid header magic slice".to_owned()))?;
+        .ok_or_else(|| StorageError::corrupt("invalid header magic slice".to_owned()))?;
     if magic_bytes != expected_magic {
-        return Err(VsrError::CorruptStorage(format!(
+        return Err(StorageError::corrupt(format!(
             "unexpected record magic {magic_bytes:?}"
         )));
     }
     let len_bytes: [u8; 4] = header
         .get(4..8)
         .and_then(|s| s.try_into().ok())
-        .ok_or_else(|| VsrError::CorruptStorage("invalid header length slice".to_owned()))?;
+        .ok_or_else(|| StorageError::corrupt("invalid header length slice".to_owned()))?;
     let payload_len = usize::try_from(u32::from_le_bytes(len_bytes))
-        .map_err(|_| VsrError::CorruptStorage("record length exceeds usize".to_owned()))?;
+        .map_err(|_| StorageError::corrupt("record length exceeds usize".to_owned()))?;
     if payload_len > MAX_WAL_RECORD_BYTES {
-        return Err(VsrError::CorruptStorage(format!(
+        return Err(StorageError::corrupt(format!(
             "record length {payload_len} exceeds limit"
         )));
     }
     let expected_hash: [u8; 32] = header
         .get(8..40)
         .and_then(|s| s.try_into().ok())
-        .ok_or_else(|| VsrError::CorruptStorage("invalid header hash slice".to_owned()))?;
+        .ok_or_else(|| StorageError::corrupt("invalid header hash slice".to_owned()))?;
 
     let total_len = RECORD_HEADER_LEN + payload_len;
     let Some(payload) = slice.get(RECORD_HEADER_LEN..total_len) else {
@@ -601,24 +594,24 @@ fn decode_framed_record<T: for<'de> Deserialize<'de>>(
 
     let actual_hash = blake3::hash(payload);
     if actual_hash.as_bytes() != &expected_hash {
-        return Err(VsrError::CorruptStorage(
+        return Err(StorageError::corrupt(
             "BLAKE3 checksum mismatch in durable storage record".to_owned(),
         ));
     }
     let decoded: T = postcard::from_bytes(payload)
-        .map_err(|err| VsrError::CorruptStorage(format!("postcard decode failed: {err}")))?;
+        .map_err(|err| StorageError::corrupt(format!("postcard decode failed: {err}")))?;
     Ok(DecodeFrameResult::Ok(decoded, total_len))
 }
 
-fn read_snapshot_file(path: &Path) -> Result<SnapshotRecord, VsrError> {
-    let bytes = fs::read(path).map_err(|err| VsrError::Storage(err.to_string()))?;
+fn read_snapshot_file(path: &Path) -> Result<SnapshotRecord, StorageError> {
+    let bytes = fs::read(path).map_err(StorageError::from)?;
     match decode_framed_record(&bytes, 0, SNAP_MAGIC)? {
-        DecodeFrameResult::TruncatedTail => Err(VsrError::CorruptStorage(
-            "snapshot file truncated".to_owned(),
-        )),
+        DecodeFrameResult::TruncatedTail => {
+            Err(StorageError::corrupt("snapshot file truncated".to_owned()))
+        }
         DecodeFrameResult::Ok(snap, consumed) => {
             if consumed != bytes.len() {
-                return Err(VsrError::CorruptStorage(
+                return Err(StorageError::corrupt(
                     "trailing garbage in snapshot file".to_owned(),
                 ));
             }
@@ -627,8 +620,8 @@ fn read_snapshot_file(path: &Path) -> Result<SnapshotRecord, VsrError> {
     }
 }
 
-fn read_wal_file(path: &Path, mode: WalLoadMode) -> Result<Vec<WalRecord>, VsrError> {
-    let bytes = fs::read(path).map_err(|err| VsrError::Storage(err.to_string()))?;
+fn read_wal_file(path: &Path, mode: WalLoadMode) -> Result<Vec<WalRecord>, StorageError> {
+    let bytes = fs::read(path).map_err(StorageError::from)?;
     let mut records = Vec::new();
     let mut offset = 0usize;
 
@@ -640,7 +633,7 @@ fn read_wal_file(path: &Path, mode: WalLoadMode) -> Result<Vec<WalRecord>, VsrEr
             }
             DecodeFrameResult::TruncatedTail => match mode {
                 WalLoadMode::Strict => {
-                    return Err(VsrError::CorruptStorage(format!(
+                    return Err(StorageError::corrupt(format!(
                         "truncated trailing WAL record at byte offset {offset}"
                     )));
                 }
@@ -648,14 +641,13 @@ fn read_wal_file(path: &Path, mode: WalLoadMode) -> Result<Vec<WalRecord>, VsrEr
                     let file = OpenOptions::new()
                         .write(true)
                         .open(path)
-                        .map_err(|err| VsrError::Storage(err.to_string()))?;
+                        .map_err(StorageError::from)?;
                     file.set_len(
                         u64::try_from(offset)
-                            .map_err(|_| VsrError::Storage("offset exceeds u64".to_owned()))?,
+                            .map_err(|_| StorageError::failed("offset exceeds u64".to_owned()))?,
                     )
-                    .map_err(|err| VsrError::Storage(err.to_string()))?;
-                    file.sync_all()
-                        .map_err(|err| VsrError::Storage(err.to_string()))?;
+                    .map_err(StorageError::from)?;
+                    file.sync_all().map_err(StorageError::from)?;
                     break;
                 }
             },
@@ -775,7 +767,7 @@ mod tests {
 
         assert!(matches!(
             FileWalStorage::open(&dir.0, WalLoadMode::Strict),
-            Err(VsrError::CorruptStorage(_))
+            Err(ref err) if err.is_corrupt()
         ));
 
         let recovered =
@@ -793,7 +785,7 @@ mod tests {
 
         assert!(matches!(
             FileWalStorage::open(&dir.0, WalLoadMode::RecoverTornTail),
-            Err(VsrError::CorruptStorage(_))
+            Err(ref err) if err.is_corrupt()
         ));
     }
 

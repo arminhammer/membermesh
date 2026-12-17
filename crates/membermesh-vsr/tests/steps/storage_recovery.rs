@@ -21,8 +21,8 @@ use membermesh_testkit::cluster::LocalIrohCluster;
 use membermesh_vsr::{
     ClientId, Ed25519Signer, FileWalStorage, GroupId, LeaderOnlyStateMachine, LogEntry,
     LogOperation, MemoryStorage, OpNumber, PersistId, PersistRequest, PersistedState,
-    ReplicaConfig, ReplicaStatus, RequestId, SnapshotRecord, ViewNumber, VsrConfig, VsrEngine,
-    VsrError, VsrRuntime, VsrRuntimeConfig, VsrStorage, WalLoadMode,
+    ReplicaConfig, ReplicaStatus, RequestId, SnapshotRecord, StorageError, ViewNumber, VsrConfig,
+    VsrEngine, VsrRuntime, VsrRuntimeConfig, VsrStorage, WalLoadMode,
 };
 
 use super::{VsrWorld, submit_csv};
@@ -190,7 +190,8 @@ fn assert_strict_rejects_torn_tail(world: &mut VsrWorld) {
     let dir = world.wal_dir.as_ref().expect("wal_dir");
     let res = FileWalStorage::open(&dir.path, WalLoadMode::Strict);
     assert!(
-        matches!(res, Err(VsrError::CorruptStorage(_))),
+        res.as_ref()
+            .is_err_and(membermesh_vsr::StorageError::is_corrupt),
         "expected CorruptStorage from Strict open, got {res:?}"
     );
 }
@@ -227,7 +228,8 @@ fn assert_recover_rejects_bitflip(world: &mut VsrWorld) {
     let dir = world.wal_dir.as_ref().expect("wal_dir");
     let res = FileWalStorage::open(&dir.path, WalLoadMode::RecoverTornTail);
     assert!(
-        matches!(res, Err(VsrError::CorruptStorage(_))),
+        res.as_ref()
+            .is_err_and(membermesh_vsr::StorageError::is_corrupt),
         "expected CorruptStorage on bitflip, got {res:?}"
     );
 }
@@ -328,18 +330,18 @@ struct FaultyStorage {
 }
 
 impl VsrStorage for FaultyStorage {
-    fn load(&self) -> Result<Option<PersistedState>, VsrError> {
+    fn load(&self) -> Result<Option<PersistedState>, StorageError> {
         self.inner.load()
     }
 
-    fn persist(&mut self, req: &PersistRequest) -> Result<(), VsrError> {
+    fn persist(&mut self, req: &PersistRequest) -> Result<(), StorageError> {
         if self.fail.load(Ordering::SeqCst) {
-            return Err(VsrError::Storage("disk full".to_owned()));
+            return Err(StorageError::failed("disk full"));
         }
         self.inner.persist(req)
     }
 
-    fn save_snapshot(&mut self, snap: &SnapshotRecord) -> Result<(), VsrError> {
+    fn save_snapshot(&mut self, snap: &SnapshotRecord) -> Result<(), StorageError> {
         self.inner.save_snapshot(snap)
     }
 }
@@ -400,7 +402,7 @@ async fn when_wal_fails(world: &mut VsrWorld, payload: String) {
 #[then("the proposal fails with a storage error instead of timing out")]
 fn then_storage_error(world: &mut VsrWorld) {
     let err = world.proposal_errors.last().expect("an error");
-    assert!(matches!(err, VsrError::Storage(_)), "got {err:?}");
+    assert!(err.is_storage(), "got {err:?}");
 }
 
 #[then("a later proposal is also refused with a storage error")]
