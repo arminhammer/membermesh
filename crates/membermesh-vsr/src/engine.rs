@@ -2727,8 +2727,10 @@ impl<S: StateMachine> VsrEngine<S> {
             }
         }
         let mut events = Vec::new();
+        let prev_commit = self.commit_op;
         let epoch_changed = self.commit_up_to(commit_op.min(self.op_number), &mut events);
-        if restored_snap || !appended.is_empty() || epoch_changed {
+        // A commit must reach disk even when nothing was appended; its events ride on the write.
+        if restored_snap || !appended.is_empty() || self.commit_op > prev_commit {
             let persist_snap = restored_snap.then(|| self.snapshot_bytes.to_vec());
             let persist_snap_op = restored_snap.then_some(self.snapshot_op);
             self.schedule_persist(
@@ -3759,6 +3761,93 @@ mod tests {
             actions
                 .iter()
                 .any(|a| matches!(a, VsrAction::LinearizableReadReady { read_id: 7, .. })),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn a_state_transfer_that_only_advances_the_commit_is_persisted() {
+        let (signers, cfg) = make_replicas();
+        let group = GroupId::from_label(b"unit-group");
+        let verifier = Ed25519Verifier;
+        let [mut primary, mut backup] = [&signers[0], &signers[1]].map(|signer| {
+            VsrEngine::new(
+                group,
+                signer.peer_id(),
+                cfg.clone(),
+                VsrConfig::lan(),
+                LeaderOnlyStateMachine,
+                SimInstant(0),
+            )
+            .expect("init")
+        });
+        let proposed = primary.handle_input(
+            SimInstant(1),
+            VsrInput::Propose {
+                client_id: ClientId(1),
+                request_id: RequestId(1),
+                payload: b"a".to_vec(),
+            },
+            &signers[0],
+            &verifier,
+        );
+        let persist = proposed.iter().find_map(|a| {
+            let VsrAction::Persist(req) = a else {
+                return None;
+            };
+            Some(req.id)
+        });
+        let sent = primary.handle_input(
+            SimInstant(2),
+            VsrInput::Persisted {
+                id: persist.expect("primary persists"),
+            },
+            &signers[0],
+            &verifier,
+        );
+        let prepare = sent
+            .iter()
+            .find_map(|a| {
+                let VsrAction::Send { to, envelope } = a else {
+                    return None;
+                };
+                (*to == signers[1].peer_id()).then(|| envelope.clone())
+            })
+            .expect("prepare for the backup");
+        backup.handle_input(
+            SimInstant(3),
+            VsrInput::Envelope(prepare),
+            &signers[1],
+            &verifier,
+        );
+        assert_eq!(backup.commit_op(), OpNumber(0));
+
+        let new_state = SignedVsrEnvelope::sign(
+            group,
+            VsrMessage::NewState(Box::new(NewStateMsg {
+                epoch: EpochNumber(0),
+                view: ViewNumber(0),
+                commit_op: OpNumber(1),
+                snapshot_op: OpNumber(0),
+                snapshot: None,
+                snapshot_descriptor: None,
+                entries: Vec::new(),
+            })),
+            &signers[0],
+        )
+        .expect("sign");
+        let actions = backup.handle_input(
+            SimInstant(4),
+            VsrInput::envelope(new_state),
+            &signers[1],
+            &verifier,
+        );
+
+        assert_eq!(backup.commit_op(), OpNumber(1));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, VsrAction::Persist(req) if req.commit_op == OpNumber(1))),
             "{actions:?}"
         );
     }
