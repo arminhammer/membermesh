@@ -477,20 +477,7 @@ impl VsrTransportClient {
             )
             .await
             .map_err(|err| TransportError::timeout().because(err))??;
-            let header: StreamSnapshotHeader =
-                postcard::from_bytes(&header_bytes).map_err(WireError::decode)?;
-            let server_desc = match header {
-                StreamSnapshotHeader::Ready(d) => d,
-                StreamSnapshotHeader::NotFound(reason) => {
-                    return Err(TransportError::not_found(reason));
-                }
-            };
-            if server_desc != desc {
-                return Err(SnapshotError::corrupt(
-                    "peer returned mismatched snapshot descriptor".to_owned(),
-                )
-                .into());
-            }
+            check_stream_header(&header_bytes, &desc)?;
 
             for _ in start_chunk..total_chunks {
                 let chunk_bytes = tokio::time::timeout(
@@ -630,6 +617,24 @@ async fn write_bounded_frame(send: &mut SendStream, payload: &[u8]) -> Result<()
     send.write_all(payload)
         .await
         .map_err(TransportError::connection)?;
+    Ok(())
+}
+
+/// Accepts a stream only if the peer holds exactly the snapshot that was asked for.
+fn check_stream_header(bytes: &[u8], desc: &SnapshotDescriptor) -> Result<(), TransportError> {
+    let header: StreamSnapshotHeader = postcard::from_bytes(bytes).map_err(WireError::decode)?;
+    let server_desc = match header {
+        StreamSnapshotHeader::Ready(d) => d,
+        StreamSnapshotHeader::NotFound(reason) => {
+            return Err(TransportError::not_found(reason));
+        }
+    };
+    if server_desc != *desc {
+        return Err(SnapshotError::corrupt(
+            "peer returned mismatched snapshot descriptor".to_owned(),
+        )
+        .into());
+    }
     Ok(())
 }
 

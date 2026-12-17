@@ -49,6 +49,73 @@ impl Drop for TempClusterDir {
     }
 }
 
+async fn run_demo(primary: &VsrKvStore, backup: &VsrKvStore) -> Result<(), Box<dyn Error>> {
+    println!("=== 3-node VSR + redb MVCC KV cluster started ===");
+
+    let (tok1, resp1) = primary
+        .put(b"service/db".to_vec(), b"10.0.0.1:5432".to_vec())
+        .await?;
+    println!("1. Put service/db (rev 1) -> token={tok1:?}, resp={resp1:?}");
+
+    let (tok2, _) = primary
+        .put(b"service/db".to_vec(), b"10.0.0.2:5432".to_vec())
+        .await?;
+    println!("2. Overwrite service/db (rev 2) -> token={tok2:?}");
+
+    let (cas_tok, cas_resp) = primary
+        .compare_and_swap(
+            b"lock/leader".to_vec(),
+            CasCondition::MustNotExist,
+            Some(b"worker-alpha".to_vec()),
+        )
+        .await?;
+    println!("3. CAS MustNotExist lock/leader -> token={cas_tok:?}, resp={cas_resp:?}");
+
+    let (_, cas_entry) = primary.get_linearizable(b"lock/leader").await?;
+    let lock_rev = cas_entry.ok_or("lock/leader missing")?.mod_revision;
+    let (_, cas_update_resp) = primary
+        .compare_and_swap(
+            b"lock/leader".to_vec(),
+            CasCondition::ModRevision(lock_rev),
+            Some(b"worker-beta".to_vec()),
+        )
+        .await?;
+    println!("   CAS ModRevision({lock_rev}) -> resp={cas_update_resp:?}");
+
+    let (batch_tok, batch_resp) = primary
+        .batch(vec![
+            KvMutation::Put {
+                key: b"config/a".to_vec(),
+                value: b"alpha".to_vec(),
+            },
+            KvMutation::Put {
+                key: b"config/b".to_vec(),
+                value: b"beta".to_vec(),
+            },
+        ])
+        .await?;
+    println!("4. Batch put config/a + config/b -> token={batch_tok:?}, resp={batch_resp:?}");
+
+    let fwd_tok = backup
+        .put_or_forward(b"forwarded/key".to_vec(), b"from-backup".to_vec())
+        .await?;
+    println!("5. Backup-forwarded put from r1 -> token={fwd_tok:?}");
+
+    let (_, current_db) = primary.get_linearizable(b"service/db").await?;
+    let (_, rev1_db) = primary.get_at_linearizable(b"service/db", 1).await?;
+    let (_, prefix_entries) = primary.scan_prefix_linearizable(b"config/").await?;
+    println!(
+        "6. Linearizable reads: latest={:?}, rev1={:?}, config/ count={}",
+        current_db.map(|e| String::from_utf8_lossy(&e.value).into_owned()),
+        rev1_db.map(|e| String::from_utf8_lossy(&e.value).into_owned()),
+        prefix_entries.len(),
+    );
+
+    let (compact_tok, compact_resp) = primary.compact_revisions(2).await?;
+    println!("7. Compact MVCC history up to rev 2 -> token={compact_tok:?}, resp={compact_resp:?}");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let temp_dir = TempClusterDir::create()?;
@@ -116,69 +183,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .clone();
     let backup = stores.get(1).ok_or("missing backup store handle")?.clone();
 
-    println!("=== 3-node VSR + redb MVCC KV cluster started ===");
-
-    let (tok1, resp1) = primary
-        .put(b"service/db".to_vec(), b"10.0.0.1:5432".to_vec())
-        .await?;
-    println!("1. Put service/db (rev 1) -> token={tok1:?}, resp={resp1:?}");
-
-    let (tok2, _) = primary
-        .put(b"service/db".to_vec(), b"10.0.0.2:5432".to_vec())
-        .await?;
-    println!("2. Overwrite service/db (rev 2) -> token={tok2:?}");
-
-    let (cas_tok, cas_resp) = primary
-        .compare_and_swap(
-            b"lock/leader".to_vec(),
-            CasCondition::MustNotExist,
-            Some(b"worker-alpha".to_vec()),
-        )
-        .await?;
-    println!("3. CAS MustNotExist lock/leader -> token={cas_tok:?}, resp={cas_resp:?}");
-
-    let (_, cas_entry) = primary.get_linearizable(b"lock/leader").await?;
-    let lock_rev = cas_entry.ok_or("lock/leader missing")?.mod_revision;
-    let (_, cas_update_resp) = primary
-        .compare_and_swap(
-            b"lock/leader".to_vec(),
-            CasCondition::ModRevision(lock_rev),
-            Some(b"worker-beta".to_vec()),
-        )
-        .await?;
-    println!("   CAS ModRevision({lock_rev}) -> resp={cas_update_resp:?}");
-
-    let (batch_tok, batch_resp) = primary
-        .batch(vec![
-            KvMutation::Put {
-                key: b"config/a".to_vec(),
-                value: b"alpha".to_vec(),
-            },
-            KvMutation::Put {
-                key: b"config/b".to_vec(),
-                value: b"beta".to_vec(),
-            },
-        ])
-        .await?;
-    println!("4. Batch put config/a + config/b -> token={batch_tok:?}, resp={batch_resp:?}");
-
-    let fwd_tok = backup
-        .put_or_forward(b"forwarded/key".to_vec(), b"from-backup".to_vec())
-        .await?;
-    println!("5. Backup-forwarded put from r1 -> token={fwd_tok:?}");
-
-    let (_, current_db) = primary.get_linearizable(b"service/db").await?;
-    let (_, rev1_db) = primary.get_at_linearizable(b"service/db", 1).await?;
-    let (_, prefix_entries) = primary.scan_prefix_linearizable(b"config/").await?;
-    println!(
-        "6. Linearizable reads: latest={:?}, rev1={:?}, config/ count={}",
-        current_db.map(|e| String::from_utf8_lossy(&e.value).into_owned()),
-        rev1_db.map(|e| String::from_utf8_lossy(&e.value).into_owned()),
-        prefix_entries.len(),
-    );
-
-    let (compact_tok, compact_resp) = primary.compact_revisions(2).await?;
-    println!("7. Compact MVCC history up to rev 2 -> token={compact_tok:?}, resp={compact_resp:?}");
+    run_demo(&primary, &backup).await?;
 
     drop(primary);
     drop(backup);

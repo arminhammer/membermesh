@@ -397,23 +397,8 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
         actions
     }
 
-    fn handle_tick(&mut self, now: SimInstant, actions: &mut Vec<EngineAction>) {
-        // Detect local CPU/event-loop starvation when a tick arrives significantly late.
-        let stall_threshold = self
-            .next_probe_at
-            .saturating_add_ms(self.lha.scale_ms(self.config.probe_timeout_ms));
-        if now > stall_threshold {
-            self.lha.increment();
-            self.next_probe_at =
-                now.saturating_add_ms(self.lha.scale_ms(self.config.probe_interval_ms));
-            // Extend active suspicions proportionally to avoid false evictions right after stall.
-            for susp in self.suspicions.values_mut() {
-                let extra_ms = self.config.probe_interval_ms.saturating_mul(2);
-                susp.deadline = susp.deadline.max(now.saturating_add_ms(extra_ms));
-            }
-        }
-
-        // 1. Expire indirect relay probes and reply Nack to requesters.
+    /// Gives up on relay probes past their deadline and tells each requester.
+    fn expire_relays(&mut self, now: SimInstant, actions: &mut Vec<EngineAction>) {
         let expired_relays: Vec<u64> = self
             .pending_indirect
             .iter()
@@ -430,8 +415,10 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
                 });
             }
         }
+    }
 
-        // 2. Progress pending outbound probe.
+    /// Escalates the outbound probe to relays, then to suspicion.
+    fn progress_probe(&mut self, now: SimInstant, actions: &mut Vec<EngineAction>) {
         if let Some(mut probe) = self.pending_probe.take() {
             if !probe.indirect_sent && now >= probe.direct_deadline {
                 let intermediaries = self.pick_intermediaries(probe.target);
@@ -456,19 +443,10 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
                 self.pending_probe = Some(probe);
             }
         }
+    }
 
-        // 3. Expire suspicions whose Lifeguard deadline elapsed -> mark Dead.
-        let expired_suspects: Vec<PeerId> = self
-            .suspicions
-            .iter()
-            .filter_map(|(&peer, susp)| (now >= susp.deadline).then_some(peer))
-            .collect();
-        for peer_id in expired_suspects {
-            self.suspicions.remove(&peer_id);
-            self.mark_peer_dead(peer_id, now, actions);
-        }
-
-        // 4. Start next SWIM probe round if due.
+    /// Starts the next SWIM probe round when it is due.
+    fn start_probe_if_due(&mut self, now: SimInstant, actions: &mut Vec<EngineAction>) {
         if self.pending_probe.is_none()
             && now >= self.next_probe_at
             && let Some(target) = self.next_probe_target()
@@ -499,8 +477,10 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
             self.next_probe_at =
                 now.saturating_add_ms(self.lha.scale_ms(self.config.probe_interval_ms));
         }
+    }
 
-        // 5. Periodic Push/Pull anti-entropy sync (alive peer + one dead peer for partition healing).
+    /// Periodic Push/Pull anti-entropy: an alive peer, and a dead one to heal partitions.
+    fn sync_if_due(&mut self, now: SimInstant, actions: &mut Vec<EngineAction>) {
         if now >= self.next_sync_at {
             let local_snapshot = self.table.snapshot();
             if let Some(target) = self.pick_random_alive_peer(None) {
@@ -517,8 +497,42 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
             }
             self.next_sync_at = now.saturating_add_ms(self.config.anti_entropy_interval_ms);
         }
+    }
 
-        // 6. Periodic tombstone reaping.
+    fn handle_tick(&mut self, now: SimInstant, actions: &mut Vec<EngineAction>) {
+        // Detect local CPU/event-loop starvation when a tick arrives significantly late.
+        let stall_threshold = self
+            .next_probe_at
+            .saturating_add_ms(self.lha.scale_ms(self.config.probe_timeout_ms));
+        if now > stall_threshold {
+            self.lha.increment();
+            self.next_probe_at =
+                now.saturating_add_ms(self.lha.scale_ms(self.config.probe_interval_ms));
+            // Extend active suspicions proportionally to avoid false evictions right after stall.
+            for susp in self.suspicions.values_mut() {
+                let extra_ms = self.config.probe_interval_ms.saturating_mul(2);
+                susp.deadline = susp.deadline.max(now.saturating_add_ms(extra_ms));
+            }
+        }
+
+        self.expire_relays(now, actions);
+        self.progress_probe(now, actions);
+
+        // Expire suspicions whose Lifeguard deadline elapsed -> mark Dead.
+        let expired_suspects: Vec<PeerId> = self
+            .suspicions
+            .iter()
+            .filter_map(|(&peer, susp)| (now >= susp.deadline).then_some(peer))
+            .collect();
+        for peer_id in expired_suspects {
+            self.suspicions.remove(&peer_id);
+            self.mark_peer_dead(peer_id, now, actions);
+        }
+
+        self.start_probe_if_due(now, actions);
+        self.sync_if_due(now, actions);
+
+        // Periodic tombstone reaping.
         if now >= self.next_reap_at {
             let _ = self.table.reap_expired(
                 now,

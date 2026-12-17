@@ -1057,6 +1057,48 @@ impl<S: StateMachine> ActorCtx<S> {
         None
     }
 
+    fn on_committed(
+        &mut self,
+        op: OpNumber,
+        token: FencingToken,
+        client_id: Option<ClientId>,
+        request_id: Option<RequestId>,
+        output: S::Output,
+    ) {
+        let _span = info_span!(
+            "membermesh.vsr.commit",
+            op = op.0,
+            epoch = token.epoch.0,
+            view = token.view.0
+        )
+        .entered();
+        if let (Some(cid), Some(rid)) = (client_id, request_id)
+            && let Some((started, reply)) = self.pending_proposals.remove(&(cid, rid))
+        {
+            self.metrics.record_commit(Some(started.elapsed()));
+            answer(reply, Ok(VsrCommitResult { op, token, output }));
+        } else {
+            self.metrics.record_commit(None);
+        }
+    }
+
+    fn on_leader_changed(&mut self, token: FencingToken, primary: PeerId) {
+        let _span = info_span!(
+            "membermesh.vsr.view_change",
+            epoch = token.epoch.0,
+            view = token.view.0
+        )
+        .entered();
+        self.metrics.record_view_change();
+        if self.engine.is_primary() {
+            self.published_initial_leader = true;
+        } else {
+            self.autopilot_reconfig_inflight = false;
+            self.fail_orphaned_proposals();
+        }
+        emit(&self.events_tx, VsrEvent::LeaderChanged { token, primary });
+    }
+
     fn drive(&mut self, input: VsrInput) {
         if self.storage_failure.is_some() {
             return;
@@ -1090,21 +1132,7 @@ impl<S: StateMachine> ActorCtx<S> {
                     request_id,
                     output,
                 } => {
-                    let _span = info_span!(
-                        "membermesh.vsr.commit",
-                        op = op.0,
-                        epoch = token.epoch.0,
-                        view = token.view.0
-                    )
-                    .entered();
-                    if let (Some(cid), Some(rid)) = (client_id, request_id)
-                        && let Some((started, reply)) = self.pending_proposals.remove(&(cid, rid))
-                    {
-                        self.metrics.record_commit(Some(started.elapsed()));
-                        answer(reply, Ok(VsrCommitResult { op, token, output }));
-                    } else {
-                        self.metrics.record_commit(None);
-                    }
+                    self.on_committed(op, token, client_id, request_id, output);
                 }
                 VsrAction::LinearizableReadReady { read_id, token } => {
                     if let Some(reply) = self.pending_reads.remove(&read_id) {
@@ -1128,20 +1156,7 @@ impl<S: StateMachine> ActorCtx<S> {
                     }
                 }
                 VsrAction::LeaderChanged { token, primary } => {
-                    let _span = info_span!(
-                        "membermesh.vsr.view_change",
-                        epoch = token.epoch.0,
-                        view = token.view.0
-                    )
-                    .entered();
-                    self.metrics.record_view_change();
-                    if self.engine.is_primary() {
-                        self.published_initial_leader = true;
-                    } else {
-                        self.autopilot_reconfig_inflight = false;
-                        self.fail_orphaned_proposals();
-                    }
-                    emit(&self.events_tx, VsrEvent::LeaderChanged { token, primary });
+                    self.on_leader_changed(token, primary);
                 }
                 VsrAction::Reconfigured { epoch, config } => {
                     self.autopilot_reconfig_inflight = false;
@@ -1176,6 +1191,167 @@ impl<S: StateMachine> ActorCtx<S> {
         self.record_metrics();
     }
 
+    fn propose_or_redirect(
+        &mut self,
+        client_id: ClientId,
+        request_id: RequestId,
+        payload: Vec<u8>,
+        reply: oneshot::Sender<ForwardProposeReply>,
+    ) {
+        if !self.engine.is_primary() || self.engine.status() != ReplicaStatus::Normal {
+            answer(
+                reply,
+                ForwardProposeReply::Redirect {
+                    primary: self.engine.primary(),
+                },
+            );
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.pending_proposals
+            .insert((client_id, request_id), (Instant::now(), tx));
+        self.drive(VsrInput::Propose {
+            client_id,
+            request_id,
+            payload,
+        });
+        tokio::spawn(async move {
+            let mapped = match rx.await {
+                Ok(Ok(res)) => ForwardProposeReply::Committed {
+                    op: res.op,
+                    token: res.token,
+                },
+                Ok(Err(err)) if err.is_not_primary() => ForwardProposeReply::Redirect {
+                    primary: err.primary(),
+                },
+                Ok(Err(err)) => ForwardProposeReply::Rejected(err.to_string()),
+                Err(_) => ForwardProposeReply::Rejected("vsr actor closed".to_owned()),
+            };
+            answer(reply, mapped);
+        });
+    }
+
+    fn read_or_redirect(&mut self, linearizable: bool, reply: oneshot::Sender<ForwardReadReply>) {
+        if !self.engine.is_primary() || self.engine.status() != ReplicaStatus::Normal {
+            answer(
+                reply,
+                ForwardReadReply::Redirect {
+                    primary: self.engine.primary(),
+                },
+            );
+            return;
+        }
+        self.next_read_seq = self.next_read_seq.saturating_add(1);
+        let read_id = self.next_read_seq;
+        let (tx, rx) = oneshot::channel();
+        self.pending_reads.insert(read_id, tx);
+        let input = if linearizable {
+            VsrInput::RequestLinearizableRead { read_id }
+        } else {
+            VsrInput::RequestLeasedRead { read_id }
+        };
+        self.drive(input);
+        tokio::spawn(async move {
+            let mapped = match rx.await {
+                Ok(Ok(tok)) => ForwardReadReply::Ready(tok),
+                Ok(Err(err)) if err.is_not_primary() => ForwardReadReply::Redirect {
+                    primary: err.primary(),
+                },
+                Ok(Err(err)) => ForwardReadReply::Failed(err.to_string()),
+                Err(_) => ForwardReadReply::Failed("vsr actor closed".to_owned()),
+            };
+            answer(reply, mapped);
+        });
+    }
+
+    fn compact(&mut self, reply: oneshot::Sender<Result<Option<OpNumber>, CompactError>>) {
+        let compacted = match self.engine.compact_now() {
+            Ok(compacted) => compacted,
+            Err(err) => {
+                answer(reply, Err(CompactError::from(err)));
+                return;
+            }
+        };
+        if let Some(snap) = compacted {
+            self.record_metrics();
+            if let Err(mpsc::error::SendError(StorageOp::Compact {
+                done: Some(reply), ..
+            })) = self.storage_tx.send(StorageOp::Compact {
+                snap: Box::new(snap),
+                done: Some(reply),
+            }) {
+                answer(reply, Err(CompactError::closed()));
+            }
+        } else {
+            answer(reply, Ok(None));
+        }
+    }
+
+    fn report_status(&self, reply: oneshot::Sender<VsrStatusSnapshot>) {
+        answer(
+            reply,
+            VsrStatusSnapshot {
+                group_id: self.config.group_id,
+                local_id: self.local_id,
+                epoch: self.engine.epoch(),
+                view: self.engine.view(),
+                status: self.engine.status(),
+                primary: self.engine.primary(),
+                is_primary: self.engine.is_primary(),
+                commit_op: self.engine.commit_op(),
+                applied_op: self.engine.applied_op(),
+                snapshot_op: self.engine.snapshot_op(),
+                config: self.engine.config().clone(),
+            },
+        );
+    }
+
+    fn handle_msg(&mut self, msg: InternalVsrMsg<S::Output>) {
+        match msg {
+            InternalVsrMsg::Command(cmd) => self.handle_command(cmd),
+            InternalVsrMsg::InboundEnvelope(env) => {
+                self.drive(VsrInput::Envelope(env));
+            }
+            InternalVsrMsg::PersistDone { id, err } => {
+                if let Some(msg) = err {
+                    self.halt(msg);
+                } else {
+                    self.drive(VsrInput::Persisted { id });
+                }
+            }
+            InternalVsrMsg::AutopilotSample { members, ages } => {
+                self.handle_autopilot_sample(&members, &ages);
+            }
+            InternalVsrMsg::ServeSnapshot {
+                from,
+                group_id,
+                blake3_hash,
+                reply,
+            } => {
+                let res = if group_id == self.config.group_id && self.engine.config().contains(from)
+                {
+                    self.engine.cached_snapshot(&blake3_hash)
+                } else {
+                    None
+                };
+                answer(reply, res);
+            }
+            InternalVsrMsg::SnapshotDownloaded { descriptor, result } => {
+                if self.active_snapshot_pull == Some(descriptor.blake3_hash) {
+                    self.active_snapshot_pull = None;
+                }
+                match result {
+                    Ok(bytes) => {
+                        self.drive(VsrInput::SnapshotReceived { descriptor, bytes });
+                    }
+                    Err(err) => {
+                        debug!("streaming snapshot pull failed (chunk fallback active): {err}");
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_command(&mut self, cmd: RuntimeCmd<S::Output>) {
         let cmd = match self.storage_failure {
             Some(ref failure) => match Self::refuse(cmd, failure) {
@@ -1204,39 +1380,7 @@ impl<S: StateMachine> ActorCtx<S> {
                 request_id,
                 payload,
                 reply,
-            } => {
-                if !self.engine.is_primary() || self.engine.status() != ReplicaStatus::Normal {
-                    answer(
-                        reply,
-                        ForwardProposeReply::Redirect {
-                            primary: self.engine.primary(),
-                        },
-                    );
-                    return;
-                }
-                let (tx, rx) = oneshot::channel();
-                self.pending_proposals
-                    .insert((client_id, request_id), (Instant::now(), tx));
-                self.drive(VsrInput::Propose {
-                    client_id,
-                    request_id,
-                    payload,
-                });
-                tokio::spawn(async move {
-                    let mapped = match rx.await {
-                        Ok(Ok(res)) => ForwardProposeReply::Committed {
-                            op: res.op,
-                            token: res.token,
-                        },
-                        Ok(Err(err)) if err.is_not_primary() => ForwardProposeReply::Redirect {
-                            primary: err.primary(),
-                        },
-                        Ok(Err(err)) => ForwardProposeReply::Rejected(err.to_string()),
-                        Err(_) => ForwardProposeReply::Rejected("vsr actor closed".to_owned()),
-                    };
-                    answer(reply, mapped);
-                });
-            }
+            } => self.propose_or_redirect(client_id, request_id, payload, reply),
             RuntimeCmd::ReadLocal {
                 linearizable,
                 reply,
@@ -1254,38 +1398,7 @@ impl<S: StateMachine> ActorCtx<S> {
             RuntimeCmd::ReadOrRedirect {
                 linearizable,
                 reply,
-            } => {
-                if !self.engine.is_primary() || self.engine.status() != ReplicaStatus::Normal {
-                    answer(
-                        reply,
-                        ForwardReadReply::Redirect {
-                            primary: self.engine.primary(),
-                        },
-                    );
-                    return;
-                }
-                self.next_read_seq = self.next_read_seq.saturating_add(1);
-                let read_id = self.next_read_seq;
-                let (tx, rx) = oneshot::channel();
-                self.pending_reads.insert(read_id, tx);
-                let input = if linearizable {
-                    VsrInput::RequestLinearizableRead { read_id }
-                } else {
-                    VsrInput::RequestLeasedRead { read_id }
-                };
-                self.drive(input);
-                tokio::spawn(async move {
-                    let mapped = match rx.await {
-                        Ok(Ok(tok)) => ForwardReadReply::Ready(tok),
-                        Ok(Err(err)) if err.is_not_primary() => ForwardReadReply::Redirect {
-                            primary: err.primary(),
-                        },
-                        Ok(Err(err)) => ForwardReadReply::Failed(err.to_string()),
-                        Err(_) => ForwardReadReply::Failed("vsr actor closed".to_owned()),
-                    };
-                    answer(reply, mapped);
-                });
-            }
+            } => self.read_or_redirect(linearizable, reply),
             RuntimeCmd::Reconfigure { new_config, reply } => {
                 if self.pending_reconfig.is_some() {
                     answer(reply, Err(ReconfigureError::in_progress()));
@@ -1294,47 +1407,8 @@ impl<S: StateMachine> ActorCtx<S> {
                 self.pending_reconfig = Some((new_config.clone(), reply));
                 self.drive(VsrInput::ProposeReconfiguration { new_config });
             }
-            RuntimeCmd::Compact { reply } => {
-                let compacted = match self.engine.compact_now() {
-                    Ok(compacted) => compacted,
-                    Err(err) => {
-                        answer(reply, Err(CompactError::from(err)));
-                        return;
-                    }
-                };
-                if let Some(snap) = compacted {
-                    self.record_metrics();
-                    if let Err(mpsc::error::SendError(StorageOp::Compact {
-                        done: Some(reply),
-                        ..
-                    })) = self.storage_tx.send(StorageOp::Compact {
-                        snap: Box::new(snap),
-                        done: Some(reply),
-                    }) {
-                        answer(reply, Err(CompactError::closed()));
-                    }
-                } else {
-                    answer(reply, Ok(None));
-                }
-            }
-            RuntimeCmd::Status { reply } => {
-                answer(
-                    reply,
-                    VsrStatusSnapshot {
-                        group_id: self.config.group_id,
-                        local_id: self.local_id,
-                        epoch: self.engine.epoch(),
-                        view: self.engine.view(),
-                        status: self.engine.status(),
-                        primary: self.engine.primary(),
-                        is_primary: self.engine.is_primary(),
-                        commit_op: self.engine.commit_op(),
-                        applied_op: self.engine.applied_op(),
-                        snapshot_op: self.engine.snapshot_op(),
-                        config: self.engine.config().clone(),
-                    },
-                );
-            }
+            RuntimeCmd::Compact { reply } => self.compact(reply),
+            RuntimeCmd::Status { reply } => self.report_status(reply),
             RuntimeCmd::SnapshotBytes { reply } => {
                 answer(reply, self.engine.state_machine().snapshot());
             }
@@ -1528,50 +1602,7 @@ async fn run_vsr_actor<S: StateMachine>(mut init: VsrActorInit<S>) {
                 let Some(msg) = maybe_msg else {
                     break;
                 };
-                match msg {
-                    InternalVsrMsg::Command(cmd) => ctx.handle_command(cmd),
-                    InternalVsrMsg::InboundEnvelope(env) => {
-                        ctx.drive(VsrInput::Envelope(env));
-                    }
-                    InternalVsrMsg::PersistDone { id, err } => {
-                        if let Some(msg) = err {
-                            ctx.halt(msg);
-                        } else {
-                            ctx.drive(VsrInput::Persisted { id });
-                        }
-                    }
-                    InternalVsrMsg::AutopilotSample { members, ages } => {
-                        ctx.handle_autopilot_sample(&members, &ages);
-                    }
-                    InternalVsrMsg::ServeSnapshot {
-                        from,
-                        group_id,
-                        blake3_hash,
-                        reply,
-                    } => {
-                        let res = if group_id == ctx.config.group_id
-                            && ctx.engine.config().contains(from)
-                        {
-                            ctx.engine.cached_snapshot(&blake3_hash)
-                        } else {
-                            None
-                        };
-                        answer(reply, res);
-                    }
-                    InternalVsrMsg::SnapshotDownloaded { descriptor, result } => {
-                        if ctx.active_snapshot_pull == Some(descriptor.blake3_hash) {
-                            ctx.active_snapshot_pull = None;
-                        }
-                        match result {
-                            Ok(bytes) => {
-                                ctx.drive(VsrInput::SnapshotReceived { descriptor, bytes });
-                            }
-                            Err(err) => {
-                                debug!("streaming snapshot pull failed (chunk fallback active): {err}");
-                            }
-                        }
-                    }
-                }
+                ctx.handle_msg(msg);
             }
             () = tokio::time::sleep_until(wakeup_target) => {
                 ctx.next_wakeup = None;

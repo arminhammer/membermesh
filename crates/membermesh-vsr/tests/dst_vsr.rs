@@ -622,21 +622,8 @@ fn dst_chunked_snapshot_view_change_start_view() {
     assert_eq!(r2.state_machine().snapshot().expect("snapshot"), r1_snap);
 }
 
-#[test]
-fn dst_redb_mvcc_kv_replication_cas_failover_and_streaming_compaction() {
-    let vsr_cfg = VsrConfig::lan()
-        .with_snapshot_chunk_bytes(512)
-        .with_inline_snapshot_threshold(256);
-
-    let mut cluster = VsrSimCluster::new(
-        &["r0", "r1", "r2"],
-        GroupId::from_label(b"dst-redb-mvcc-failover"),
-        vsr_cfg,
-        |_| RedbKvStateMachine::in_memory().expect("in_memory redb"),
-        88,
-    )
-    .expect("init redb cluster");
-
+/// Put, overwrite, CAS (hit and conflict) and a batch.
+fn propose_initial_mvcc_writes(cluster: &mut VsrSimCluster<RedbKvStateMachine>) {
     // 1. Put, overwrite, CAS (hit + conflict), and Batch.
     cluster.propose(
         "r0",
@@ -703,6 +690,24 @@ fn dst_redb_mvcc_kv_replication_cas_failover_and_streaming_compaction() {
         .encode()
         .unwrap(),
     );
+}
+
+#[test]
+fn dst_redb_mvcc_kv_replication_cas_failover_and_streaming_compaction() {
+    let vsr_cfg = VsrConfig::lan()
+        .with_snapshot_chunk_bytes(512)
+        .with_inline_snapshot_threshold(256);
+
+    let mut cluster = VsrSimCluster::new(
+        &["r0", "r1", "r2"],
+        GroupId::from_label(b"dst-redb-mvcc-failover"),
+        vsr_cfg,
+        |_| RedbKvStateMachine::in_memory().expect("in_memory redb"),
+        88,
+    )
+    .expect("init redb cluster");
+
+    propose_initial_mvcc_writes(&mut cluster);
     cluster
         .run_until_quiescent(2_500)
         .expect("commit initial MVCC ops");

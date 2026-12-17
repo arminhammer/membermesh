@@ -652,9 +652,12 @@ mod tests {
         );
     }
 
+    /// A way to break a config, and what validation then says.
+    type Case = (fn(&mut VsrConfig), &'static str);
+
     #[test]
     fn each_broken_timing_invariant_is_reported() {
-        let cases: [(fn(&mut VsrConfig), &str); 8] = [
+        let cases: [Case; 8] = [
             (
                 |c| c.heartbeat_interval_ms = 0,
                 "heartbeat_interval_ms must",

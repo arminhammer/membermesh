@@ -628,6 +628,74 @@ impl<S: StateMachine> VsrSimCluster<S> {
         }
     }
 
+    /// Delivers `envelope` over the faulty simulated network.
+    fn route_envelope(&mut self, replica_name: &str, to: PeerId, envelope: Box<SignedVsrEnvelope>) {
+        if let Some(to_name) = self.by_id.get(&to).cloned() {
+            let blocked = self
+                .blocked_links
+                .contains(&(replica_name.to_owned(), to_name.clone()));
+            let drop_it =
+                self.faults.drop_pct > 0 && self.rng.random_range(0..100) < self.faults.drop_pct;
+            if !blocked && !drop_it {
+                let delay = self
+                    .rng
+                    .random_range(self.faults.net_min_ms..=self.faults.net_max_ms);
+                self.enqueue(
+                    SimInstant(self.now.0.saturating_add(delay)),
+                    SimEvent::DeliverEnvelope {
+                        to: to_name,
+                        envelope,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Completes the write after a random storage delay.
+    fn schedule_persist(&mut self, replica_name: &str, req: PersistRequest) {
+        let id = req.id;
+        if let Some(rep) = self.replicas.get_mut(replica_name) {
+            rep.pending_persists.insert(id, req);
+        }
+        let delay = self
+            .rng
+            .random_range(self.faults.persist_min_ms..=self.faults.persist_max_ms);
+        self.enqueue(
+            SimInstant(self.now.0.saturating_add(delay)),
+            SimEvent::FinishPersist {
+                replica: replica_name.to_owned(),
+                id,
+            },
+        );
+    }
+
+    fn record_committed(
+        &mut self,
+        replica_name: &str,
+        op: OpNumber,
+        token: FencingToken,
+        output: S::Output,
+    ) {
+        if let Some(rep) = self.replicas.get_mut(replica_name) {
+            rep.committed.insert(op, (token, output));
+            if let Some(entry) = rep.engine.log_entry(op) {
+                if let Some(prev) = self.committed_history.get(&op) {
+                    if prev != &entry.operation {
+                        // Will be flagged cleanly by check_invariants.
+                        self.committed_history.insert(op, entry.operation.clone());
+                    }
+                } else {
+                    self.committed_history.insert(op, entry.operation.clone());
+                }
+            }
+            if let Some(&prev_tok) = self.highest_fencing_per_op.get(&op) {
+                let _ = prev_tok;
+            } else {
+                self.highest_fencing_per_op.insert(op, token);
+            }
+        }
+    }
+
     fn drive_input(&mut self, replica_name: &str, input: VsrInput) {
         let verifier = Ed25519Verifier;
         let actions = {
@@ -643,65 +711,11 @@ impl<S: StateMachine> VsrSimCluster<S> {
 
         for action in actions {
             match action {
-                VsrAction::Send { to, envelope } => {
-                    if let Some(to_name) = self.by_id.get(&to).cloned() {
-                        let blocked = self
-                            .blocked_links
-                            .contains(&(replica_name.to_owned(), to_name.clone()));
-                        let drop_it = self.faults.drop_pct > 0
-                            && self.rng.random_range(0..100) < self.faults.drop_pct;
-                        if !blocked && !drop_it {
-                            let delay = self
-                                .rng
-                                .random_range(self.faults.net_min_ms..=self.faults.net_max_ms);
-                            self.enqueue(
-                                SimInstant(self.now.0.saturating_add(delay)),
-                                SimEvent::DeliverEnvelope {
-                                    to: to_name,
-                                    envelope,
-                                },
-                            );
-                        }
-                    }
-                }
-                VsrAction::Persist(req) => {
-                    let id = req.id;
-                    if let Some(rep) = self.replicas.get_mut(replica_name) {
-                        rep.pending_persists.insert(id, *req);
-                    }
-                    let delay = self
-                        .rng
-                        .random_range(self.faults.persist_min_ms..=self.faults.persist_max_ms);
-                    self.enqueue(
-                        SimInstant(self.now.0.saturating_add(delay)),
-                        SimEvent::FinishPersist {
-                            replica: replica_name.to_owned(),
-                            id,
-                        },
-                    );
-                }
+                VsrAction::Send { to, envelope } => self.route_envelope(replica_name, to, envelope),
+                VsrAction::Persist(req) => self.schedule_persist(replica_name, *req),
                 VsrAction::Committed {
                     op, token, output, ..
-                } => {
-                    if let Some(rep) = self.replicas.get_mut(replica_name) {
-                        rep.committed.insert(op, (token, output));
-                        if let Some(entry) = rep.engine.log_entry(op) {
-                            if let Some(prev) = self.committed_history.get(&op) {
-                                if prev != &entry.operation {
-                                    // Will be flagged cleanly by check_invariants.
-                                    self.committed_history.insert(op, entry.operation.clone());
-                                }
-                            } else {
-                                self.committed_history.insert(op, entry.operation.clone());
-                            }
-                        }
-                        if let Some(&prev_tok) = self.highest_fencing_per_op.get(&op) {
-                            let _ = prev_tok;
-                        } else {
-                            self.highest_fencing_per_op.insert(op, token);
-                        }
-                    }
-                }
+                } => self.record_committed(replica_name, op, token, output),
                 VsrAction::LinearizableReadReady { read_id, token } => {
                     if let Some(rep) = self.replicas.get_mut(replica_name) {
                         rep.read_results.insert(read_id, Ok(token));

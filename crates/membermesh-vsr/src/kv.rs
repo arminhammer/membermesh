@@ -268,144 +268,25 @@ impl RedbKvStateMachine {
 
         let write_txn = self.db.begin_write().map_err(map_redb_err)?;
         let resp = {
-            let mut current = write_txn.open_table(KV_CURRENT).map_err(map_redb_err)?;
-            let mut history = write_txn.open_table(KV_HISTORY).map_err(map_redb_err)?;
-            let mut meta = write_txn.open_table(KV_META).map_err(map_redb_err)?;
-
-            let cur_rev = read_meta_u64(&meta, META_REVISION_KEY)?;
-            let compacted_rev = read_meta_u64(&meta, META_COMPACTED_KEY)?;
-
+            let meta = write_txn.open_table(KV_META).map_err(map_redb_err)?;
+            let mut tables = Tables {
+                current: write_txn.open_table(KV_CURRENT).map_err(map_redb_err)?,
+                history: write_txn.open_table(KV_HISTORY).map_err(map_redb_err)?,
+                revision: read_meta_u64(&meta, META_REVISION_KEY)?,
+                compacted: read_meta_u64(&meta, META_COMPACTED_KEY)?,
+                meta,
+                token,
+            };
             match cmd {
-                KvCommand::Put { key, value } => {
-                    let next_rev = cur_rev.saturating_add(1);
-                    let (entry, previous) =
-                        apply_put(&mut current, &mut history, &key, value, next_rev, token)?;
-                    write_meta_state(&mut meta, next_rev, compacted_rev, token)?;
-                    KvResponse::Put {
-                        revision: next_rev,
-                        entry,
-                        previous,
-                    }
-                }
-                KvCommand::Delete { key } => {
-                    let prev_opt = read_current_entry(&current, &key)?;
-                    if let Some(prev) = prev_opt {
-                        let next_rev = cur_rev.saturating_add(1);
-                        current.remove(key.as_slice()).map_err(map_redb_err)?;
-                        write_history_tombstone(&mut history, &key, next_rev, token)?;
-                        write_meta_state(&mut meta, next_rev, compacted_rev, token)?;
-                        KvResponse::Delete {
-                            revision: next_rev,
-                            deleted: Some(prev),
-                        }
-                    } else {
-                        KvResponse::Delete {
-                            revision: cur_rev,
-                            deleted: None,
-                        }
-                    }
-                }
+                KvCommand::Put { key, value } => tables.put(&key, value)?,
+                KvCommand::Delete { key } => tables.delete(&key)?,
                 KvCommand::CompareAndSwap {
                     key,
                     expected,
                     new_value,
-                } => {
-                    let existing = read_current_entry(&current, &key)?;
-                    let matched = match &expected {
-                        CasCondition::MustNotExist => existing.is_none(),
-                        CasCondition::ModRevision(rev) => {
-                            existing.as_ref().is_some_and(|e| e.mod_revision == *rev)
-                        }
-                        CasCondition::Version(ver) => {
-                            existing.as_ref().is_some_and(|e| e.version == *ver)
-                        }
-                        CasCondition::ValueEquals(val) => {
-                            existing.as_ref().is_some_and(|e| &e.value == val)
-                        }
-                    };
-                    if matched {
-                        let next_rev = cur_rev.saturating_add(1);
-                        let new_cur = if let Some(val) = new_value {
-                            let (entry, _) =
-                                apply_put(&mut current, &mut history, &key, val, next_rev, token)?;
-                            Some(entry)
-                        } else {
-                            if existing.is_some() {
-                                current.remove(key.as_slice()).map_err(map_redb_err)?;
-                                write_history_tombstone(&mut history, &key, next_rev, token)?;
-                            }
-                            None
-                        };
-                        write_meta_state(&mut meta, next_rev, compacted_rev, token)?;
-                        KvResponse::CompareAndSwap {
-                            swapped: true,
-                            revision: next_rev,
-                            current: new_cur,
-                        }
-                    } else {
-                        KvResponse::CompareAndSwap {
-                            swapped: false,
-                            revision: cur_rev,
-                            current: existing,
-                        }
-                    }
-                }
-                KvCommand::Batch { mutations } => {
-                    if mutations.is_empty() {
-                        KvResponse::Batch {
-                            revision: cur_rev,
-                            applied: 0,
-                        }
-                    } else {
-                        let next_rev = cur_rev.saturating_add(1);
-                        let applied = mutations.len();
-                        for mutation in mutations {
-                            match mutation {
-                                KvMutation::Put { key, value } => {
-                                    let _ = apply_put(
-                                        &mut current,
-                                        &mut history,
-                                        &key,
-                                        value,
-                                        next_rev,
-                                        token,
-                                    )?;
-                                }
-                                KvMutation::Delete { key } => {
-                                    current.remove(key.as_slice()).map_err(map_redb_err)?;
-                                    write_history_tombstone(&mut history, &key, next_rev, token)?;
-                                }
-                            }
-                        }
-                        write_meta_state(&mut meta, next_rev, compacted_rev, token)?;
-                        KvResponse::Batch {
-                            revision: next_rev,
-                            applied,
-                        }
-                    }
-                }
-                KvCommand::Compact { up_to_revision } => {
-                    if up_to_revision > cur_rev {
-                        return Ok(KvResponse::Rejected {
-                            reason: format!(
-                                "compact revision {up_to_revision} exceeds current revision {cur_rev}"
-                            ),
-                        });
-                    }
-                    if up_to_revision <= compacted_rev {
-                        KvResponse::Compact {
-                            compacted_revision: compacted_rev,
-                            pruned_entries: 0,
-                        }
-                    } else {
-                        let pruned_entries = compact_history(&mut history, up_to_revision)?;
-                        write_meta_state(&mut meta, cur_rev, up_to_revision, token)?;
-                        KvResponse::Compact {
-                            compacted_revision: up_to_revision,
-                            pruned_entries,
-                        }
-                    }
-                }
+                } => tables.compare_and_swap(&key, &expected, new_value)?,
+                KvCommand::Batch { mutations } => tables.batch(mutations)?,
+                KvCommand::Compact { up_to_revision } => tables.compact(up_to_revision)?,
             }
         };
         write_txn.commit().map_err(map_redb_err)?;
@@ -424,6 +305,155 @@ impl RedbKvStateMachine {
         }
         write_txn.commit().map_err(map_redb_err)?;
         Ok(())
+    }
+}
+
+/// The open tables of one write transaction, with the revisions it started from.
+struct Tables<'txn> {
+    current: redb::Table<'txn, &'static [u8], &'static [u8]>,
+    history: redb::Table<'txn, (&'static [u8], u64), &'static [u8]>,
+    meta: redb::Table<'txn, &'static str, &'static [u8]>,
+    revision: u64,
+    compacted: u64,
+    token: FencingToken,
+}
+
+impl Tables<'_> {
+    /// Records that this transaction moved the store to `revision`.
+    fn commit_revision(&mut self, revision: u64) -> Result<(), StateMachineError> {
+        write_meta_state(&mut self.meta, revision, self.compacted, self.token)
+    }
+
+    fn insert(
+        &mut self,
+        key: &[u8],
+        value: Vec<u8>,
+        revision: u64,
+    ) -> Result<(KvEntry, Option<KvEntry>), StateMachineError> {
+        apply_put(
+            &mut self.current,
+            &mut self.history,
+            key,
+            value,
+            revision,
+            self.token,
+        )
+    }
+
+    fn remove(&mut self, key: &[u8], revision: u64) -> Result<(), StateMachineError> {
+        self.current.remove(key).map_err(map_redb_err)?;
+        write_history_tombstone(&mut self.history, key, revision, self.token)
+    }
+
+    fn put(&mut self, key: &[u8], value: Vec<u8>) -> Result<KvResponse, StateMachineError> {
+        let revision = self.revision.saturating_add(1);
+        let (entry, previous) = self.insert(key, value, revision)?;
+        self.commit_revision(revision)?;
+        Ok(KvResponse::Put {
+            revision,
+            entry,
+            previous,
+        })
+    }
+
+    fn delete(&mut self, key: &[u8]) -> Result<KvResponse, StateMachineError> {
+        let Some(previous) = read_current_entry(&self.current, key)? else {
+            return Ok(KvResponse::Delete {
+                revision: self.revision,
+                deleted: None,
+            });
+        };
+        let revision = self.revision.saturating_add(1);
+        self.remove(key, revision)?;
+        self.commit_revision(revision)?;
+        Ok(KvResponse::Delete {
+            revision,
+            deleted: Some(previous),
+        })
+    }
+
+    fn compare_and_swap(
+        &mut self,
+        key: &[u8],
+        expected: &CasCondition,
+        new_value: Option<Vec<u8>>,
+    ) -> Result<KvResponse, StateMachineError> {
+        let existing = read_current_entry(&self.current, key)?;
+        let matched = match expected {
+            CasCondition::MustNotExist => existing.is_none(),
+            CasCondition::ModRevision(rev) => {
+                existing.as_ref().is_some_and(|e| e.mod_revision == *rev)
+            }
+            CasCondition::Version(ver) => existing.as_ref().is_some_and(|e| e.version == *ver),
+            CasCondition::ValueEquals(val) => existing.as_ref().is_some_and(|e| &e.value == val),
+        };
+        if !matched {
+            return Ok(KvResponse::CompareAndSwap {
+                swapped: false,
+                revision: self.revision,
+                current: existing,
+            });
+        }
+        let revision = self.revision.saturating_add(1);
+        let current = if let Some(value) = new_value {
+            Some(self.insert(key, value, revision)?.0)
+        } else {
+            if existing.is_some() {
+                self.remove(key, revision)?;
+            }
+            None
+        };
+        self.commit_revision(revision)?;
+        Ok(KvResponse::CompareAndSwap {
+            swapped: true,
+            revision,
+            current,
+        })
+    }
+
+    fn batch(&mut self, mutations: Vec<KvMutation>) -> Result<KvResponse, StateMachineError> {
+        if mutations.is_empty() {
+            return Ok(KvResponse::Batch {
+                revision: self.revision,
+                applied: 0,
+            });
+        }
+        let revision = self.revision.saturating_add(1);
+        let applied = mutations.len();
+        for mutation in mutations {
+            match mutation {
+                KvMutation::Put { key, value } => {
+                    self.insert(&key, value, revision)?;
+                }
+                KvMutation::Delete { key } => self.remove(&key, revision)?,
+            }
+        }
+        self.commit_revision(revision)?;
+        Ok(KvResponse::Batch { revision, applied })
+    }
+
+    fn compact(&mut self, up_to_revision: u64) -> Result<KvResponse, StateMachineError> {
+        if up_to_revision > self.revision {
+            return Ok(KvResponse::Rejected {
+                reason: format!(
+                    "compact revision {up_to_revision} exceeds current revision {}",
+                    self.revision
+                ),
+            });
+        }
+        if up_to_revision <= self.compacted {
+            return Ok(KvResponse::Compact {
+                compacted_revision: self.compacted,
+                pruned_entries: 0,
+            });
+        }
+        let pruned_entries = compact_history(&mut self.history, up_to_revision)?;
+        self.compacted = up_to_revision;
+        self.commit_revision(self.revision)?;
+        Ok(KvResponse::Compact {
+            compacted_revision: up_to_revision,
+            pruned_entries,
+        })
     }
 }
 
@@ -1343,6 +1373,67 @@ mod tests {
         }
     }
 
+    /// Swaps `app/a` once per condition kind, ending with its deletion at revision 5.
+    fn swap_by_each_condition(sm: &mut RedbKvStateMachine) {
+        // CAS ModRevision, Version, ValueEquals checks
+        let cas_mod = sm.apply(
+            tok(4),
+            &KvCommand::CompareAndSwap {
+                key: b"app/a".to_vec(),
+                expected: CasCondition::ModRevision(2),
+                new_value: Some(b"v3".to_vec()),
+            }
+            .encode()
+            .unwrap(),
+        );
+        assert!(matches!(
+            cas_mod,
+            KvResponse::CompareAndSwap {
+                swapped: true,
+                revision: 4,
+                ..
+            }
+        ));
+
+        let cas_ver_miss = sm.apply(
+            tok(5),
+            &KvCommand::CompareAndSwap {
+                key: b"app/a".to_vec(),
+                expected: CasCondition::Version(2),
+                new_value: Some(b"stale".to_vec()),
+            }
+            .encode()
+            .unwrap(),
+        );
+        assert!(matches!(
+            cas_ver_miss,
+            KvResponse::CompareAndSwap {
+                swapped: false,
+                revision: 4,
+                ..
+            }
+        ));
+
+        let cas_val = sm.apply(
+            tok(5),
+            &KvCommand::CompareAndSwap {
+                key: b"app/a".to_vec(),
+                expected: CasCondition::ValueEquals(b"v3".to_vec()),
+                new_value: None,
+            }
+            .encode()
+            .unwrap(),
+        );
+        assert!(matches!(
+            cas_val,
+            KvResponse::CompareAndSwap {
+                swapped: true,
+                revision: 5,
+                current: None,
+            }
+        ));
+    }
+
     #[test]
     fn mvcc_put_delete_cas_batch_compact_and_scans() {
         let mut sm = RedbKvStateMachine::in_memory().expect("in_memory");
@@ -1433,63 +1524,7 @@ mod tests {
             }
         ));
 
-        // CAS ModRevision, Version, ValueEquals checks
-        let cas_mod = sm.apply(
-            tok(4),
-            &KvCommand::CompareAndSwap {
-                key: b"app/a".to_vec(),
-                expected: CasCondition::ModRevision(2),
-                new_value: Some(b"v3".to_vec()),
-            }
-            .encode()
-            .unwrap(),
-        );
-        assert!(matches!(
-            cas_mod,
-            KvResponse::CompareAndSwap {
-                swapped: true,
-                revision: 4,
-                ..
-            }
-        ));
-
-        let cas_ver_miss = sm.apply(
-            tok(5),
-            &KvCommand::CompareAndSwap {
-                key: b"app/a".to_vec(),
-                expected: CasCondition::Version(2),
-                new_value: Some(b"stale".to_vec()),
-            }
-            .encode()
-            .unwrap(),
-        );
-        assert!(matches!(
-            cas_ver_miss,
-            KvResponse::CompareAndSwap {
-                swapped: false,
-                revision: 4,
-                ..
-            }
-        ));
-
-        let cas_val = sm.apply(
-            tok(5),
-            &KvCommand::CompareAndSwap {
-                key: b"app/a".to_vec(),
-                expected: CasCondition::ValueEquals(b"v3".to_vec()),
-                new_value: None,
-            }
-            .encode()
-            .unwrap(),
-        );
-        assert!(matches!(
-            cas_val,
-            KvResponse::CompareAndSwap {
-                swapped: true,
-                revision: 5,
-                current: None,
-            }
-        ));
+        swap_by_each_condition(&mut sm);
 
         // Delete missing key leaves revision unchanged at 5
         let del_miss = sm.apply(

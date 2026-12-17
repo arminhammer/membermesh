@@ -355,6 +355,55 @@ impl SimCluster {
         self.nodes.get(name).map(|n| n.peer_id)
     }
 
+    fn deliver_sync(
+        &mut self,
+        to: String,
+        from: String,
+        from_id: PeerId,
+        snapshot: SyncSnapshot,
+        is_reply: bool,
+    ) {
+        let (actions, reply_snap) = {
+            let Some(n) = self.nodes.get_mut(&to) else {
+                return;
+            };
+            if n.crashed {
+                return;
+            }
+            if let Some(until) = n.stalled_until
+                && self.now < until
+            {
+                return;
+            }
+            let actions = n.engine.handle_input(
+                self.now,
+                EngineInput::ControlReceived {
+                    from: from_id,
+                    msg: ControlMessage::PushPullSync(Box::new(snapshot)),
+                },
+            );
+            let reply = (!is_reply).then(|| n.engine.table().snapshot());
+            (actions, reply)
+        };
+        self.dispatch_actions(&to, actions);
+        if let Some(reply_snapshot) = reply_snap
+            && !self.is_blocked(&to, &from)
+            && let Some(to_id) = self.peer_id(&to)
+        {
+            let at = self.delivery_time();
+            self.push_event(
+                at,
+                ScheduledEvent::DeliverSync {
+                    to: from,
+                    from: to,
+                    from_id: to_id,
+                    snapshot: reply_snapshot,
+                    is_reply: true,
+                },
+            );
+        }
+    }
+
     fn process_event(&mut self, event: ScheduledEvent) {
         match event {
             ScheduledEvent::EngineWakeup { node, at } => {
@@ -427,47 +476,7 @@ impl SimCluster {
                 from_id,
                 snapshot,
                 is_reply,
-            } => {
-                let (actions, reply_snap) = {
-                    let Some(n) = self.nodes.get_mut(&to) else {
-                        return;
-                    };
-                    if n.crashed {
-                        return;
-                    }
-                    if let Some(until) = n.stalled_until
-                        && self.now < until
-                    {
-                        return;
-                    }
-                    let actions = n.engine.handle_input(
-                        self.now,
-                        EngineInput::ControlReceived {
-                            from: from_id,
-                            msg: ControlMessage::PushPullSync(Box::new(snapshot)),
-                        },
-                    );
-                    let reply = (!is_reply).then(|| n.engine.table().snapshot());
-                    (actions, reply)
-                };
-                self.dispatch_actions(&to, actions);
-                if let Some(reply_snapshot) = reply_snap
-                    && !self.is_blocked(&to, &from)
-                    && let Some(to_id) = self.peer_id(&to)
-                {
-                    let at = self.delivery_time();
-                    self.push_event(
-                        at,
-                        ScheduledEvent::DeliverSync {
-                            to: from,
-                            from: to,
-                            from_id: to_id,
-                            snapshot: reply_snapshot,
-                            is_reply: true,
-                        },
-                    );
-                }
-            }
+            } => self.deliver_sync(to, from, from_id, snapshot, is_reply),
         }
     }
 

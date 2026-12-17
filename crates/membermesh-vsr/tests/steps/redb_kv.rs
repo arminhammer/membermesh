@@ -138,6 +138,64 @@ async fn given_live_redb_cluster(world: &mut VsrWorld, count: usize, csv: String
     world.live_order = names;
 }
 
+/// Linearizable and leased reads, historical MVCC and both scans.
+async fn assert_kv_reads(r0: &VsrKvStore) {
+    // 4. Linearizable & leased reads + historical MVCC + prefix/range scans.
+    let (_, alice_cur) = r0
+        .get_linearizable(b"user/alice")
+        .await
+        .expect("linearizable get");
+    assert_eq!(alice_cur.expect("alice").value, b"v3");
+
+    let (_, alice_rev1) = r0
+        .get_at_linearizable(b"user/alice", 1)
+        .await
+        .expect("get_at rev 1");
+    assert_eq!(alice_rev1.expect("alice rev 1").value, b"v1");
+
+    // Retry briefly for lease establishment after initial heartbeats.
+    let lease_deadline = Instant::now()
+        .checked_add(Duration::from_secs(3))
+        .expect("deadline");
+    loop {
+        match r0.get_leased(b"user/bob").await {
+            Ok((_, Some(entry))) => {
+                assert_eq!(entry.value, b"b1");
+                break;
+            }
+            Ok((_, None)) => panic!("expected user/bob entry"),
+            Err(_) if Instant::now() < lease_deadline => {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            Err(err) => panic!("get_leased failed: {err}"),
+        }
+    }
+
+    let (_, users) = r0
+        .scan_prefix_linearizable(b"user/")
+        .await
+        .expect("scan_prefix");
+    let user_keys: Vec<_> = users.into_iter().map(|e| e.key).collect();
+    assert_eq!(
+        user_keys,
+        vec![
+            b"user/alice".to_vec(),
+            b"user/bob".to_vec(),
+            b"user/carol".to_vec(),
+        ]
+    );
+
+    let (_, range_entries) = r0
+        .scan_range_linearizable(b"user/bob", b"user/dave")
+        .await
+        .expect("scan_range");
+    let range_keys: Vec<_> = range_entries.into_iter().map(|e| e.key).collect();
+    assert_eq!(
+        range_keys,
+        vec![b"user/bob".to_vec(), b"user/carol".to_vec()]
+    );
+}
+
 #[when(
     regex = r#"^VsrKvStore executes puts, CAS, batch, backup-forwarded writes, and MVCC queries across "([^"]+)"$"#
 )]
@@ -221,60 +279,7 @@ async fn execute_live_kv_ops(world: &mut VsrWorld, csv: String) {
         .expect("forwarded put via backup r1");
     assert!(fwd_tok.commit_op >= OpNumber(6));
 
-    // 4. Linearizable & leased reads + historical MVCC + prefix/range scans.
-    let (_, alice_cur) = r0
-        .get_linearizable(b"user/alice")
-        .await
-        .expect("linearizable get");
-    assert_eq!(alice_cur.expect("alice").value, b"v3");
-
-    let (_, alice_rev1) = r0
-        .get_at_linearizable(b"user/alice", 1)
-        .await
-        .expect("get_at rev 1");
-    assert_eq!(alice_rev1.expect("alice rev 1").value, b"v1");
-
-    // Retry briefly for lease establishment after initial heartbeats.
-    let lease_deadline = Instant::now()
-        .checked_add(Duration::from_secs(3))
-        .expect("deadline");
-    loop {
-        match r0.get_leased(b"user/bob").await {
-            Ok((_, Some(entry))) => {
-                assert_eq!(entry.value, b"b1");
-                break;
-            }
-            Ok((_, None)) => panic!("expected user/bob entry"),
-            Err(_) if Instant::now() < lease_deadline => {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-            Err(err) => panic!("get_leased failed: {err}"),
-        }
-    }
-
-    let (_, users) = r0
-        .scan_prefix_linearizable(b"user/")
-        .await
-        .expect("scan_prefix");
-    let user_keys: Vec<_> = users.into_iter().map(|e| e.key).collect();
-    assert_eq!(
-        user_keys,
-        vec![
-            b"user/alice".to_vec(),
-            b"user/bob".to_vec(),
-            b"user/carol".to_vec(),
-        ]
-    );
-
-    let (_, range_entries) = r0
-        .scan_range_linearizable(b"user/bob", b"user/dave")
-        .await
-        .expect("scan_range");
-    let range_keys: Vec<_> = range_entries.into_iter().map(|e| e.key).collect();
-    assert_eq!(
-        range_keys,
-        vec![b"user/bob".to_vec(), b"user/carol".to_vec()]
-    );
+    assert_kv_reads(r0).await;
 }
 
 #[then(

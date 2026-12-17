@@ -545,43 +545,19 @@ impl<S: StateMachine> VsrEngine<S> {
             state_machine.restore(&persisted.snapshot)?;
         }
 
-        let mut applied_op = persisted.snapshot_op;
         let mut log = BTreeMap::new();
         let mut client_table = BTreeMap::new();
-        let mut pending_reconfig = None;
-
-        for entry in persisted.entries {
-            if entry.op <= persisted.snapshot_op {
-                continue;
-            }
-            if entry.op <= persisted.commit_op {
-                let token = FencingToken {
-                    epoch: entry.epoch,
-                    view: entry.view,
-                    commit_op: entry.op,
-                };
-                if let LogOperation::Command {
-                    client_id,
-                    request_id,
-                    payload,
-                } = &entry.operation
-                {
-                    let output = state_machine.apply(token, payload);
-                    client_table.insert(
-                        *client_id,
-                        ClientRecord {
-                            request_id: *request_id,
-                            op: entry.op,
-                            result: Some(output),
-                        },
-                    );
-                }
-                applied_op = entry.op;
-            } else if matches!(entry.operation, LogOperation::Reconfiguration { .. }) {
-                pending_reconfig = Some(entry.op);
-            }
-            log.insert(entry.op, entry);
-        }
+        let Replayed {
+            applied_op,
+            pending_reconfig,
+        } = replay_entries(
+            persisted.entries,
+            persisted.snapshot_op,
+            persisted.commit_op,
+            &mut state_machine,
+            &mut log,
+            &mut client_table,
+        );
 
         let op_number = log
             .keys()
@@ -1204,6 +1180,19 @@ impl<S: StateMachine> VsrEngine<S> {
         }
     }
 
+    /// Why this replica cannot take a new proposal at all, if it cannot.
+    fn proposal_refusal(&self) -> Option<ProposeError> {
+        if self.status != ReplicaStatus::Normal {
+            return Some(ProposeError::not_normal(self.status));
+        }
+        if !self.is_primary() {
+            return Some(ProposeError::not_primary(self.view, self.primary()));
+        }
+        self.pending_reconfig
+            .is_some()
+            .then(ProposeError::reconfiguration_in_progress)
+    }
+
     fn handle_propose(
         &mut self,
         now: SimInstant,
@@ -1212,27 +1201,11 @@ impl<S: StateMachine> VsrEngine<S> {
         payload: Vec<u8>,
         actions: &mut Vec<VsrAction<S::Output>>,
     ) {
-        if self.status != ReplicaStatus::Normal {
+        if let Some(error) = self.proposal_refusal() {
             actions.push(VsrAction::ProposalRejected {
                 client_id,
                 request_id,
-                error: ProposeError::not_normal(self.status),
-            });
-            return;
-        }
-        if !self.is_primary() {
-            actions.push(VsrAction::ProposalRejected {
-                client_id,
-                request_id,
-                error: ProposeError::not_primary(self.view, self.primary()),
-            });
-            return;
-        }
-        if self.pending_reconfig.is_some() {
-            actions.push(VsrAction::ProposalRejected {
-                client_id,
-                request_id,
-                error: ProposeError::reconfiguration_in_progress(),
+                error,
             });
             return;
         }
@@ -2904,14 +2877,12 @@ impl<S: StateMachine> VsrEngine<S> {
             self.snapshot_descriptor = None;
         }
         self.commit_op = ps.commit_op;
-        self.applied_op = ps.snapshot_op;
         self.log.clear();
         self.client_table.clear();
         self.prepare_oks.clear();
         self.prepare_last_sent.clear();
         self.start_view_change_votes.clear();
         self.do_view_change_msgs.clear();
-        self.pending_reconfig = None;
         self.lease_valid_until = None;
         self.lease_probes.clear();
         self.last_primary_activity = now;
@@ -2919,38 +2890,16 @@ impl<S: StateMachine> VsrEngine<S> {
         self.last_recovery_sent = None;
         self.recovery_responses.clear();
 
-        for entry in ps.entries {
-            if entry.op <= self.snapshot_op {
-                continue;
-            }
-            if entry.op <= self.commit_op {
-                let token = FencingToken {
-                    epoch: entry.epoch,
-                    view: entry.view,
-                    commit_op: entry.op,
-                };
-                if let LogOperation::Command {
-                    client_id,
-                    request_id,
-                    payload,
-                } = &entry.operation
-                {
-                    let output = self.state_machine.apply(token, payload);
-                    self.client_table.insert(
-                        *client_id,
-                        ClientRecord {
-                            request_id: *request_id,
-                            op: entry.op,
-                            result: Some(output),
-                        },
-                    );
-                }
-                self.applied_op = entry.op;
-            } else if matches!(entry.operation, LogOperation::Reconfiguration { .. }) {
-                self.pending_reconfig = Some(entry.op);
-            }
-            self.log.insert(entry.op, entry);
-        }
+        let replayed = replay_entries(
+            ps.entries,
+            self.snapshot_op,
+            self.commit_op,
+            &mut self.state_machine,
+            &mut self.log,
+            &mut self.client_table,
+        );
+        self.applied_op = replayed.applied_op;
+        self.pending_reconfig = replayed.pending_reconfig;
         self.op_number = self
             .log
             .keys()
@@ -3685,6 +3634,60 @@ impl<O> PendingPersist<O> {
             .iter()
             .any(|s| matches!(s.message, VsrMessage::StartView(_)))
     }
+}
+
+/// Where replaying a log above its snapshot left the replica.
+struct Replayed {
+    applied_op: OpNumber,
+    pending_reconfig: Option<OpNumber>,
+}
+
+/// Applies the committed entries above `snapshot_op` and keeps all of them in `log`.
+fn replay_entries<S: StateMachine>(
+    entries: Vec<LogEntry>,
+    snapshot_op: OpNumber,
+    commit_op: OpNumber,
+    state_machine: &mut S,
+    log: &mut BTreeMap<OpNumber, LogEntry>,
+    client_table: &mut BTreeMap<ClientId, ClientRecord<S::Output>>,
+) -> Replayed {
+    let mut replayed = Replayed {
+        applied_op: snapshot_op,
+        pending_reconfig: None,
+    };
+    for entry in entries {
+        if entry.op <= snapshot_op {
+            continue;
+        }
+        if entry.op <= commit_op {
+            let token = FencingToken {
+                epoch: entry.epoch,
+                view: entry.view,
+                commit_op: entry.op,
+            };
+            if let LogOperation::Command {
+                client_id,
+                request_id,
+                payload,
+            } = &entry.operation
+            {
+                let output = state_machine.apply(token, payload);
+                client_table.insert(
+                    *client_id,
+                    ClientRecord {
+                        request_id: *request_id,
+                        op: entry.op,
+                        result: Some(output),
+                    },
+                );
+            }
+            replayed.applied_op = entry.op;
+        } else if matches!(entry.operation, LogOperation::Reconfiguration { .. }) {
+            replayed.pending_reconfig = Some(entry.op);
+        }
+        log.insert(entry.op, entry);
+    }
+    replayed
 }
 
 fn cap_entries_to_budget(entries: Vec<LogEntry>, max_bytes: usize) -> Vec<LogEntry> {

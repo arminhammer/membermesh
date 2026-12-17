@@ -457,6 +457,82 @@ async fn run_actor_loop(
     }
 }
 
+/// Carries out the engine's actions and records the resulting cluster state.
+async fn perform(
+    ctx: &ActorLoopCtx,
+    actions: Vec<EngineAction>,
+    next_wakeup: &mut Option<SimInstant>,
+) {
+    dispatch_actions(
+        actions,
+        &ctx.bridge,
+        &ctx.client,
+        &ctx.events_tx,
+        &ctx.internal_tx,
+        &ctx.rpc_sem,
+        &ctx.metrics,
+        next_wakeup,
+    )
+    .await;
+    record_cluster_metrics(ctx);
+}
+
+fn receive_control(
+    ctx: &mut ActorLoopCtx,
+    now: SimInstant,
+    from: PeerId,
+    msg: ControlMessage,
+) -> Vec<EngineAction> {
+    let _span = debug_span!(
+        "membermesh.actor.control_rx",
+        local = %ctx.local_peer.fmt_short(),
+        from = %from.fmt_short()
+    )
+    .entered();
+    let actions = ctx
+        .engine
+        .handle_input(now, EngineInput::ControlReceived { from, msg });
+    register_all_hints(&ctx.engine, &ctx.lookup);
+    actions
+}
+
+/// Joins and syncs with an auto-discovered peer. `false` if there was nothing to do.
+async fn contact_discovered_peer(ctx: &mut ActorLoopCtx, addr: EndpointAddr) -> bool {
+    let discovered_peer = peer_id_from_endpoint(addr.id);
+    if discovered_peer == ctx.local_peer {
+        return false;
+    }
+    ctx.lookup.add_endpoint_info(addr.clone());
+    let already_alive = ctx
+        .engine
+        .members_ordered()
+        .iter()
+        .any(|m| m.peer_id == discovered_peer && m.status == MemberStatus::Alive);
+    if let Some((prev_addr, prev_at)) = ctx.discovery_attempts.get(&addr.id)
+        && *prev_addr == addr
+        && (already_alive || prev_at.elapsed() < ctx.discovery_cooldown)
+    {
+        return false;
+    }
+    ctx.discovery_attempts
+        .insert(addr.id, (addr.clone(), tokio::time::Instant::now()));
+    if let Err(err) = ctx.bridge.join_peers(vec![addr.id]).await {
+        debug!(
+            "auto-discovery gossip join skipped for {}: {err}",
+            addr.id.fmt_short()
+        );
+    }
+    let snap = ctx.engine.table().snapshot();
+    spawn_sync_rpc(
+        discovered_peer,
+        snap,
+        ctx.client.clone(),
+        ctx.internal_tx.clone(),
+        Arc::clone(&ctx.rpc_sem),
+    );
+    true
+}
+
 async fn handle_internal_msg(
     ctx: &mut ActorLoopCtx,
     msg: InternalMsg,
@@ -488,38 +564,9 @@ async fn handle_internal_msg(
             ctx.engine.handle_input(now, EngineInput::GossipLagged)
         }
         InternalMsg::DiscoveredPeer(addr) => {
-            let discovered_peer = peer_id_from_endpoint(addr.id);
-            if discovered_peer == ctx.local_peer {
+            if !contact_discovered_peer(ctx, addr).await {
                 return;
             }
-            ctx.lookup.add_endpoint_info(addr.clone());
-            let already_alive = ctx
-                .engine
-                .members_ordered()
-                .iter()
-                .any(|m| m.peer_id == discovered_peer && m.status == MemberStatus::Alive);
-            if let Some((prev_addr, prev_at)) = ctx.discovery_attempts.get(&addr.id)
-                && *prev_addr == addr
-                && (already_alive || prev_at.elapsed() < ctx.discovery_cooldown)
-            {
-                return;
-            }
-            ctx.discovery_attempts
-                .insert(addr.id, (addr.clone(), tokio::time::Instant::now()));
-            if let Err(err) = ctx.bridge.join_peers(vec![addr.id]).await {
-                debug!(
-                    "auto-discovery gossip join skipped for {}: {err}",
-                    addr.id.fmt_short()
-                );
-            }
-            let snap = ctx.engine.table().snapshot();
-            spawn_sync_rpc(
-                discovered_peer,
-                snap,
-                ctx.client.clone(),
-                ctx.internal_tx.clone(),
-                Arc::clone(&ctx.rpc_sem),
-            );
             Vec::new()
         }
         InternalMsg::ControlInbound {
@@ -527,48 +574,16 @@ async fn handle_internal_msg(
             msg,
             reply_tx,
         } => {
-            let _span = debug_span!(
-                "membermesh.actor.control_rx",
-                local = %ctx.local_peer.fmt_short(),
-                from = %from.fmt_short()
-            )
-            .entered();
-            let acts = ctx
-                .engine
-                .handle_input(now, EngineInput::ControlReceived { from, msg });
-            register_all_hints(&ctx.engine, &ctx.lookup);
+            let acts = receive_control(ctx, now, from, msg);
             if let Some(rtx) = reply_tx {
                 let reply = ControlMessage::PushPullSync(Box::new(ctx.engine.table().snapshot()));
                 answer(rtx, Some(reply));
             }
             acts
         }
-        InternalMsg::ControlAsyncInput { from, msg } => {
-            let _span = debug_span!(
-                "membermesh.actor.control_rx",
-                local = %ctx.local_peer.fmt_short(),
-                from = %from.fmt_short()
-            )
-            .entered();
-            let acts = ctx
-                .engine
-                .handle_input(now, EngineInput::ControlReceived { from, msg });
-            register_all_hints(&ctx.engine, &ctx.lookup);
-            acts
-        }
+        InternalMsg::ControlAsyncInput { from, msg } => receive_control(ctx, now, from, msg),
     };
-    dispatch_actions(
-        actions,
-        &ctx.bridge,
-        &ctx.client,
-        &ctx.events_tx,
-        &ctx.internal_tx,
-        &ctx.rpc_sem,
-        &ctx.metrics,
-        next_wakeup,
-    )
-    .await;
-    record_cluster_metrics(ctx);
+    perform(ctx, actions, next_wakeup).await;
 }
 
 async fn handle_actor_cmd(
@@ -600,18 +615,7 @@ async fn handle_actor_cmd(
                 let actions = ctx
                     .engine
                     .handle_input(now, EngineInput::UpdateMetadata(metadata));
-                dispatch_actions(
-                    actions,
-                    &ctx.bridge,
-                    &ctx.client,
-                    &ctx.events_tx,
-                    &ctx.internal_tx,
-                    &ctx.rpc_sem,
-                    &ctx.metrics,
-                    next_wakeup,
-                )
-                .await;
-                record_cluster_metrics(ctx);
+                perform(ctx, actions, next_wakeup).await;
                 answer(reply, Ok(()));
             }
             .instrument(span)
@@ -640,18 +644,7 @@ async fn handle_actor_cmd(
             let span = info_span!("membermesh.actor.leave", local = %ctx.local_peer.fmt_short());
             async {
                 let actions = ctx.engine.handle_input(now, EngineInput::LocalLeave);
-                dispatch_actions(
-                    actions,
-                    &ctx.bridge,
-                    &ctx.client,
-                    &ctx.events_tx,
-                    &ctx.internal_tx,
-                    &ctx.rpc_sem,
-                    &ctx.metrics,
-                    next_wakeup,
-                )
-                .await;
-                record_cluster_metrics(ctx);
+                perform(ctx, actions, next_wakeup).await;
                 let snap = ctx.engine.table().snapshot();
                 let peers: Vec<PeerId> = ctx
                     .engine

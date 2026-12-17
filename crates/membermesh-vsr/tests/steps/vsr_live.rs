@@ -310,6 +310,23 @@ async fn crash_live_vsr_node(world: &mut VsrWorld, target: String) {
     world.live_crashed.push(target);
 }
 
+async fn wait_for_swim_members(world: &VsrWorld, names: &[String], count: usize) {
+    let deadline = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
+    loop {
+        let mut converged = true;
+        for name in names {
+            if world.meshes[name].members().await.map_or(0, |m| m.len()) < count {
+                converged = false;
+            }
+        }
+        if converged {
+            break;
+        }
+        assert!(Instant::now() < deadline, "SWIM convergence timeout");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
 #[then(
     regex = r#"^live VSR survivors elect "([^"]+)" in view (\d+) and commit "([^"]+)" preserving committed prefix$"#
 )]
@@ -468,20 +485,7 @@ async fn given_swim_vsr_autopilot_cluster(world: &mut VsrWorld, count: usize, cs
         runtimes.insert(name, runtime);
     }
 
-    let deadline = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
-    loop {
-        let mut converged = true;
-        for name in &names {
-            if world.meshes[name].members().await.map_or(0, |m| m.len()) < count {
-                converged = false;
-            }
-        }
-        if converged {
-            break;
-        }
-        assert!(Instant::now() < deadline, "SWIM convergence timeout");
-        tokio::time::sleep(Duration::from_millis(60)).await;
-    }
+    wait_for_swim_members(world, &names, count).await;
 
     world.live_cluster = Some(cluster);
     world.vsr_runtimes = runtimes;
@@ -802,6 +806,143 @@ fn given_isolated_blob_vsr_cluster(world: &mut VsrWorld, count: usize, csv: Stri
     world.live_order = names;
 }
 
+async fn spawn_blob_cluster(
+    names: &[String],
+    meter: &opentelemetry::metrics::Meter,
+) -> (
+    LocalIrohCluster,
+    BTreeMap<String, VsrRuntime<BlobKvStateMachine>>,
+    BTreeMap<String, LiveWalTempDir>,
+) {
+    let group_id = GroupId::from_label(b"bdd-live-streaming-snap");
+    let mut cluster = LocalIrohCluster::new();
+    let mut bound = Vec::with_capacity(names.len());
+    for name in names {
+        let (sk, ep) = cluster.bind_endpoint(name).await.expect("bind");
+        bound.push((name.clone(), sk, ep));
+    }
+    let voters: Vec<_> = bound
+        .iter()
+        .map(|(_, _, ep)| peer_id_from_endpoint(ep.id()))
+        .collect();
+    let replica_cfg = ReplicaConfig::new(voters).expect("replica config");
+    let matrix = cluster.matrix().clone();
+
+    let mut runtimes = BTreeMap::new();
+    let mut dirs = BTreeMap::new();
+    for (name, sk, ep) in bound {
+        let dir = LiveWalTempDir::new(&name);
+        let storage = FileWalStorage::open(&dir.path, WalLoadMode::Strict).expect("open wal");
+        let engine = VsrEngine::new(
+            group_id,
+            peer_id_from_endpoint(ep.id()),
+            replica_cfg.clone(),
+            super::stable_primary_config(),
+            BlobKvStateMachine::default(),
+            SimInstant(0),
+        )
+        .expect("engine");
+        let (prepared, proto) = VsrRuntime::prepare(
+            ep.clone(),
+            engine,
+            Box::new(storage),
+            VsrRuntimeConfig::new(group_id).with_rpc_timeout(Duration::from_secs(30)),
+        )
+        .expect("prepare");
+        let prepared = prepared.with_meter(meter.clone());
+
+        let router = iroh::protocol::Router::builder(ep.clone())
+            .accept(
+                VSR_ALPN,
+                PartitionedHandler::new(ep.id(), matrix.clone(), proto),
+            )
+            .spawn();
+        cluster.insert_node(&name, sk, ep, Some(router));
+        runtimes.insert(name.clone(), prepared.start());
+        dirs.insert(name, dir);
+    }
+    (cluster, runtimes, dirs)
+}
+
+/// Waits for `r1`, then compacts both survivors into a snapshot larger than two frames.
+async fn compact_survivors(runtimes: &BTreeMap<String, VsrRuntime<BlobKvStateMachine>>) {
+    let r1_wait = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
+    loop {
+        let st1 = runtimes["r1"].status().await.expect("r1 status");
+        if st1.commit_op >= OpNumber(4) && st1.applied_op >= OpNumber(4) {
+            break;
+        }
+        assert!(
+            Instant::now() < r1_wait,
+            "timed out waiting for r1 to apply op 4: {st1:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let compacted_r0 = runtimes["r0"].compact_now().await.expect("compact_now r0");
+    assert_eq!(compacted_r0, Some(OpNumber(4)));
+    let compacted_r1 = runtimes["r1"].compact_now().await.expect("compact_now r1");
+    assert_eq!(compacted_r1, Some(OpNumber(4)));
+    let r0_snap = runtimes["r0"]
+        .state_machine_snapshot()
+        .await
+        .expect("r0 snap");
+    assert!(
+        r0_snap.len() > DEFAULT_MAX_VSR_FRAME_BYTES * 2,
+        "expected > 512 KiB snapshot, got {} bytes",
+        r0_snap.len()
+    );
+}
+
+/// Commits 4 entries of 150 KiB: over twice `DEFAULT_MAX_VSR_FRAME_BYTES`.
+async fn commit_large_blobs(primary: &VsrRuntime<BlobKvStateMachine>) {
+    for seq in 1..=4_u64 {
+        let mut cmd = format!("blob-{seq:02}=").into_bytes();
+        let fill = u8::try_from(seq.saturating_mul(17)).unwrap();
+        cmd.extend(std::iter::repeat_n(fill, 150 * 1024));
+        let res = primary
+            .propose(ClientId(1), RequestId(seq), cmd)
+            .await
+            .expect("commit large blob");
+        assert_eq!(res.op, OpNumber(seq));
+    }
+}
+
+/// Waits until all three have applied op 5 and `r2` holds the same state as `r0`.
+async fn wait_for_streamed_snapshot(runtimes: &BTreeMap<String, VsrRuntime<BlobKvStateMachine>>) {
+    let deadline = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
+    loop {
+        let st0 = runtimes["r0"].status().await.expect("r0 status");
+        let st1 = runtimes["r1"].status().await.expect("r1 status");
+        let st2 = runtimes["r2"].status().await.expect("r2 status");
+        if st0.commit_op >= OpNumber(5)
+            && st0.applied_op >= OpNumber(5)
+            && st1.commit_op >= OpNumber(5)
+            && st1.applied_op >= OpNumber(5)
+            && st2.snapshot_op >= OpNumber(4)
+            && st2.commit_op >= OpNumber(5)
+            && st2.applied_op >= OpNumber(5)
+        {
+            let expected_snap = runtimes["r0"]
+                .state_machine_snapshot()
+                .await
+                .expect("r0 snap op 5");
+            let r2_snap = runtimes["r2"]
+                .state_machine_snapshot()
+                .await
+                .expect("r2 snap");
+            if r2_snap == expected_snap {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for r2 streamed snapshot convergence: r0={st0:?} r2={st2:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[when(
     "live VSR node \"r2\" is partitioned, primary \"r0\" commits 600 KiB across 4 ops, compacts, heals, and commits a tail op"
 )]
@@ -838,54 +979,8 @@ async fn run_isolated_blob_streaming_vsr_cluster(world: &mut VsrWorld) {
                 .expect("current_thread runtime");
 
             rt.block_on(async {
-                let group_id = GroupId::from_label(b"bdd-live-streaming-snap");
-                let mut cluster = LocalIrohCluster::new();
-                let mut bound = Vec::with_capacity(names.len());
-                for name in &names {
-                    let (sk, ep) = cluster.bind_endpoint(name).await.expect("bind");
-                    bound.push((name.clone(), sk, ep));
-                }
-                let voters: Vec<_> = bound
-                    .iter()
-                    .map(|(_, _, ep)| peer_id_from_endpoint(ep.id()))
-                    .collect();
-                let replica_cfg = ReplicaConfig::new(voters).expect("replica config");
+                let (cluster, runtimes, dirs) = spawn_blob_cluster(&names, &meter).await;
                 let matrix = cluster.matrix().clone();
-
-                let mut runtimes = BTreeMap::new();
-                let mut dirs = BTreeMap::new();
-                for (name, sk, ep) in bound {
-                    let dir = LiveWalTempDir::new(&name);
-                    let storage =
-                        FileWalStorage::open(&dir.path, WalLoadMode::Strict).expect("open wal");
-                    let engine = VsrEngine::new(
-                        group_id,
-                        peer_id_from_endpoint(ep.id()),
-                        replica_cfg.clone(),
-                        super::stable_primary_config(),
-                        BlobKvStateMachine::default(),
-                        SimInstant(0),
-                    )
-                    .expect("engine");
-                    let (prepared, proto) = VsrRuntime::prepare(
-                        ep.clone(),
-                        engine,
-                        Box::new(storage),
-                        VsrRuntimeConfig::new(group_id).with_rpc_timeout(Duration::from_secs(30)),
-                    )
-                    .expect("prepare");
-                    let prepared = prepared.with_meter(meter.clone());
-
-                    let router = iroh::protocol::Router::builder(ep.clone())
-                        .accept(
-                            VSR_ALPN,
-                            PartitionedHandler::new(ep.id(), matrix.clone(), proto),
-                        )
-                        .spawn();
-                    cluster.insert_node(&name, sk, ep, Some(router));
-                    runtimes.insert(name.clone(), prepared.start());
-                    dirs.insert(name, dir);
-                }
 
                 // Isolate r2 via PartitionMatrix before large commits.
                 let id_r0 = cluster.id("r0").expect("r0 id");
@@ -894,44 +989,9 @@ async fn run_isolated_blob_streaming_vsr_cluster(world: &mut VsrWorld) {
                 matrix.sever(id_r2, id_r0);
                 matrix.sever(id_r2, id_r1);
 
-                // Commit 4 entries * 150 KiB = 600 KiB (> 2x DEFAULT_MAX_VSR_FRAME_BYTES).
-                for seq in 1..=4_u64 {
-                    let mut cmd = format!("blob-{seq:02}=").into_bytes();
-                    let fill = u8::try_from(seq.saturating_mul(17)).unwrap();
-                    cmd.extend(std::iter::repeat_n(fill, 150 * 1024));
-                    let res = runtimes["r0"]
-                        .propose(ClientId(1), RequestId(seq), cmd)
-                        .await
-                        .expect("commit large blob");
-                    assert_eq!(res.op, OpNumber(seq));
-                }
+                commit_large_blobs(&runtimes["r0"]).await;
 
-                let r1_wait = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
-                loop {
-                    let st1 = runtimes["r1"].status().await.expect("r1 status");
-                    if st1.commit_op >= OpNumber(4) && st1.applied_op >= OpNumber(4) {
-                        break;
-                    }
-                    assert!(
-                        Instant::now() < r1_wait,
-                        "timed out waiting for r1 to apply op 4: {st1:?}"
-                    );
-                    tokio::time::sleep(Duration::from_millis(30)).await;
-                }
-
-                let compacted_r0 = runtimes["r0"].compact_now().await.expect("compact_now r0");
-                assert_eq!(compacted_r0, Some(OpNumber(4)));
-                let compacted_r1 = runtimes["r1"].compact_now().await.expect("compact_now r1");
-                assert_eq!(compacted_r1, Some(OpNumber(4)));
-                let r0_snap = runtimes["r0"]
-                    .state_machine_snapshot()
-                    .await
-                    .expect("r0 snap");
-                assert!(
-                    r0_snap.len() > DEFAULT_MAX_VSR_FRAME_BYTES * 2,
-                    "expected > 512 KiB snapshot, got {} bytes",
-                    r0_snap.len()
-                );
+                compact_survivors(&runtimes).await;
 
                 // Heal r2 and submit tail op cleanly even if isolated r2 bumped the cluster view.
                 matrix.heal_all();
@@ -950,37 +1010,7 @@ async fn run_isolated_blob_streaming_vsr_cluster(world: &mut VsrWorld) {
                 };
                 assert!(tail_op >= OpNumber(5));
 
-                let deadline = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
-                loop {
-                    let st0 = runtimes["r0"].status().await.expect("r0 status");
-                    let st1 = runtimes["r1"].status().await.expect("r1 status");
-                    let st2 = runtimes["r2"].status().await.expect("r2 status");
-                    if st0.commit_op >= OpNumber(5)
-                        && st0.applied_op >= OpNumber(5)
-                        && st1.commit_op >= OpNumber(5)
-                        && st1.applied_op >= OpNumber(5)
-                        && st2.snapshot_op >= OpNumber(4)
-                        && st2.commit_op >= OpNumber(5)
-                        && st2.applied_op >= OpNumber(5)
-                    {
-                        let expected_snap = runtimes["r0"]
-                            .state_machine_snapshot()
-                            .await
-                            .expect("r0 snap op 5");
-                        let r2_snap = runtimes["r2"]
-                            .state_machine_snapshot()
-                            .await
-                            .expect("r2 snap");
-                        if r2_snap == expected_snap {
-                            break;
-                        }
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "timed out waiting for r2 streamed snapshot convergence: r0={st0:?} r2={st2:?}"
-                    );
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
+                wait_for_streamed_snapshot(&runtimes).await;
 
                 for (_, rt) in runtimes {
                     rt.shutdown().await;
