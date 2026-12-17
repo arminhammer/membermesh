@@ -324,3 +324,103 @@ impl From<InvalidEndpointIdError> for RpcError {
         Self::with_cause(RpcKind::InvalidPeer, Some(Arc::new(err)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::backtrace::BacktraceStatus;
+
+    use super::*;
+    use crate::core::{ConfigError, PeerId};
+
+    fn source_message(error: &dyn Error) -> String {
+        error.source().map(ToString::to_string).unwrap_or_default()
+    }
+
+    #[test]
+    fn an_invalid_endpoint_id_keeps_the_reason_as_its_source() {
+        let error = InvalidEndpointIdError::new("not on the curve");
+        assert_eq!(error.to_string(), "invalid endpoint public key");
+        assert_eq!(source_message(&error), "not on the curve");
+        assert_ne!(error.backtrace().status(), BacktraceStatus::Unsupported);
+    }
+
+    #[test]
+    fn a_closed_actor_cannot_be_queried() {
+        let error = ClosedError::caused_by("channel closed");
+        assert_eq!(error.to_string(), "membermesh actor is closed");
+        assert_eq!(source_message(&error), "channel closed");
+        assert_ne!(error.backtrace().status(), BacktraceStatus::Unsupported);
+    }
+
+    #[test]
+    fn a_start_error_names_the_step_that_failed() {
+        let bind = StartError::bind("in use");
+        assert_eq!(
+            bind.to_string(),
+            "failed to start membermesh: could not bind the iroh endpoint"
+        );
+        assert!(bind.is_bind() && !bind.is_gossip());
+        assert_eq!(source_message(&bind), "in use");
+        assert_ne!(bind.backtrace().status(), BacktraceStatus::Unsupported);
+
+        let gossip = StartError::gossip("no topic");
+        assert!(gossip.is_gossip());
+        assert!(
+            gossip
+                .to_string()
+                .ends_with("subscribe to the gossip topic")
+        );
+
+        let claim = StartError::from(ClaimError::admission_denied(PeerId::from_bytes([1; 32])));
+        let founding = StartError::from(FoundingError::from(ConfigError::new("no suspicion")));
+        for error in [claim, founding] {
+            assert!(
+                error
+                    .to_string()
+                    .ends_with("could not create the local membership claim")
+            );
+            assert!(error.source().is_some());
+        }
+    }
+
+    #[test]
+    fn an_update_error_names_what_failed() {
+        let closed = UpdateError::closed_by("gone");
+        assert!(closed.is_closed() && !closed.is_gossip());
+        assert_eq!(
+            closed.to_string(),
+            "membership update failed: membermesh actor is closed"
+        );
+        assert_ne!(closed.backtrace().status(), BacktraceStatus::Unsupported);
+        let gossip = UpdateError::gossip("lagged");
+        assert!(gossip.is_gossip());
+        assert!(gossip.to_string().ends_with("gossip failed"));
+        assert_eq!(source_message(&gossip), "lagged");
+        let claim = UpdateError::from(ClaimError::admission_denied(PeerId::from_bytes([1; 32])));
+        assert!(claim.to_string().ends_with("sign or verify a claim"));
+        let wire = UpdateError::from(WireError::empty());
+        assert!(wire.to_string().ends_with("encode the gossip frame"));
+    }
+
+    #[test]
+    fn an_rpc_error_names_what_failed() {
+        let closed = RpcError::closed();
+        assert_eq!(
+            closed.to_string(),
+            "control RPC failed: no control handler is running"
+        );
+        assert!(closed.source().is_none());
+        assert_ne!(closed.backtrace().status(), BacktraceStatus::Unsupported);
+        let timeout = RpcError::timeout("5s");
+        assert!(timeout.is_timeout() && !timeout.is_transport() && !timeout.is_wire());
+        assert!(timeout.to_string().ends_with("timed out"));
+        let transport = RpcError::transport("reset");
+        assert!(transport.is_transport());
+        assert!(transport.to_string().ends_with("transport error"));
+        let wire = RpcError::from(WireError::empty());
+        assert!(wire.is_wire());
+        assert!(wire.to_string().ends_with("invalid control frame"));
+        let peer = RpcError::from(InvalidEndpointIdError::new("bad"));
+        assert!(peer.to_string().ends_with("invalid peer identity"));
+    }
+}

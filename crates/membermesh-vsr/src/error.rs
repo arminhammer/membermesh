@@ -876,3 +876,280 @@ impl From<StorageError> for EngineError {
         Self::caused_by(EngineKind::Storage, err)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::backtrace::BacktraceStatus;
+
+    use super::*;
+
+    fn cause() -> io::Error {
+        io::Error::other("disk on fire")
+    }
+
+    /// The message of `error`, after checking that equality follows the kind alone.
+    fn message<E: Error + Clone + Eq + fmt::Debug>(error: &E) -> String {
+        assert_eq!(*error, error.clone());
+        error.to_string()
+    }
+
+    fn source_message(error: &dyn Error) -> String {
+        error.source().map(ToString::to_string).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_config_error_says_what_is_invalid() {
+        let error = ConfigError::invalid("no voters");
+        assert_eq!(message(&error), "invalid VSR configuration: no voters");
+        assert!(error.source().is_none());
+        assert_ne!(error.backtrace().status(), BacktraceStatus::Unsupported);
+    }
+
+    #[test]
+    fn a_wire_error_names_its_kind() {
+        let encode = WireError::encode(cause());
+        assert_eq!(message(&encode), "failed to encode VSR payload");
+        assert_eq!(source_message(&encode), "disk on fire");
+        let decode = WireError::decode(cause());
+        assert_eq!(message(&decode), "failed to decode VSR payload");
+
+        let large = WireError::frame_too_large(9, 8);
+        assert_eq!(message(&large), "VSR frame size 9 exceeds maximum 8 bytes");
+        assert!(large.is_frame_too_large());
+        let version = WireError::unsupported_version(2, 1);
+        assert_eq!(
+            message(&version),
+            "unsupported VSR wire version 2 (expected 1)"
+        );
+        assert!(version.is_unsupported_version());
+        let signature = WireError::invalid_signature("ab12".into());
+        assert_eq!(
+            message(&signature),
+            "invalid signature on VSR payload from ab12"
+        );
+        assert!(signature.is_invalid_signature());
+        let sender = WireError::sender_mismatch("ab".into(), "cd".into());
+        assert_eq!(
+            message(&sender),
+            "signer identity cd does not match claimed sender ab"
+        );
+        assert!(sender.is_sender_mismatch());
+        assert_ne!(sender.backtrace().status(), BacktraceStatus::Unsupported);
+        assert_eq!(source_message(&sender.because("why")), "why");
+    }
+
+    #[test]
+    fn a_snapshot_error_says_what_failed_validation() {
+        let error = SnapshotError::corrupt("short chunk");
+        assert_eq!(
+            message(&error),
+            "corrupt VSR snapshot payload or checksum mismatch: short chunk"
+        );
+        assert_ne!(error.backtrace().status(), BacktraceStatus::Unsupported);
+        assert_eq!(source_message(&error.because("why")), "why");
+    }
+
+    #[test]
+    fn a_state_machine_error_tells_compaction_from_failure() {
+        let failed = StateMachineError::failed("no table");
+        assert_eq!(message(&failed), "VSR state machine error: no table");
+        assert!(!failed.is_compacted());
+        let wrapped = StateMachineError::with_cause("no table", cause());
+        assert_eq!(source_message(&wrapped), "disk on fire");
+        let compacted = StateMachineError::compacted(1, 2);
+        assert_eq!(
+            message(&compacted),
+            "VSR state machine error: requested revision 1 has been compacted (floor: 2)"
+        );
+        assert!(compacted.is_compacted());
+        assert_ne!(compacted.backtrace().status(), BacktraceStatus::Unsupported);
+        assert_eq!(source_message(&failed.because("why")), "why");
+    }
+
+    #[test]
+    fn a_storage_error_tells_corruption_from_failure() {
+        let failed = StorageError::failed("no space");
+        assert_eq!(message(&failed), "VSR storage I/O error: no space");
+        assert!(!failed.is_corrupt());
+        let corrupt = StorageError::corrupt("bad crc");
+        assert_eq!(message(&corrupt), "corrupt VSR durable storage: bad crc");
+        assert!(corrupt.is_corrupt());
+        let from_io = StorageError::from(cause());
+        assert_eq!(source_message(&from_io), "disk on fire");
+        assert_ne!(from_io.backtrace().status(), BacktraceStatus::Unsupported);
+        assert_eq!(source_message(&failed.because("why")), "why");
+    }
+
+    #[test]
+    fn a_transport_error_names_its_kind() {
+        let closed = TransportError::closed();
+        assert_eq!(message(&closed), "VSR runtime is closed");
+        assert!(closed.is_closed());
+        let timeout = TransportError::timeout();
+        assert_eq!(message(&timeout), "VSR RPC timed out");
+        assert!(timeout.is_timeout());
+        let connection = TransportError::connection(cause());
+        assert_eq!(message(&connection), "VSR transport error: disk on fire");
+        let unreachable = TransportError::unreachable_peer("no route");
+        assert_eq!(message(&unreachable), "VSR transport error: no route");
+        let missing = TransportError::not_found("op 4".into());
+        assert_eq!(message(&missing), "VSR peer has no such snapshot: op 4");
+        assert!(missing.is_not_found());
+        let wire = TransportError::from(WireError::decode(cause()));
+        assert_eq!(message(&wire), "VSR peer exchanged an invalid frame");
+        let snapshot = TransportError::from(SnapshotError::corrupt("short"));
+        assert_eq!(message(&snapshot), "VSR snapshot transfer was corrupt");
+        assert_ne!(snapshot.backtrace().status(), BacktraceStatus::Unsupported);
+        assert_eq!(source_message(&closed.because("why")), "why");
+    }
+
+    macro_rules! assert_client_error {
+        ($name:ident, $operation:literal) => {{
+            let primary = PeerId::from_bytes([7; 32]);
+            let view = ViewNumber(3);
+            let not_primary = $name::not_primary(view, Some(primary));
+            assert_eq!(message(&not_primary), "replica is not primary in view 3");
+            assert!(not_primary.is_not_primary());
+            assert_eq!(not_primary.primary(), Some(primary));
+            let not_normal = $name::not_normal(ReplicaStatus::ViewChange);
+            assert_eq!(
+                message(&not_normal),
+                "replica is not in Normal status (current: ViewChange)"
+            );
+            assert!(not_normal.is_not_normal());
+            assert_eq!(not_normal.primary(), None);
+            let timeout = $name::timeout();
+            assert_eq!(message(&timeout), concat!("VSR ", $operation, " timed out"));
+            assert!(timeout.is_timeout());
+            let closed = $name::closed();
+            assert_eq!(message(&closed), "VSR runtime is closed");
+            assert!(closed.is_closed());
+            let storage = $name::from(StorageError::failed("no space"));
+            assert_eq!(
+                message(&storage),
+                concat!("VSR ", $operation, " refused: durable storage failed")
+            );
+            assert!(storage.is_storage());
+            assert_eq!(source_message(&storage), "VSR storage I/O error: no space");
+            assert_ne!(storage.backtrace().status(), BacktraceStatus::Unsupported);
+            assert_eq!(source_message(&closed.because("why")), "why");
+        }};
+    }
+
+    #[test]
+    fn a_propose_error_names_its_kind() {
+        assert_client_error!(ProposeError, "write");
+        let pending = ProposeError::reconfiguration_in_progress();
+        assert_eq!(
+            message(&pending),
+            "VSR epoch reconfiguration already in progress"
+        );
+        assert_eq!(
+            message(&ProposeError::overloaded()),
+            "too many VSR writes in flight"
+        );
+        assert_eq!(
+            message(&ProposeError::rejected("full".into())),
+            "primary rejected the write: full"
+        );
+        assert_eq!(
+            message(&ProposeError::from(WireError::decode(cause()))),
+            "failed to encode the write"
+        );
+    }
+
+    #[test]
+    fn a_read_error_names_its_kind() {
+        assert_client_error!(ReadError, "read");
+        let expired = ReadError::lease_expired();
+        assert_eq!(message(&expired), "VSR leader lease expired or unconfirmed");
+        assert!(expired.is_lease_expired());
+        assert_eq!(
+            message(&ReadError::rejected("stale".into())),
+            "primary rejected the read: stale"
+        );
+        assert_eq!(
+            message(&ReadError::from(StateMachineError::failed("gone"))),
+            "could not read the VSR state machine"
+        );
+    }
+
+    #[test]
+    fn a_reconfigure_error_names_its_kind() {
+        assert_client_error!(ReconfigureError, "reconfiguration");
+        let pending = ReconfigureError::in_progress();
+        assert!(pending.is_in_progress());
+        assert_eq!(
+            message(&pending),
+            "VSR epoch reconfiguration already in progress"
+        );
+        assert_eq!(
+            message(&ReconfigureError::invalid("two primaries")),
+            "invalid VSR configuration: two primaries"
+        );
+    }
+
+    #[test]
+    fn a_transport_failure_keeps_its_meaning_for_the_client() {
+        let cases = [
+            (TransportError::timeout(), "timed out"),
+            (TransportError::closed(), "VSR runtime is closed"),
+            (TransportError::unreachable_peer("x"), "could not forward"),
+        ];
+        for (transport, expected) in cases {
+            let propose = ProposeError::from(transport.clone());
+            assert!(message(&propose).contains(expected), "{propose}");
+            let read = ReadError::from(transport);
+            assert!(message(&read).contains(expected), "{read}");
+        }
+    }
+
+    #[test]
+    fn a_closed_runtime_cannot_be_queried() {
+        let error = RuntimeClosedError::closed();
+        assert_eq!(message(&error), "VSR runtime is closed");
+        assert_ne!(error.backtrace().status(), BacktraceStatus::Unsupported);
+        assert_eq!(source_message(&error.because("why")), "why");
+    }
+
+    #[test]
+    fn a_compact_error_names_its_kind() {
+        let closed = CompactError::closed();
+        assert_eq!(message(&closed), "VSR runtime is closed");
+        assert!(!closed.is_storage());
+        assert_eq!(
+            message(&CompactError::unknown_replica("r9")),
+            "unknown replica `r9`"
+        );
+        let storage = CompactError::from(StorageError::failed("no space"));
+        assert_eq!(message(&storage), "VSR compaction could not be persisted");
+        assert!(storage.is_storage());
+        let state = CompactError::from(StateMachineError::failed("gone"));
+        assert_eq!(
+            message(&state),
+            "VSR state machine could not produce a snapshot"
+        );
+        assert!(state.is_state_machine());
+        assert_ne!(state.backtrace().status(), BacktraceStatus::Unsupported);
+        assert_eq!(source_message(&closed.because("why")), "why");
+    }
+
+    #[test]
+    fn an_engine_error_names_its_cause() {
+        let config = EngineError::from(ConfigError::invalid("no voters"));
+        assert!(config.is_config());
+        assert_eq!(
+            message(&config),
+            "could not build the VSR engine: invalid configuration"
+        );
+        assert_eq!(
+            message(&EngineError::from(StateMachineError::failed("gone"))),
+            "could not build the VSR engine: state could not be restored"
+        );
+        assert_eq!(
+            message(&EngineError::from(StorageError::failed("gone"))),
+            "could not build the VSR engine: durable storage failed"
+        );
+        assert_ne!(config.backtrace().status(), BacktraceStatus::Unsupported);
+    }
+}

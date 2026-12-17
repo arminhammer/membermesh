@@ -419,3 +419,103 @@ impl fmt::Display for FoundingError {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::backtrace::BacktraceStatus;
+
+    use super::*;
+
+    fn peer(byte: u8) -> PeerId {
+        PeerId::from_bytes([byte; 32])
+    }
+
+    fn decode_failure() -> postcard::Error {
+        postcard::Error::DeserializeUnexpectedEnd
+    }
+
+    #[test]
+    fn a_size_limit_error_reports_what_was_too_large() {
+        let metadata = SizeLimitError::new(SizeLimitKind::Metadata, 9, 8);
+        assert_eq!(
+            metadata.to_string(),
+            "member metadata size 9 exceeds maximum 8 bytes"
+        );
+        assert!(metadata.is_metadata() && !metadata.is_addr_hint());
+        assert_eq!((metadata.size(), metadata.max()), (9, 8));
+        assert!(metadata.source().is_none());
+        assert_ne!(metadata.backtrace().status(), BacktraceStatus::Unsupported);
+        let hint = SizeLimitError::new(SizeLimitKind::AddrHint, 9, 8);
+        assert!(hint.is_addr_hint());
+        assert!(hint.to_string().starts_with("address hint"));
+    }
+
+    #[test]
+    fn a_claim_error_says_why_the_claim_was_rejected() {
+        let signature = ClaimError::invalid_signature(peer(1));
+        assert!(signature.is_invalid_signature());
+        assert!(
+            signature
+                .to_string()
+                .starts_with("invalid signature for peer")
+        );
+        let denied = ClaimError::admission_denied(peer(1));
+        assert!(denied.is_admission_denied());
+        assert!(denied.to_string().starts_with("cluster admission denied"));
+        let mismatch = ClaimError::subject_mismatch(peer(1), peer(2));
+        assert!(mismatch.is_subject_mismatch());
+        assert!(mismatch.to_string().contains("does not match signer"));
+        let encode = ClaimError::encode(decode_failure());
+        assert_eq!(encode.to_string(), "failed to encode claim for signing");
+        assert!(encode.source().is_some());
+        assert_ne!(encode.backtrace().status(), BacktraceStatus::Unsupported);
+        let explained = denied.because("not on the list");
+        assert_eq!(
+            explained.source().map(ToString::to_string),
+            Some("not on the list".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_wire_error_says_what_was_wrong_with_the_frame() {
+        let empty = WireError::empty();
+        assert!(empty.is_decode());
+        assert_eq!(empty.to_string(), "wire decoding failed: empty frame");
+        let large = WireError::frame_too_large(9, 8);
+        assert!(large.is_frame_too_large());
+        assert_eq!(
+            large.to_string(),
+            "wire frame size 9 exceeds maximum 8 bytes"
+        );
+        let version = WireError::unsupported_version(3);
+        assert!(version.is_unsupported_version());
+        assert_eq!(version.to_string(), "unsupported wire protocol version 3");
+        let encode = WireError::encode(decode_failure());
+        assert_eq!(encode.to_string(), "wire encoding failed");
+        let decode = WireError::decode(decode_failure());
+        assert!(decode.is_decode());
+        assert_eq!(decode.to_string(), "wire decoding failed");
+        assert!(decode.source().is_some());
+        assert_ne!(decode.backtrace().status(), BacktraceStatus::Unsupported);
+        let wrapped = empty.caused_by(decode_failure());
+        assert!(wrapped.source().is_some());
+    }
+
+    #[test]
+    fn a_founding_error_says_whether_config_or_claim_failed() {
+        let config = ConfigError::new("no suspicion");
+        assert_eq!(config.reason(), "no suspicion");
+        assert_eq!(
+            config.to_string(),
+            "invalid protocol configuration: no suspicion"
+        );
+        assert_ne!(config.backtrace().status(), BacktraceStatus::Unsupported);
+        let founding = FoundingError::from(config);
+        assert!(founding.is_config() && !founding.is_claim());
+        assert!(founding.to_string().ends_with("invalid configuration"));
+        assert_ne!(founding.backtrace().status(), BacktraceStatus::Unsupported);
+        let claim = FoundingError::from(ClaimError::admission_denied(peer(1)));
+        assert!(claim.is_claim());
+        assert!(claim.to_string().ends_with("claim rejected"));
+    }
+}
