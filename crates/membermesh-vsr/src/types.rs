@@ -587,3 +587,101 @@ impl VsrConfig {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(byte: u8) -> PeerId {
+        PeerId::from_bytes([byte; 32])
+    }
+
+    #[test]
+    fn a_group_id_prints_as_hex() {
+        let group = GroupId::from([0xab; 32]);
+        assert_eq!(group.as_bytes(), &[0xab; 32]);
+        assert_eq!(group.to_string(), "ab".repeat(32));
+        assert_eq!(group.fmt_short(), "ababababab");
+        assert_eq!(format!("{group:?}"), "GroupId(ababababab)");
+    }
+
+    #[test]
+    fn counters_print_their_value_and_saturate() {
+        assert_eq!(EpochNumber(1).next().to_string(), "2");
+        assert_eq!(ViewNumber(1).next().to_string(), "2");
+        assert_eq!(OpNumber(1).next().to_string(), "2");
+        assert_eq!(RequestId(1).next().to_string(), "2");
+        assert_eq!(PersistId(1).next().to_string(), "2");
+        assert_eq!(ClientId(7).to_string(), "7");
+        assert_eq!(OpNumber(u64::MAX).next(), OpNumber(u64::MAX));
+    }
+
+    #[test]
+    fn a_voter_set_must_be_non_empty_and_distinct() {
+        let empty = ReplicaConfig::new(Vec::new()).expect_err("no voters");
+        assert!(empty.to_string().contains("at least one replica"));
+        let duplicate = ReplicaConfig::new(vec![peer(1), peer(1)]).expect_err("duplicate");
+        assert!(duplicate.to_string().contains("duplicate voter"));
+        let config = ReplicaConfig::new(vec![peer(1), peer(2), peer(3)]).expect("three voters");
+        assert!(!config.is_empty());
+        assert_eq!(config.replica_index(peer(2)), Some(1));
+        assert_eq!(config.replica_index(peer(9)), None);
+    }
+
+    #[test]
+    fn a_snapshot_descriptor_bounds_its_chunks() {
+        let mut descriptor =
+            SnapshotDescriptor::from_bytes(OpNumber(1), EpochNumber(0), b"abcde", 2);
+        assert_eq!(descriptor.chunk_count(), Some(3));
+        assert_eq!(descriptor.expected_chunk_len(2), Some(1));
+        assert_eq!(descriptor.expected_chunk_len(3), None);
+        descriptor.total_bytes = 0;
+        assert_eq!(descriptor.chunk_count(), Some(0));
+        descriptor.chunk_size = 0;
+        assert_eq!(descriptor.chunk_count(), None);
+    }
+
+    #[test]
+    fn the_default_timing_is_the_lan_preset() {
+        assert_eq!(VsrConfig::default(), VsrConfig::lan());
+        assert_eq!(
+            VsrConfig::lan()
+                .with_max_snapshot_bytes(1 << 20)
+                .max_snapshot_bytes,
+            1 << 20
+        );
+    }
+
+    #[test]
+    fn each_broken_timing_invariant_is_reported() {
+        let cases: [(fn(&mut VsrConfig), &str); 8] = [
+            (
+                |c| c.heartbeat_interval_ms = 0,
+                "heartbeat_interval_ms must",
+            ),
+            (
+                |c| c.view_change_timeout_ms = 1,
+                "view_change_timeout_ms must",
+            ),
+            (|c| c.lease_duration_ms = 10_000, "lease_duration_ms must"),
+            (|c| c.max_frame_bytes = 1, "max_frame_bytes must"),
+            (
+                |c| c.max_inflight_prepares = 0,
+                "max_inflight_prepares must",
+            ),
+            (|c| c.snapshot_chunk_bytes = 1, "at least 256 bytes"),
+            (
+                |c| c.snapshot_chunk_bytes = c.max_frame_bytes,
+                "framing overhead",
+            ),
+            (|c| c.max_snapshot_bytes = 1, "max_snapshot_bytes must"),
+        ];
+        for (break_it, expected) in cases {
+            let mut config = VsrConfig::lan();
+            break_it(&mut config);
+            let error = config.validate().expect_err(expected);
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert!(VsrConfig::lan().validate().is_ok());
+    }
+}

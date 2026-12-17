@@ -469,3 +469,70 @@ mod sig_bytes {
         deserializer.deserialize_bytes(SigVisitor)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(byte: u8) -> PeerId {
+        PeerId::from_bytes([byte; 32])
+    }
+
+    #[test]
+    fn identifiers_print_as_hex_and_numbers() {
+        let id = PeerId::from([0x0f; 32]);
+        assert_eq!(id.as_ref(), &[0x0f; 32]);
+        assert_eq!(id.to_string(), "0f".repeat(32));
+        assert_eq!(format!("{id:?}"), "PeerId(0f0f0f0f0f)");
+        assert_eq!(SessionId(255).to_string(), "00000000000000ff");
+        assert_eq!(Incarnation(1).next().to_string(), "2");
+    }
+
+    #[test]
+    fn each_member_status_has_a_label() {
+        let labels = [
+            MemberStatus::Alive,
+            MemberStatus::Suspect,
+            MemberStatus::Dead,
+            MemberStatus::Left,
+        ]
+        .map(|status| status.to_string());
+        assert_eq!(labels, ["Alive", "Suspect", "Dead", "Left"]);
+    }
+
+    #[test]
+    fn oversized_bytes_are_refused_when_decoded_too() {
+        let hint = AddrHint::try_new(vec![0; MAX_ADDR_HINT_BYTES + 1]).expect_err("too long");
+        assert!(hint.is_addr_hint());
+        let long = postcard::to_allocvec(&vec![0_u8; MAX_METADATA_BYTES + 1]).expect("encode");
+        assert!(postcard::from_bytes::<MemberMetadata>(&long).is_err());
+        assert!(postcard::from_bytes::<AddrHint>(&long).is_err());
+    }
+
+    #[test]
+    fn an_alert_cannot_be_signed_for_another_reporter() {
+        let signer = crate::IrohSigner::new(iroh::SecretKey::generate());
+        let payload = IndirectAlertPayload {
+            subject: peer(1),
+            session_id: SessionId(1),
+            incarnation: Incarnation(0),
+            join_seq: 1,
+            kind: IndirectKind::Suspect,
+            reporter: peer(2),
+        };
+        let error = SignedIndirectAlert::sign(payload, &signer).expect_err("wrong reporter");
+        assert!(error.is_subject_mismatch());
+    }
+
+    #[test]
+    fn a_signature_of_the_wrong_length_is_refused() {
+        #[derive(Serialize, Deserialize, Debug)]
+        struct Signature(#[serde(with = "sig_bytes")] [u8; 64]);
+
+        let short = postcard::to_allocvec(&vec![0_u8; 3]).expect("encode");
+        assert!(postcard::from_bytes::<Signature>(&short).is_err());
+        let number = serde::de::value::U8Deserializer::<serde::de::value::Error>::new(7);
+        let wrong_type = sig_bytes::deserialize(number).expect_err("not bytes");
+        assert!(wrong_type.to_string().contains("64-byte Ed25519 signature"));
+    }
+}
