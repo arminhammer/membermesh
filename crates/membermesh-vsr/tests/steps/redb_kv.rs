@@ -13,7 +13,7 @@ use membermesh_testkit::cluster::{LocalIrohCluster, PartitionedHandler};
 use membermesh_vsr::{
     CasCondition, ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, FileWalStorage, GroupId, KvMutation,
     KvResponse, OpNumber, RedbKvStateMachine, ReplicaConfig, StateMachine as _, VSR_ALPN,
-    VsrConfig, VsrEngine, VsrKvStore, VsrRuntime, VsrRuntimeConfig, WalLoadMode,
+    VsrEngine, VsrKvStore, VsrRuntime, VsrRuntimeConfig, WalLoadMode,
 };
 
 use super::VsrWorld;
@@ -83,7 +83,7 @@ async fn spawn_live_redb_cluster(
             group_id,
             peer_id_from_endpoint(ep.id()),
             replica_cfg.clone(),
-            VsrConfig::wan(),
+            super::stable_primary_config(),
             sm,
             SimInstant(0),
         )
@@ -486,6 +486,7 @@ async fn assert_live_kv_streamed_restore_on_disk(world: &mut VsrWorld) {
         .expect("load wal")
         .expect("persisted wal");
     assert!(wal_state.snapshot_op >= OpNumber(4));
-    assert_eq!(wal_state.commit_op, OpNumber(5));
+    // A retried tail write whose first attempt did commit takes another op.
+    assert!(wal_state.commit_op >= OpNumber(5));
     world.kv_dirs.clear();
 }

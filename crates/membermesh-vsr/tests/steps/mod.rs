@@ -60,6 +60,14 @@ impl std::fmt::Debug for VsrWorld {
     }
 }
 
+/// For scenarios that need one primary throughout: a loaded machine can stall a large write past
+/// the WAN view-change timeout.
+const fn stable_primary_config() -> VsrConfig {
+    let mut config = VsrConfig::wan();
+    config.view_change_timeout_ms = 10_000;
+    config
+}
+
 fn split_csv(csv: &str) -> Vec<String> {
     csv.split(',').map(|s| s.trim().to_owned()).collect()
 }

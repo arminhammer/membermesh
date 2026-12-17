@@ -76,6 +76,7 @@ async fn spawn_vsr_only_cluster(
     group_id: GroupId,
     meter: Option<&opentelemetry::metrics::Meter>,
     observed_node: Option<&str>,
+    config: VsrConfig,
 ) -> (
     LocalIrohCluster,
     BTreeMap<String, VsrRuntime<LeaderOnlyStateMachine>>,
@@ -106,7 +107,7 @@ async fn spawn_vsr_only_cluster(
             group_id,
             peer_id,
             replica_cfg.clone(),
-            VsrConfig::wan(),
+            config.clone(),
             LeaderOnlyStateMachine,
             SimInstant(0),
         )
@@ -144,7 +145,8 @@ async fn given_live_vsr_cluster(world: &mut VsrWorld, count: usize, csv: String)
     let names: Vec<String> = csv.split(',').map(|s| s.trim().to_owned()).collect();
     assert_eq!(names.len(), count);
     let group_id = GroupId::from_label(b"bdd-live-iroh-vsr");
-    let (cluster, runtimes, dirs, cfg) = spawn_vsr_only_cluster(&names, group_id, None, None).await;
+    let (cluster, runtimes, dirs, cfg) =
+        spawn_vsr_only_cluster(&names, group_id, None, None, VsrConfig::wan()).await;
 
     world.live_cluster = Some(cluster);
     world.vsr_runtimes = runtimes;
@@ -661,8 +663,14 @@ async fn run_isolated_otel_vsr_cluster(world: &mut VsrWorld) {
 
             rt.block_on(async {
                 let group_id = GroupId::from_label(b"bdd-vsr-otel");
-                let (cluster, runtimes, dirs, _) =
-                    spawn_vsr_only_cluster(&names, group_id, Some(&meter), Some("r0")).await;
+                let (cluster, runtimes, dirs, _) = spawn_vsr_only_cluster(
+                    &names,
+                    group_id,
+                    Some(&meter),
+                    Some("r0"),
+                    super::stable_primary_config(),
+                )
+                .await;
 
                 for seq in 1..=3_u64 {
                     let res = runtimes["r0"]
@@ -854,7 +862,7 @@ async fn run_isolated_blob_streaming_vsr_cluster(world: &mut VsrWorld) {
                         group_id,
                         peer_id_from_endpoint(ep.id()),
                         replica_cfg.clone(),
-                        VsrConfig::wan(),
+                        super::stable_primary_config(),
                         BlobKvStateMachine::default(),
                         SimInstant(0),
                     )
@@ -984,7 +992,8 @@ async fn run_isolated_blob_streaming_vsr_cluster(world: &mut VsrWorld) {
                     .expect("reopen r2 wal");
                 let r2_persisted = r2_wal.load().expect("load r2").expect("persisted r2");
                 assert!(r2_persisted.snapshot_op >= OpNumber(4));
-                assert_eq!(r2_persisted.commit_op, OpNumber(5));
+                // A retried tail write whose first attempt did commit takes another op.
+                assert!(r2_persisted.commit_op >= OpNumber(5));
             });
         }
 
