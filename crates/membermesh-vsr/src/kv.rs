@@ -417,34 +417,8 @@ impl RedbKvStateMachine {
     }
 }
 
-impl StateMachine for RedbKvStateMachine {
-    type Output = KvResponse;
-
-    fn apply(&mut self, token: FencingToken, command: &[u8]) -> Self::Output {
-        match self.apply_inner(token, command) {
-            Ok(resp) => resp,
-            Err(err) => KvResponse::Rejected {
-                reason: err.to_string(),
-            },
-        }
-    }
-
-    fn snapshot(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        if self.write_snapshot(&mut out).is_err() {
-            return Vec::new();
-        }
-        out
-    }
-
-    fn restore(&mut self, snapshot: &[u8]) -> Result<(), StateMachineError> {
-        if snapshot.is_empty() {
-            return self.reset_empty();
-        }
-        self.read_snapshot(&mut Cursor::new(snapshot))
-    }
-
-    fn write_snapshot(&self, writer: &mut dyn Write) -> Result<(), StateMachineError> {
+impl RedbKvStateMachine {
+    fn encode_snapshot(&self, writer: &mut dyn Write) -> Result<(), StateMachineError> {
         let read_txn = self.db.begin_read().map_err(map_redb_err)?;
         let current = read_txn.open_table(KV_CURRENT).map_err(map_redb_err)?;
         let history = read_txn.open_table(KV_HISTORY).map_err(map_redb_err)?;
@@ -493,7 +467,7 @@ impl StateMachine for RedbKvStateMachine {
             .map_err(|err| StateMachineError::with_cause("I/O failed", err))
     }
 
-    fn read_snapshot(&mut self, reader: &mut dyn Read) -> Result<(), StateMachineError> {
+    fn decode_snapshot(&mut self, reader: &mut dyn Read) -> Result<(), StateMachineError> {
         let mut header = [0u8; SNAPSHOT_HEADER_LEN];
         reader.read_exact(&mut header).map_err(|err| {
             StateMachineError::failed(format!("truncated KV snapshot header: {err}"))
@@ -569,6 +543,34 @@ impl StateMachine for RedbKvStateMachine {
         }
         write_txn.commit().map_err(map_redb_err)?;
         Ok(())
+    }
+}
+
+impl StateMachine for RedbKvStateMachine {
+    type Output = KvResponse;
+
+    fn apply(&mut self, token: FencingToken, command: &[u8]) -> Self::Output {
+        match self.apply_inner(token, command) {
+            Ok(resp) => resp,
+            Err(err) => KvResponse::Rejected {
+                reason: err.to_string(),
+            },
+        }
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.encode_snapshot(&mut out).is_err() {
+            return Vec::new();
+        }
+        out
+    }
+
+    fn restore(&mut self, snapshot: &[u8]) -> Result<(), StateMachineError> {
+        if snapshot.is_empty() {
+            return self.reset_empty();
+        }
+        self.decode_snapshot(&mut Cursor::new(snapshot))
     }
 }
 
@@ -1669,11 +1671,9 @@ mod tests {
         assert_eq!(disk_reopened.reader().compacted_revision().unwrap(), 2);
         assert_eq!(disk_reopened.reader().last_fencing_token().unwrap(), tok(5));
 
-        // Restore into an independent in-memory DB via streaming read_snapshot.
+        // Restore into an independent in-memory DB.
         let mut target = RedbKvStateMachine::in_memory().expect("in_memory");
-        target
-            .read_snapshot(&mut Cursor::new(&snap_bytes))
-            .expect("read_snapshot");
+        target.restore(&snap_bytes).expect("restore");
         assert_eq!(target.snapshot(), snap_bytes);
         assert_eq!(
             target.reader().get(b"k-3").unwrap().unwrap().value,
