@@ -936,7 +936,10 @@ impl<S: StateMachine> VsrEngine<S> {
     /// Returns `true` if this replica holds an active quorum-backed primary lease at `now`.
     #[must_use]
     pub fn is_lease_valid(&self, now: SimInstant) -> bool {
-        self.is_primary() && self.lease_valid_until.is_some_and(|until| now.0 < until.0)
+        // A single voter is its own quorum: no other primary can exist, however late its timer.
+        self.is_primary()
+            && (self.config.len() == 1
+                || self.lease_valid_until.is_some_and(|until| now.0 < until.0))
     }
 
     /// Returns a reference to the deterministic state machine.
@@ -3730,6 +3733,34 @@ mod tests {
         let cfg = ReplicaConfig::new(signers.iter().map(ClaimSigner::peer_id).collect())
             .expect("valid config");
         (signers, cfg)
+    }
+
+    #[test]
+    fn a_single_voter_keeps_its_lease_when_its_timer_runs_late() {
+        let signer = Ed25519Signer::from_seed([1u8; 32]);
+        let config = ReplicaConfig::new(vec![signer.peer_id()]).expect("one voter");
+        let mut only = VsrEngine::new(
+            GroupId::from_label(b"unit-group"),
+            signer.peer_id(),
+            config,
+            VsrConfig::lan(),
+            LeaderOnlyStateMachine,
+            SimInstant(0),
+        )
+        .expect("init");
+
+        let actions = only.handle_input(
+            SimInstant(60_000),
+            VsrInput::RequestLeasedRead { read_id: 7 },
+            &signer,
+            &Ed25519Verifier,
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, VsrAction::LinearizableReadReady { read_id: 7, .. })),
+            "{actions:?}"
+        );
     }
 
     #[test]
