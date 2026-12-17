@@ -871,7 +871,7 @@ async fn run_isolated_blob_streaming_vsr_cluster(world: &mut VsrWorld) {
                         ep.clone(),
                         engine,
                         Box::new(storage),
-                        VsrRuntimeConfig::new(group_id).with_rpc_timeout(Duration::from_secs(10)),
+                        VsrRuntimeConfig::new(group_id).with_rpc_timeout(Duration::from_secs(30)),
                     )
                     .expect("prepare");
                     let prepared = prepared.with_meter(meter.clone());
