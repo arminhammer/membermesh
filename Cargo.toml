@@ -86,7 +86,7 @@ membermesh-vsr = { path = "crates/membermesh-vsr", version = "0.1.0" }
 n0-future = "0.3"
 opentelemetry = { version = "0.33", default-features = false, features = ["metrics", "trace"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing", "metrics", "trace"] }
-postcard = { version = "1.1", features = ["alloc", "use-std"] }
+postcard = { version = "1.1", default-features = false, features = ["alloc", "use-std"] }
 proptest = "1.12"
 rand = { version = "0.10", features = ["chacha"] }
 redb = "5"

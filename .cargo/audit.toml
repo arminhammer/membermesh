@@ -1,0 +1,6 @@
+[advisories]
+ignore = [
+    # humantime is unmaintained. Reached only through the `cucumber` dev-dependency.
+    # Remove once a cucumber release drops it (still present in 0.23.0).
+    "RUSTSEC-2026-0542",
+]

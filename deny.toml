@@ -1,6 +1,14 @@
 [graph]
 all-features = true
 
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+ignore = [
+    # Dev-only through cucumber; keep in step with .cargo/audit.toml.
+    { id = "RUSTSEC-2026-0542", reason = "no cucumber release without humantime yet" },
+]
+
 [licenses]
 allow = [
     "Apache-2.0",
