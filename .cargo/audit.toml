@@ -3,4 +3,7 @@ ignore = [
     # humantime is unmaintained. Reached only through the `cucumber` dev-dependency.
     # Remove once a cucumber release drops it (still present in 0.23.0).
     "RUSTSEC-2026-0542",
+    # chrono is unmaintained. Reached through `iroh` -> `netwatch`; keep in step with deny.toml.
+    # Remove once an iroh release drops it.
+    "RUSTSEC-2026-0543",
 ]
