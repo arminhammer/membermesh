@@ -63,7 +63,11 @@ usage = 'arg "[base]" default="origin/main"'
 # Skipped only when the workspace has no library, which semver-checks rejects.
 run = '''
 if cargo metadata --no-deps --format-version 1 | grep -qE '"kind":\["(r?lib)"\]'; then
-    cargo semver-checks --workspace --all-features --baseline-rev "$usage_base"
+    # A worktree, not `--baseline-rev`: that cannot unpack the symlink under `.agents`.
+    base=$(mktemp -d)
+    trap 'git worktree remove --force "$base"' EXIT
+    git worktree add --quiet --detach "$base" "$usage_base"
+    cargo semver-checks --workspace --all-features --baseline-root "$base"
 fi
 '''
 
