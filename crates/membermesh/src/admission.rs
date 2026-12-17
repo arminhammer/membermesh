@@ -1,10 +1,10 @@
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
-use crate::core::{ClaimPolicy, CoreError, MemberClaim, SessionId};
+use crate::core::{ClaimError, ClaimPolicy, MemberClaim, SessionId};
 use iroh::EndpointId;
 use iroh_gossip::TopicId;
 
-use crate::{MemberMeshError, signer::endpoint_id_from_peer, telemetry::MeshMetrics};
+use crate::{signer::endpoint_id_from_peer, telemetry::MeshMetrics};
 
 const ADMISSION_DOMAIN: &[u8] = b"membermesh-admission-v1";
 
@@ -24,8 +24,8 @@ pub trait AdmissionPolicy: Send + Sync + fmt::Debug {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError::AdmissionDenied`] if the peer or credential is rejected.
-    fn verify_claim(&self, topic_id: TopicId, claim: &MemberClaim) -> Result<(), MemberMeshError>;
+    /// Returns [`ClaimError`] if the peer or credential is rejected.
+    fn verify_claim(&self, topic_id: TopicId, claim: &MemberClaim) -> Result<(), ClaimError>;
 }
 
 /// Default permissive [`AdmissionPolicy`] allowing any valid Ed25519 peer into the cluster.
@@ -33,11 +33,7 @@ pub trait AdmissionPolicy: Send + Sync + fmt::Debug {
 pub struct OpenAdmission;
 
 impl AdmissionPolicy for OpenAdmission {
-    fn verify_claim(
-        &self,
-        _topic_id: TopicId,
-        _claim: &MemberClaim,
-    ) -> Result<(), MemberMeshError> {
+    fn verify_claim(&self, _topic_id: TopicId, _claim: &MemberClaim) -> Result<(), ClaimError> {
         Ok(())
     }
 }
@@ -65,18 +61,14 @@ impl AllowListAdmission {
 }
 
 impl AdmissionPolicy for AllowListAdmission {
-    fn verify_claim(&self, _topic_id: TopicId, claim: &MemberClaim) -> Result<(), MemberMeshError> {
+    fn verify_claim(&self, _topic_id: TopicId, claim: &MemberClaim) -> Result<(), ClaimError> {
         let Ok(endpoint_id) = endpoint_id_from_peer(claim.subject) else {
-            return Err(MemberMeshError::AdmissionDenied {
-                peer_short: claim.subject.fmt_short(),
-            });
+            return Err(ClaimError::admission_denied(claim.subject));
         };
         if self.allowed.contains(&endpoint_id) {
             Ok(())
         } else {
-            Err(MemberMeshError::AdmissionDenied {
-                peer_short: claim.subject.fmt_short(),
-            })
+            Err(ClaimError::admission_denied(claim.subject))
         }
     }
 }
@@ -135,11 +127,9 @@ impl AdmissionPolicy for SharedSecretAdmission {
         Some(self.compute_token(topic_id, local_id.as_bytes(), session_id))
     }
 
-    fn verify_claim(&self, topic_id: TopicId, claim: &MemberClaim) -> Result<(), MemberMeshError> {
+    fn verify_claim(&self, topic_id: TopicId, claim: &MemberClaim) -> Result<(), ClaimError> {
         let Some(provided) = claim.admission_token else {
-            return Err(MemberMeshError::AdmissionDenied {
-                peer_short: claim.subject.fmt_short(),
-            });
+            return Err(ClaimError::admission_denied(claim.subject));
         };
         let expected = blake3::Hash::from(self.compute_token(
             topic_id,
@@ -149,9 +139,7 @@ impl AdmissionPolicy for SharedSecretAdmission {
         if blake3::Hash::from(provided) == expected {
             Ok(())
         } else {
-            Err(MemberMeshError::AdmissionDenied {
-                peer_short: claim.subject.fmt_short(),
-            })
+            Err(ClaimError::admission_denied(claim.subject))
         }
     }
 }
@@ -178,7 +166,7 @@ impl CorePolicyAdapter {
 }
 
 impl ClaimPolicy for CorePolicyAdapter {
-    fn authorize(&self, claim: &MemberClaim) -> Result<(), CoreError> {
+    fn authorize(&self, claim: &MemberClaim) -> Result<(), ClaimError> {
         if let Ok(()) = self.policy.verify_claim(self.topic_id, claim) {
             self.metrics.record_admission(true);
             tracing::debug!(
@@ -192,9 +180,7 @@ impl ClaimPolicy for CorePolicyAdapter {
                 peer = %claim.subject.fmt_short(),
                 "cluster admission denied"
             );
-            Err(CoreError::AdmissionDenied {
-                peer_short: claim.subject.fmt_short(),
-            })
+            Err(ClaimError::admission_denied(claim.subject))
         }
     }
 }

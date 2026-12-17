@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::CoreError;
+use super::{ClaimError, SizeLimitError, error::SizeLimitKind};
 
 /// Maximum allowed byte length for [`MemberMetadata`].
 ///
@@ -155,14 +155,15 @@ impl MemberMetadata {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::MetadataTooLarge`] if `bytes.len() > MAX_METADATA_BYTES`.
-    pub fn try_new(bytes: impl Into<Vec<u8>>) -> Result<Self, CoreError> {
+    /// Returns [`SizeLimitError`] if `bytes.len() > MAX_METADATA_BYTES`.
+    pub fn try_new(bytes: impl Into<Vec<u8>>) -> Result<Self, SizeLimitError> {
         let bytes = bytes.into();
         if bytes.len() > MAX_METADATA_BYTES {
-            return Err(CoreError::MetadataTooLarge {
-                size: bytes.len(),
-                max: MAX_METADATA_BYTES,
-            });
+            return Err(SizeLimitError::new(
+                SizeLimitKind::Metadata,
+                bytes.len(),
+                MAX_METADATA_BYTES,
+            ));
         }
         Ok(Self(bytes))
     }
@@ -193,14 +194,15 @@ impl AddrHint {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::AddrHintTooLarge`] if `bytes.len() > MAX_ADDR_HINT_BYTES`.
-    pub fn try_new(bytes: impl Into<Vec<u8>>) -> Result<Self, CoreError> {
+    /// Returns [`SizeLimitError`] if `bytes.len() > MAX_ADDR_HINT_BYTES`.
+    pub fn try_new(bytes: impl Into<Vec<u8>>) -> Result<Self, SizeLimitError> {
         let bytes = bytes.into();
         if bytes.len() > MAX_ADDR_HINT_BYTES {
-            return Err(CoreError::AddrHintTooLarge {
-                size: bytes.len(),
-                max: MAX_ADDR_HINT_BYTES,
-            });
+            return Err(SizeLimitError::new(
+                SizeLimitKind::AddrHint,
+                bytes.len(),
+                MAX_ADDR_HINT_BYTES,
+            ));
         }
         Ok(Self(bytes))
     }
@@ -261,15 +263,12 @@ impl SignedClaim {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::SubjectMismatch`] if `claim.subject != signer.peer_id()`,
-    /// or [`CoreError::Encode`] if canonical serialization fails.
-    pub fn sign(claim: MemberClaim, signer: &impl ClaimSigner) -> Result<Self, CoreError> {
+    /// Returns [`ClaimError`] if `claim.subject != signer.peer_id()`,
+    /// or [`ClaimError`] if canonical serialization fails.
+    pub fn sign(claim: MemberClaim, signer: &impl ClaimSigner) -> Result<Self, ClaimError> {
         let signer_id = signer.peer_id();
         if claim.subject != signer_id {
-            return Err(CoreError::SubjectMismatch {
-                subject: claim.subject.fmt_short(),
-                signer: signer_id.fmt_short(),
-            });
+            return Err(ClaimError::subject_mismatch(claim.subject, signer_id));
         }
         let signable = canonical_signable_bytes(CLAIM_SIGNING_DOMAIN, &claim)?;
         let signature = signer.sign(&signable);
@@ -280,9 +279,9 @@ impl SignedClaim {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidSignature`] if the signature is invalid, or
-    /// [`CoreError::Encode`] if canonical serialization fails.
-    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), CoreError> {
+    /// Returns [`ClaimError`] if the signature is invalid, or
+    /// [`ClaimError`] if canonical serialization fails.
+    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), ClaimError> {
         let signable = canonical_signable_bytes(CLAIM_SIGNING_DOMAIN, &self.claim)?;
         verifier.verify(self.claim.subject, &signable, &self.signature)
     }
@@ -330,18 +329,15 @@ impl SignedIndirectAlert {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::SubjectMismatch`] if `payload.reporter != signer.peer_id()`,
-    /// or [`CoreError::Encode`] if canonical serialization fails.
+    /// Returns [`ClaimError`] if `payload.reporter != signer.peer_id()`,
+    /// or [`ClaimError`] if canonical serialization fails.
     pub fn sign(
         payload: IndirectAlertPayload,
         signer: &impl ClaimSigner,
-    ) -> Result<Self, CoreError> {
+    ) -> Result<Self, ClaimError> {
         let signer_id = signer.peer_id();
         if payload.reporter != signer_id {
-            return Err(CoreError::SubjectMismatch {
-                subject: payload.reporter.fmt_short(),
-                signer: signer_id.fmt_short(),
-            });
+            return Err(ClaimError::subject_mismatch(payload.reporter, signer_id));
         }
         let signable = canonical_signable_bytes(ALERT_SIGNING_DOMAIN, &payload)?;
         let signature = signer.sign(&signable);
@@ -352,8 +348,8 @@ impl SignedIndirectAlert {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidSignature`] if verification fails.
-    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), CoreError> {
+    /// Returns [`ClaimError`] if verification fails.
+    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), ClaimError> {
         let signable = canonical_signable_bytes(ALERT_SIGNING_DOMAIN, &self.payload)?;
         verifier.verify(self.payload.reporter, &signable, &self.signature)
     }
@@ -374,13 +370,13 @@ pub trait ClaimVerifier: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidSignature`] when verification fails.
+    /// Returns [`ClaimError`] when verification fails.
     fn verify(
         &self,
         peer_id: PeerId,
         payload: &[u8],
         signature: &[u8; 64],
-    ) -> Result<(), CoreError>;
+    ) -> Result<(), ClaimError>;
 }
 
 /// Policy hook evaluated before admitting remote [`MemberClaim`]s into [`super::MembershipTable`].
@@ -389,8 +385,8 @@ pub trait ClaimPolicy: Send + Sync + fmt::Debug {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::AdmissionDenied`] when the claim should be rejected.
-    fn authorize(&self, claim: &MemberClaim) -> Result<(), CoreError>;
+    /// Returns [`ClaimError`] when the claim should be rejected.
+    fn authorize(&self, claim: &MemberClaim) -> Result<(), ClaimError>;
 }
 
 /// Default permissive [`ClaimPolicy`] that accepts any cryptographically valid claim.
@@ -398,15 +394,13 @@ pub trait ClaimPolicy: Send + Sync + fmt::Debug {
 pub struct AcceptAllPolicy;
 
 impl ClaimPolicy for AcceptAllPolicy {
-    fn authorize(&self, _claim: &MemberClaim) -> Result<(), CoreError> {
+    fn authorize(&self, _claim: &MemberClaim) -> Result<(), ClaimError> {
         Ok(())
     }
 }
 
-fn canonical_signable_bytes<T: Serialize>(domain: &[u8], value: &T) -> Result<Vec<u8>, CoreError> {
-    let encoded = postcard::to_allocvec(value).map_err(|err| CoreError::Encode {
-        detail: err.to_string(),
-    })?;
+fn canonical_signable_bytes<T: Serialize>(domain: &[u8], value: &T) -> Result<Vec<u8>, ClaimError> {
+    let encoded = postcard::to_allocvec(value).map_err(ClaimError::encode)?;
     let mut out = Vec::with_capacity(domain.len() + encoded.len());
     out.extend_from_slice(domain);
     out.extend_from_slice(&encoded);

@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 
 use membermesh::core::{
-    ClaimSigner, ClaimVerifier, CoreError, Incarnation, IndirectAlertPayload, IndirectKind,
+    ClaimError, ClaimSigner, ClaimVerifier, Incarnation, IndirectAlertPayload, IndirectKind,
     LocalNodeInit, MemberMetadata, MembershipTable, PeerId, SessionId, SignedClaim,
     SignedIndirectAlert, SimInstant, SyncSnapshot,
 };
@@ -51,15 +51,13 @@ impl ClaimVerifier for ModelVerifier {
         peer_id: PeerId,
         payload: &[u8],
         signature: &[u8; 64],
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), ClaimError> {
         let expected_hash = blake3::hash(payload);
         if &signature[..32] == peer_id.as_bytes() && &signature[32..64] == expected_hash.as_bytes()
         {
             Ok(())
         } else {
-            Err(CoreError::InvalidSignature {
-                peer_short: peer_id.fmt_short(),
-            })
+            Err(ClaimError::invalid_signature(peer_id))
         }
     }
 }

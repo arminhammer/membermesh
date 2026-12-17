@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use super::{
-    CoreError, DEFAULT_MAX_GOSSIP_BYTES, GossipEnvelope, GossipItem, GossipMessage, PeerId,
+    ConfigError, DEFAULT_MAX_GOSSIP_BYTES, GossipEnvelope, GossipItem, GossipMessage, PeerId,
     SimInstant,
 };
 
@@ -101,32 +101,32 @@ impl ProtocolConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidConfig`] if intervals, multipliers, or frame limits are invalid.
-    pub fn validate(&self) -> Result<(), CoreError> {
+    /// Returns [`ConfigError`] if intervals, multipliers, or frame limits are invalid.
+    pub fn validate(&self) -> Result<(), ConfigError> {
         if self.probe_interval_ms == 0 || self.probe_timeout_ms == 0 {
-            return Err(CoreError::InvalidConfig {
-                reason: "probe_interval_ms and probe_timeout_ms must be positive".to_owned(),
-            });
+            return Err(ConfigError::new(
+                "probe_interval_ms and probe_timeout_ms must be positive",
+            ));
         }
         if self.probe_timeout_ms.saturating_mul(2) > self.probe_interval_ms {
-            return Err(CoreError::InvalidConfig {
-                reason: "probe_timeout_ms * 2 must not exceed probe_interval_ms".to_owned(),
-            });
+            return Err(ConfigError::new(
+                "probe_timeout_ms * 2 must not exceed probe_interval_ms",
+            ));
         }
         if self.suspicion_min_mult == 0 || self.suspicion_max_mult < self.suspicion_min_mult {
-            return Err(CoreError::InvalidConfig {
-                reason: "suspicion_max_mult must be >= suspicion_min_mult > 0".to_owned(),
-            });
+            return Err(ConfigError::new(
+                "suspicion_max_mult must be >= suspicion_min_mult > 0",
+            ));
         }
         if self.anti_entropy_interval_ms == 0 || self.retransmit_mult == 0 {
-            return Err(CoreError::InvalidConfig {
-                reason: "anti_entropy_interval_ms and retransmit_mult must be positive".to_owned(),
-            });
+            return Err(ConfigError::new(
+                "anti_entropy_interval_ms and retransmit_mult must be positive",
+            ));
         }
         if self.max_gossip_bytes < 256 {
-            return Err(CoreError::InvalidConfig {
-                reason: "max_gossip_bytes must be at least 256 bytes".to_owned(),
-            });
+            return Err(ConfigError::new(
+                "max_gossip_bytes must be at least 256 bytes",
+            ));
         }
         Ok(())
     }

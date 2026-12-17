@@ -1,7 +1,7 @@
-use crate::core::{ClaimSigner, ClaimVerifier, CoreError, PeerId};
+use crate::core::{ClaimError, ClaimSigner, ClaimVerifier, PeerId};
 use iroh::{EndpointId, SecretKey, Signature};
 
-use crate::{MemberMeshError, error::ExternalError};
+use crate::InvalidEndpointIdError;
 
 /// Converts an `iroh` [`EndpointId`] into a `membermesh::core` [`PeerId`].
 #[must_use]
@@ -13,10 +13,9 @@ pub fn peer_id_from_endpoint(endpoint_id: EndpointId) -> PeerId {
 ///
 /// # Errors
 ///
-/// Returns [`MemberMeshError::InvalidEndpointId`] if the 32 bytes are not a valid Ed25519 point.
-pub fn endpoint_id_from_peer(peer_id: PeerId) -> Result<EndpointId, MemberMeshError> {
-    EndpointId::from_bytes(peer_id.as_bytes())
-        .map_err(|err| MemberMeshError::InvalidEndpointId(ExternalError::from_display(err)))
+/// Returns [`InvalidEndpointIdError`] if the 32 bytes are not a valid Ed25519 point.
+pub fn endpoint_id_from_peer(peer_id: PeerId) -> Result<EndpointId, InvalidEndpointIdError> {
+    EndpointId::from_bytes(peer_id.as_bytes()).map_err(InvalidEndpointIdError::new)
 }
 
 /// [`ClaimSigner`] backed by an `iroh` [`SecretKey`].
@@ -64,17 +63,12 @@ impl ClaimVerifier for IrohVerifier {
         peer_id: PeerId,
         payload: &[u8],
         signature: &[u8; 64],
-    ) -> Result<(), CoreError> {
-        let endpoint_id = EndpointId::from_bytes(peer_id.as_bytes()).map_err(|_| {
-            CoreError::InvalidSignature {
-                peer_short: peer_id.fmt_short(),
-            }
-        })?;
+    ) -> Result<(), ClaimError> {
+        let endpoint_id = EndpointId::from_bytes(peer_id.as_bytes())
+            .map_err(|_| ClaimError::invalid_signature(peer_id))?;
         let sig = Signature::from_bytes(signature);
         endpoint_id
             .verify(payload, &sig)
-            .map_err(|_| CoreError::InvalidSignature {
-                peer_short: peer_id.fmt_short(),
-            })
+            .map_err(|_| ClaimError::invalid_signature(peer_id))
     }
 }

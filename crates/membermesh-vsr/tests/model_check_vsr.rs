@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use membermesh::core::{ClaimSigner, ClaimVerifier, CoreError, PeerId, SimInstant};
+use membermesh::core::{ClaimError, ClaimSigner, ClaimVerifier, PeerId, SimInstant};
 use membermesh_vsr::{
     ClientId, EpochNumber, FencingToken, GroupId, LeaderOnlyStateMachine, LogOperation, OpNumber,
     ReplicaConfig, ReplicaStatus, RequestId, SignedVsrEnvelope, ViewNumber, VsrAction, VsrConfig,
@@ -49,14 +49,12 @@ impl ClaimVerifier for FastVerifier {
         peer_id: PeerId,
         payload: &[u8],
         signature: &[u8; 64],
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), ClaimError> {
         let hash = blake3::hash(payload);
         if &signature[..32] == peer_id.as_bytes() && &signature[32..64] == hash.as_bytes() {
             Ok(())
         } else {
-            Err(CoreError::InvalidSignature {
-                peer_short: peer_id.fmt_short(),
-            })
+            Err(ClaimError::invalid_signature(peer_id))
         }
     }
 }

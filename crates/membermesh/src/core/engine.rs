@@ -4,7 +4,7 @@ use bytes::Bytes;
 use tracing::debug;
 
 use super::{
-    AcceptAllPolicy, ClaimPolicy, ClaimSigner, ClaimVerifier, ControlMessage, CoreError,
+    AcceptAllPolicy, ClaimPolicy, ClaimSigner, ClaimVerifier, ControlMessage, FoundingError,
     GossipEnvelope, GossipItem, GossipMessage, IndirectAlertPayload, IndirectKind, LocalNodeInit,
     MemberMetadata, MemberStatus, MemberView, MembershipEvent, MembershipTable, PeerAge, PeerId,
     ProtocolConfig, SessionId, SignedIndirectAlert, SimInstant, SyncSnapshot,
@@ -108,14 +108,14 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if `config` is invalid or signing the initial claim fails.
+    /// Returns [`FoundingError`] if `config` is invalid or signing the initial claim fails.
     pub fn found(
         signer: S,
         verifier: V,
         init: LocalNodeInit,
         config: ProtocolConfig,
         now: SimInstant,
-    ) -> Result<(Self, Vec<EngineAction>), CoreError> {
+    ) -> Result<(Self, Vec<EngineAction>), FoundingError> {
         Self::found_with_policy(
             signer,
             verifier,
@@ -130,7 +130,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if `config` is invalid or signing the initial claim fails.
+    /// Returns [`FoundingError`] if `config` is invalid or signing the initial claim fails.
     pub fn found_with_policy(
         signer: S,
         verifier: V,
@@ -138,7 +138,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
         init: LocalNodeInit,
         config: ProtocolConfig,
         now: SimInstant,
-    ) -> Result<(Self, Vec<EngineAction>), CoreError> {
+    ) -> Result<(Self, Vec<EngineAction>), FoundingError> {
         config.validate()?;
         let rng_seed = seed_from(signer.peer_id(), init.session_id);
         let table = MembershipTable::found(&signer, init, now)?;
@@ -151,7 +151,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if `config` is invalid, snapshot verification fails,
+    /// Returns [`FoundingError`] if `config` is invalid, snapshot verification fails,
     /// or signing the local claim fails.
     pub fn join_after_sync(
         signer: S,
@@ -160,7 +160,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
         initial_snapshot: Option<&SyncSnapshot>,
         config: ProtocolConfig,
         now: SimInstant,
-    ) -> Result<(Self, Vec<EngineAction>), CoreError> {
+    ) -> Result<(Self, Vec<EngineAction>), FoundingError> {
         Self::join_after_sync_with_policy(
             signer,
             verifier,
@@ -176,7 +176,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if `config` is invalid, snapshot verification fails,
+    /// Returns [`FoundingError`] if `config` is invalid, snapshot verification fails,
     /// or signing the local claim fails.
     pub fn join_after_sync_with_policy(
         signer: S,
@@ -186,7 +186,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
         initial_snapshot: Option<&SyncSnapshot>,
         config: ProtocolConfig,
         now: SimInstant,
-    ) -> Result<(Self, Vec<EngineAction>), CoreError> {
+    ) -> Result<(Self, Vec<EngineAction>), FoundingError> {
         config.validate()?;
         let rng_seed = seed_from(signer.peer_id(), init.session_id);
         let table = MembershipTable::join_after_sync_with_policy(

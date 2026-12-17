@@ -1,5 +1,5 @@
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use membermesh::core::{ClaimSigner, ClaimVerifier, CoreError, PeerId};
+use membermesh::core::{ClaimError, ClaimSigner, ClaimVerifier, PeerId};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -69,17 +69,12 @@ impl ClaimVerifier for Ed25519Verifier {
         peer_id: PeerId,
         payload: &[u8],
         signature: &[u8; 64],
-    ) -> Result<(), CoreError> {
-        let key = VerifyingKey::from_bytes(peer_id.as_bytes()).map_err(|_| {
-            CoreError::InvalidSignature {
-                peer_short: peer_id.fmt_short(),
-            }
-        })?;
+    ) -> Result<(), ClaimError> {
+        let key = VerifyingKey::from_bytes(peer_id.as_bytes())
+            .map_err(|_| ClaimError::invalid_signature(peer_id))?;
         let sig = Signature::from_bytes(signature);
         key.verify_strict(payload, &sig)
-            .map_err(|_| CoreError::InvalidSignature {
-                peer_short: peer_id.fmt_short(),
-            })
+            .map_err(|_| ClaimError::invalid_signature(peer_id))
     }
 }
 

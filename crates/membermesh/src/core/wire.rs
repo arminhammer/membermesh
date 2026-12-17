@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use super::{CoreError, PeerId, SignedClaim, SignedIndirectAlert};
+use super::{PeerId, SignedClaim, SignedIndirectAlert, WireError};
 
 /// Current wire framing protocol version.
 pub const WIRE_VERSION: u8 = 1;
@@ -68,17 +68,12 @@ impl GossipEnvelope {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::Encode`] on serialization failure or
-    /// [`CoreError::FrameTooLarge`] if the encoded frame exceeds `max_bytes`.
-    pub fn encode(&self, max_bytes: usize) -> Result<Bytes, CoreError> {
-        let encoded = postcard::to_allocvec(self).map_err(|err| CoreError::Encode {
-            detail: err.to_string(),
-        })?;
+    /// Returns [`WireError`] on serialization failure or
+    /// [`WireError`] if the encoded frame exceeds `max_bytes`.
+    pub fn encode(&self, max_bytes: usize) -> Result<Bytes, WireError> {
+        let encoded = postcard::to_allocvec(self).map_err(WireError::encode)?;
         if encoded.len() > max_bytes {
-            return Err(CoreError::FrameTooLarge {
-                size: encoded.len(),
-                max: max_bytes,
-            });
+            return Err(WireError::frame_too_large(encoded.len(), max_bytes));
         }
         Ok(Bytes::from(encoded))
     }
@@ -87,28 +82,19 @@ impl GossipEnvelope {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::FrameTooLarge`], [`CoreError::UnsupportedVersion`],
-    /// or [`CoreError::Decode`] on invalid inputs.
-    pub fn decode(bytes: &[u8], max_bytes: usize) -> Result<Self, CoreError> {
+    /// Returns [`WireError`], [`WireError`],
+    /// or [`WireError`] on invalid inputs.
+    pub fn decode(bytes: &[u8], max_bytes: usize) -> Result<Self, WireError> {
         if bytes.len() > max_bytes {
-            return Err(CoreError::FrameTooLarge {
-                size: bytes.len(),
-                max: max_bytes,
-            });
+            return Err(WireError::frame_too_large(bytes.len(), max_bytes));
         }
-        let (&version, _) = bytes.split_first().ok_or_else(|| CoreError::Decode {
-            detail: "empty gossip envelope".to_owned(),
-        })?;
+        let (&version, _) = bytes.split_first().ok_or_else(WireError::empty)?;
         if version != WIRE_VERSION {
-            return Err(CoreError::UnsupportedVersion { version });
+            return Err(WireError::unsupported_version(version));
         }
-        let envelope: Self = postcard::from_bytes(bytes).map_err(|err| CoreError::Decode {
-            detail: err.to_string(),
-        })?;
+        let envelope: Self = postcard::from_bytes(bytes).map_err(WireError::decode)?;
         if envelope.version != WIRE_VERSION {
-            return Err(CoreError::UnsupportedVersion {
-                version: envelope.version,
-            });
+            return Err(WireError::unsupported_version(envelope.version));
         }
         Ok(envelope)
     }
@@ -169,19 +155,14 @@ pub enum ControlMessage {
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::Encode`] or [`CoreError::FrameTooLarge`].
-pub fn encode_control(msg: &ControlMessage, max_bytes: usize) -> Result<Bytes, CoreError> {
+/// Returns [`WireError`] or [`WireError`].
+pub fn encode_control(msg: &ControlMessage, max_bytes: usize) -> Result<Bytes, WireError> {
     let mut out = Vec::with_capacity(64);
     out.push(WIRE_VERSION);
-    let payload = postcard::to_allocvec(msg).map_err(|err| CoreError::Encode {
-        detail: err.to_string(),
-    })?;
+    let payload = postcard::to_allocvec(msg).map_err(WireError::encode)?;
     out.extend_from_slice(&payload);
     if out.len() > max_bytes {
-        return Err(CoreError::FrameTooLarge {
-            size: out.len(),
-            max: max_bytes,
-        });
+        return Err(WireError::frame_too_large(out.len(), max_bytes));
     }
     Ok(Bytes::from(out))
 }
@@ -190,24 +171,17 @@ pub fn encode_control(msg: &ControlMessage, max_bytes: usize) -> Result<Bytes, C
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::FrameTooLarge`], [`CoreError::UnsupportedVersion`],
-/// or [`CoreError::Decode`].
-pub fn decode_control(bytes: &[u8], max_bytes: usize) -> Result<ControlMessage, CoreError> {
+/// Returns [`WireError`], [`WireError`],
+/// or [`WireError`].
+pub fn decode_control(bytes: &[u8], max_bytes: usize) -> Result<ControlMessage, WireError> {
     if bytes.len() > max_bytes {
-        return Err(CoreError::FrameTooLarge {
-            size: bytes.len(),
-            max: max_bytes,
-        });
+        return Err(WireError::frame_too_large(bytes.len(), max_bytes));
     }
-    let (&version, rest) = bytes.split_first().ok_or_else(|| CoreError::Decode {
-        detail: "empty control frame".to_owned(),
-    })?;
+    let (&version, rest) = bytes.split_first().ok_or_else(WireError::empty)?;
     if version != WIRE_VERSION {
-        return Err(CoreError::UnsupportedVersion { version });
+        return Err(WireError::unsupported_version(version));
     }
-    postcard::from_bytes(rest).map_err(|err| CoreError::Decode {
-        detail: err.to_string(),
-    })
+    postcard::from_bytes(rest).map_err(WireError::decode)
 }
 
 #[cfg(test)]
@@ -221,7 +195,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::core::{Incarnation, MemberClaim, MemberMetadata, MemberStatus, SessionId};
+    use crate::core::{
+        Incarnation, MemberClaim, MemberMetadata, MemberStatus, SessionId, SizeLimitError,
+    };
 
     proptest! {
         #[test]
@@ -250,7 +226,7 @@ mod tests {
             if len <= crate::core::MAX_METADATA_BYTES {
                 prop_assert!(res.is_ok());
             } else {
-                let is_too_large = matches!(res, Err(CoreError::MetadataTooLarge { .. }));
+                let is_too_large = res.is_err_and(|e: SizeLimitError| e.is_metadata());
                 prop_assert!(is_too_large);
             }
         }

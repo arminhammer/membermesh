@@ -5,7 +5,7 @@
 //!
 //! ```
 //! use membermesh::core::{
-//!     ClaimSigner, ClaimVerifier, CoreError, LocalNodeInit, MemberMetadata,
+//!     ClaimSigner, ClaimVerifier, ClaimError, LocalNodeInit, MemberMetadata,
 //!     MembershipTable, PeerId, SessionId, SimInstant,
 //! };
 //!
@@ -16,7 +16,7 @@
 //! }
 //! struct DummyVerifier;
 //! impl ClaimVerifier for DummyVerifier {
-//!     fn verify(&self, _: PeerId, _: &[u8], _: &[u8; 64]) -> Result<(), CoreError> { Ok(()) }
+//!     fn verify(&self, _: PeerId, _: &[u8], _: &[u8; 64]) -> Result<(), ClaimError> { Ok(()) }
 //! }
 //!
 //! let signer = DummySigner(PeerId::from_bytes([1u8; 32]));
@@ -43,7 +43,7 @@ mod types;
 mod wire;
 
 pub use engine::{Engine, EngineAction, EngineInput};
-pub use error::CoreError;
+pub use error::{ClaimError, ConfigError, FoundingError, SizeLimitError, WireError};
 pub use state::{
     ApplyOutcome, LocalNodeInit, MemberEntryState, MemberView, MembershipEvent, MembershipTable,
     PeerAge, SimInstant,

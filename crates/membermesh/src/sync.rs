@@ -16,8 +16,7 @@ use iroh::{
 use tracing::{Instrument as _, debug, info_span};
 
 use crate::{
-    MemberMeshError,
-    error::ExternalError,
+    RpcError,
     signer::{endpoint_id_from_peer, peer_id_from_endpoint},
     telemetry::{MeshMetrics, control_method_label},
 };
@@ -88,15 +87,12 @@ impl ControlProtocol {
     }
 
     /// Reads one length-prefixed frame, dispatches to `handler`, and writes any reply frame.
-    async fn serve_connection(&self, conn: Connection) -> Result<(), MemberMeshError> {
+    async fn serve_connection(&self, conn: Connection) -> Result<(), RpcError> {
         let Some(handler) = self.handler.get() else {
-            return Err(MemberMeshError::Closed);
+            return Err(RpcError::closed());
         };
         let from = peer_id_from_endpoint(conn.remote_id());
-        let (mut send, mut recv) = conn
-            .accept_bi()
-            .await
-            .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+        let (mut send, mut recv) = conn.accept_bi().await.map_err(RpcError::transport)?;
 
         let frame = read_bounded_frame(&mut recv, self.max_control_bytes).await?;
         let msg = decode_control(&frame, self.max_control_bytes)?;
@@ -106,8 +102,7 @@ impl ControlProtocol {
             let encoded = encode_control(&reply, self.max_control_bytes)?;
             write_bounded_frame(&mut send, &encoded).await?;
         }
-        send.finish()
-            .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+        send.finish().map_err(RpcError::transport)?;
         let _ = conn.closed().await;
         Ok(())
     }
@@ -165,12 +160,8 @@ impl ControlClient {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] on key conversion, timeout, encoding, or QUIC error.
-    pub async fn send_one_way(
-        &self,
-        to: PeerId,
-        msg: &ControlMessage,
-    ) -> Result<(), MemberMeshError> {
+    /// Returns [`RpcError`] on key conversion, timeout, encoding, or QUIC error.
+    pub async fn send_one_way(&self, to: PeerId, msg: &ControlMessage) -> Result<(), RpcError> {
         let target = endpoint_id_from_peer(to)?;
         self.send_one_way_addr(EndpointAddr::new(target), msg).await
     }
@@ -179,12 +170,12 @@ impl ControlClient {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] on timeout, encoding, or QUIC error.
+    /// Returns [`RpcError`] on timeout, encoding, or QUIC error.
     pub async fn send_one_way_addr(
         &self,
         addr: impl Into<EndpointAddr>,
         msg: &ControlMessage,
-    ) -> Result<(), MemberMeshError> {
+    ) -> Result<(), RpcError> {
         let method = control_method_label(msg);
         let addr = addr.into();
         let target_short = peer_id_from_endpoint(addr.id).fmt_short();
@@ -197,19 +188,15 @@ impl ControlClient {
                     .endpoint
                     .connect(addr, SYNC_ALPN)
                     .await
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
-                let (mut send, _recv) = conn
-                    .open_bi()
-                    .await
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+                    .map_err(RpcError::transport)?;
+                let (mut send, _recv) = conn.open_bi().await.map_err(RpcError::transport)?;
                 write_bounded_frame(&mut send, &encoded).await?;
-                send.finish()
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
-                Ok::<(), MemberMeshError>(())
+                send.finish().map_err(RpcError::transport)?;
+                Ok::<(), RpcError>(())
             };
             tokio::time::timeout(self.rpc_timeout, fut)
                 .await
-                .map_err(|_| MemberMeshError::RpcTimeout)?
+                .map_err(|_| RpcError::timeout())?
         }
         .instrument(span)
         .await;
@@ -223,42 +210,38 @@ impl ControlClient {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] on transport failure or timeout.
+    /// Returns [`RpcError`] on transport failure or timeout.
     pub async fn request_raw(
         &self,
         to: EndpointId,
         raw_frame_body: &[u8],
-    ) -> Result<Vec<u8>, MemberMeshError> {
+    ) -> Result<Vec<u8>, RpcError> {
         let fut = async {
             let conn = self
                 .endpoint
                 .connect(to, SYNC_ALPN)
                 .await
-                .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
-            let (mut send, mut recv) = conn
-                .open_bi()
-                .await
-                .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+                .map_err(RpcError::transport)?;
+            let (mut send, mut recv) = conn.open_bi().await.map_err(RpcError::transport)?;
             write_bounded_frame(&mut send, raw_frame_body).await?;
-            send.finish()
-                .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+            send.finish().map_err(RpcError::transport)?;
             read_bounded_frame(&mut recv, self.max_control_bytes).await
         };
         tokio::time::timeout(self.rpc_timeout, fut)
             .await
-            .map_err(|_| MemberMeshError::RpcTimeout)?
+            .map_err(|_| RpcError::timeout())?
     }
 
     /// Executes a request/response [`ControlMessage`] exchange (such as `Ping` -> `Ack` or `PushPullSync`).
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] on key conversion, timeout, encoding/decoding, or QUIC error.
+    /// Returns [`RpcError`] on key conversion, timeout, encoding/decoding, or QUIC error.
     pub async fn request(
         &self,
         to: PeerId,
         msg: &ControlMessage,
-    ) -> Result<ControlMessage, MemberMeshError> {
+    ) -> Result<ControlMessage, RpcError> {
         let target = endpoint_id_from_peer(to)?;
         self.request_addr(EndpointAddr::new(target), msg).await
     }
@@ -267,12 +250,12 @@ impl ControlClient {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] on timeout, encoding/decoding, or QUIC error.
+    /// Returns [`RpcError`] on timeout, encoding/decoding, or QUIC error.
     pub async fn request_addr(
         &self,
         addr: impl Into<EndpointAddr>,
         msg: &ControlMessage,
-    ) -> Result<ControlMessage, MemberMeshError> {
+    ) -> Result<ControlMessage, RpcError> {
         let method = control_method_label(msg);
         let addr = addr.into();
         let target_short = peer_id_from_endpoint(addr.id).fmt_short();
@@ -285,21 +268,17 @@ impl ControlClient {
                     .endpoint
                     .connect(addr, SYNC_ALPN)
                     .await
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
-                let (mut send, mut recv) = conn
-                    .open_bi()
-                    .await
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+                    .map_err(RpcError::transport)?;
+                let (mut send, mut recv) = conn.open_bi().await.map_err(RpcError::transport)?;
                 write_bounded_frame(&mut send, &encoded).await?;
-                send.finish()
-                    .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+                send.finish().map_err(RpcError::transport)?;
                 let reply_bytes = read_bounded_frame(&mut recv, self.max_control_bytes).await?;
                 let reply = decode_control(&reply_bytes, self.max_control_bytes)?;
-                Ok::<ControlMessage, MemberMeshError>(reply)
+                Ok::<ControlMessage, RpcError>(reply)
             };
             tokio::time::timeout(self.rpc_timeout, fut)
                 .await
-                .map_err(|_| MemberMeshError::RpcTimeout)?
+                .map_err(|_| RpcError::timeout())?
         }
         .instrument(span)
         .await;
@@ -310,10 +289,10 @@ impl ControlClient {
     }
 }
 
-const fn rpc_outcome_label<T>(res: &Result<T, MemberMeshError>) -> &'static str {
+const fn rpc_outcome_label<T>(res: &Result<T, RpcError>) -> &'static str {
     match res {
         Ok(_) => "ok",
-        Err(MemberMeshError::RpcTimeout) => "timeout",
+        Err(err) if err.is_timeout() => "timeout",
         Err(_) => "err",
     }
 }
@@ -321,42 +300,35 @@ const fn rpc_outcome_label<T>(res: &Result<T, MemberMeshError>) -> &'static str 
 async fn read_bounded_frame(
     recv: &mut iroh::endpoint::RecvStream,
     max_bytes: usize,
-) -> Result<Vec<u8>, MemberMeshError> {
+) -> Result<Vec<u8>, RpcError> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf)
         .await
-        .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+        .map_err(RpcError::transport)?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > max_bytes {
-        return Err(MemberMeshError::Core(
-            crate::core::CoreError::FrameTooLarge {
-                size: len,
-                max: max_bytes,
-            },
-        ));
+        return Err(crate::core::WireError::frame_too_large(len, max_bytes).into());
     }
     let mut buf = vec![0u8; len];
     recv.read_exact(&mut buf)
         .await
-        .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+        .map_err(RpcError::transport)?;
     Ok(buf)
 }
 
 async fn write_bounded_frame(
     send: &mut iroh::endpoint::SendStream,
     payload: &[u8],
-) -> Result<(), MemberMeshError> {
+) -> Result<(), RpcError> {
     let len_u32 = u32::try_from(payload.len()).map_err(|_| {
-        MemberMeshError::Core(crate::core::CoreError::FrameTooLarge {
-            size: payload.len(),
-            max: u32::MAX as usize,
-        })
+        RpcError::from(crate::core::WireError::frame_too_large(
+            payload.len(),
+            u32::MAX as usize,
+        ))
     })?;
     send.write_all(&len_u32.to_be_bytes())
         .await
-        .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
-    send.write_all(payload)
-        .await
-        .map_err(|err| MemberMeshError::Transport(ExternalError::from_display(err)))?;
+        .map_err(RpcError::transport)?;
+    send.write_all(payload).await.map_err(RpcError::transport)?;
     Ok(())
 }

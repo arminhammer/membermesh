@@ -8,7 +8,7 @@ use n0_future::StreamExt as _;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::{MemberMeshError, error::ExternalError, signer::peer_id_from_endpoint};
+use crate::{StartError, UpdateError, signer::peer_id_from_endpoint};
 
 /// Encodes an `iroh` [`EndpointAddr`] into a bounded [`AddrHint`] if it fits within [`MAX_ADDR_HINT_BYTES`].
 #[must_use]
@@ -64,12 +64,12 @@ impl GossipBridge {
         topic_id: TopicId,
         bootstrap: Vec<iroh::EndpointId>,
         tx: mpsc::UnboundedSender<GossipBridgeEvent>,
-    ) -> Result<(Self, GossipTopicJoinWaiter), MemberMeshError> {
+    ) -> Result<(Self, GossipTopicJoinWaiter), StartError> {
         let opts = JoinOptions::with_bootstrap(bootstrap);
         let topic = gossip
             .subscribe_with_opts(topic_id, opts)
             .await
-            .map_err(|err| MemberMeshError::Gossip(ExternalError::from_display(err)))?;
+            .map_err(StartError::gossip)?;
         let (sender, mut receiver) = topic.split();
 
         let (joined_tx, joined_rx) = tokio::sync::oneshot::channel();
@@ -113,32 +113,28 @@ impl GossipBridge {
         ))
     }
 
-    pub(crate) async fn join_peers(
-        &self,
-        peers: Vec<iroh::EndpointId>,
-    ) -> Result<(), MemberMeshError> {
+    pub(crate) async fn join_peers(&self, peers: Vec<iroh::EndpointId>) -> Result<(), UpdateError> {
         if peers.is_empty() {
             return Ok(());
         }
         self.sender
             .join_peers(peers)
             .await
-            .map_err(|err| MemberMeshError::Gossip(ExternalError::from_display(err)))
+            .map_err(UpdateError::gossip)
     }
 
-    pub(crate) async fn broadcast(&self, bytes: Bytes) -> Result<(), MemberMeshError> {
+    pub(crate) async fn broadcast(&self, bytes: Bytes) -> Result<(), UpdateError> {
         if bytes.len() > self.sender.max_content_size() {
-            return Err(MemberMeshError::Core(
-                crate::core::CoreError::FrameTooLarge {
-                    size: bytes.len(),
-                    max: self.sender.max_content_size(),
-                },
-            ));
+            return Err(crate::core::WireError::frame_too_large(
+                bytes.len(),
+                self.sender.max_content_size(),
+            )
+            .into());
         }
         self.sender
             .broadcast(bytes)
             .await
-            .map_err(|err| MemberMeshError::Gossip(ExternalError::from_display(err)))
+            .map_err(UpdateError::gossip)
     }
 }
 

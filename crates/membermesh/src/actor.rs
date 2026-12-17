@@ -15,7 +15,8 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{Instrument as _, debug, debug_span, info_span};
 
 use crate::{
-    AdmissionPolicy, DiscoveryConfig, EventStream, IrohSigner, IrohVerifier, MemberMeshError,
+    AdmissionPolicy, ClosedError, DiscoveryConfig, EventStream, InvalidEndpointIdError, IrohSigner,
+    IrohVerifier, StartError, UpdateError,
     admission::CorePolicyAdapter,
     discovery::spawn_discovery_task,
     gossip::{GossipBridge, GossipBridgeEvent, encode_addr_hint, register_addr_hint},
@@ -40,13 +41,13 @@ pub(crate) enum ActorCommand {
     },
     UpdateMetadata {
         metadata: MemberMetadata,
-        reply: oneshot::Sender<Result<(), MemberMeshError>>,
+        reply: oneshot::Sender<Result<(), UpdateError>>,
     },
     JoinAdditional {
         peers: Vec<EndpointAddr>,
-        reply: oneshot::Sender<Result<(), MemberMeshError>>,
+        reply: oneshot::Sender<Result<(), UpdateError>>,
     },
-    Leave(oneshot::Sender<Result<(), MemberMeshError>>),
+    Leave(oneshot::Sender<Result<(), UpdateError>>),
 }
 
 #[derive(Debug)]
@@ -130,28 +131,28 @@ impl MeshActorHandle {
         EventStream::new(self.events_tx.subscribe())
     }
 
-    pub(crate) async fn members(&self) -> Result<Vec<MemberView>, MemberMeshError> {
+    pub(crate) async fn members(&self) -> Result<Vec<MemberView>, ClosedError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ActorCommand::Members(tx))
             .await
-            .map_err(|_| MemberMeshError::Closed)?;
-        rx.await.map_err(|_| MemberMeshError::Closed)
+            .map_err(|_| ClosedError::new())?;
+        rx.await.map_err(|_| ClosedError::new())
     }
 
-    pub(crate) async fn leader(&self) -> Result<Option<MemberView>, MemberMeshError> {
+    pub(crate) async fn leader(&self) -> Result<Option<MemberView>, ClosedError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ActorCommand::Leader(tx))
             .await
-            .map_err(|_| MemberMeshError::Closed)?;
-        rx.await.map_err(|_| MemberMeshError::Closed)
+            .map_err(|_| ClosedError::new())?;
+        rx.await.map_err(|_| ClosedError::new())
     }
 
     pub(crate) async fn leader_with_quorum(
         &self,
         min_alive: usize,
-    ) -> Result<Option<MemberView>, MemberMeshError> {
+    ) -> Result<Option<MemberView>, ClosedError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ActorCommand::LeaderWithQuorum {
@@ -159,26 +160,23 @@ impl MeshActorHandle {
                 reply: tx,
             })
             .await
-            .map_err(|_| MemberMeshError::Closed)?;
-        rx.await.map_err(|_| MemberMeshError::Closed)
+            .map_err(|_| ClosedError::new())?;
+        rx.await.map_err(|_| ClosedError::new())
     }
 
-    pub(crate) async fn peer_age(
-        &self,
-        peer_id: PeerId,
-    ) -> Result<Option<PeerAge>, MemberMeshError> {
+    pub(crate) async fn peer_age(&self, peer_id: PeerId) -> Result<Option<PeerAge>, ClosedError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ActorCommand::PeerAge { peer_id, reply: tx })
             .await
-            .map_err(|_| MemberMeshError::Closed)?;
-        rx.await.map_err(|_| MemberMeshError::Closed)
+            .map_err(|_| ClosedError::new())?;
+        rx.await.map_err(|_| ClosedError::new())
     }
 
     pub(crate) async fn update_metadata(
         &self,
         metadata: MemberMetadata,
-    ) -> Result<(), MemberMeshError> {
+    ) -> Result<(), UpdateError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ActorCommand::UpdateMetadata {
@@ -186,26 +184,26 @@ impl MeshActorHandle {
                 reply: tx,
             })
             .await
-            .map_err(|_| MemberMeshError::Closed)?;
-        rx.await.map_err(|_| MemberMeshError::Closed)?
+            .map_err(|_| UpdateError::closed())?;
+        rx.await.map_err(|_| UpdateError::closed())?
     }
 
-    pub(crate) async fn join_peers(&self, peers: Vec<EndpointAddr>) -> Result<(), MemberMeshError> {
+    pub(crate) async fn join_peers(&self, peers: Vec<EndpointAddr>) -> Result<(), UpdateError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ActorCommand::JoinAdditional { peers, reply: tx })
             .await
-            .map_err(|_| MemberMeshError::Closed)?;
-        rx.await.map_err(|_| MemberMeshError::Closed)?
+            .map_err(|_| UpdateError::closed())?;
+        rx.await.map_err(|_| UpdateError::closed())?
     }
 
-    pub(crate) async fn leave(&self) -> Result<(), MemberMeshError> {
+    pub(crate) async fn leave(&self) -> Result<(), UpdateError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ActorCommand::Leave(tx))
             .await
-            .map_err(|_| MemberMeshError::Closed)?;
-        rx.await.map_err(|_| MemberMeshError::Closed)?
+            .map_err(|_| UpdateError::closed())?;
+        rx.await.map_err(|_| UpdateError::closed())?
     }
 }
 
@@ -256,7 +254,7 @@ pub(crate) async fn spawn_actor(
     internal_rx: mpsc::UnboundedReceiver<InternalMsg>,
     metrics: MeshMetrics,
     meter: Option<opentelemetry::metrics::Meter>,
-) -> Result<SpawnedActor, MemberMeshError> {
+) -> Result<SpawnedActor, StartError> {
     let local_peer = peer_id_from_endpoint(endpoint.id());
     let start_span = info_span!("membermesh.actor.start", local = %local_peer.fmt_short());
     async move {
@@ -837,4 +835,4 @@ impl Drop for AbortHandleGuard {
     }
 }
 
-const _: fn(PeerId) -> Result<iroh::EndpointId, MemberMeshError> = endpoint_id_from_peer;
+const _: fn(PeerId) -> Result<iroh::EndpointId, InvalidEndpointIdError> = endpoint_id_from_peer;

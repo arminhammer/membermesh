@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use cucumber::{World, given, then, when};
-use membermesh::core::{CoreError, MemberClaim, MemberMetadata, MembershipTable, SignedClaim};
+use membermesh::core::{
+    ClaimError, MemberClaim, MemberMetadata, MembershipTable, SignedClaim, SizeLimitError,
+    WireError,
+};
 use membermesh_testkit::{
     crypto::PeerDirectory, gossip_cosim::GossipCosimCluster, sim::SimCluster,
 };
@@ -20,9 +23,10 @@ pub struct CoreWorld {
     pub last_encoded: Option<Bytes>,
     pub encoded_pair: Option<(Bytes, Bytes)>,
     pub last_decoded_claim: Option<SignedClaim>,
-    pub last_error: Option<CoreError>,
-    pub last_verify_result: Option<Result<(), CoreError>>,
-    pub last_metadata_result: Option<Result<MemberMetadata, CoreError>>,
+    pub last_claim_error: Option<ClaimError>,
+    pub last_wire_error: Option<WireError>,
+    pub last_verify_result: Option<Result<(), ClaimError>>,
+    pub last_metadata_result: Option<Result<MemberMetadata, SizeLimitError>>,
     pub tables: BTreeMap<String, MembershipTable>,
     pub peer_order: Vec<String>,
     pub pending_claims: Vec<SignedClaim>,

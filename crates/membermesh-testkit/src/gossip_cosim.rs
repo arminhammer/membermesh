@@ -126,8 +126,8 @@ impl GossipCosimCluster {
     ///
     /// # Errors
     ///
-    /// Returns [`membermesh::core::CoreError`] if engine initialization fails.
-    pub fn new(count: usize, seed: u64) -> Result<Self, membermesh::core::CoreError> {
+    /// Returns [`membermesh::core::FoundingError`] if engine initialization fails.
+    pub fn new(count: usize, seed: u64) -> Result<Self, membermesh::core::FoundingError> {
         let mut rng = StdRng::seed_from_u64(seed);
         let topic = TopicId::from_bytes([0x77; 32]);
         let base_instant = N0Instant::now();
