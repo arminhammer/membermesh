@@ -84,7 +84,7 @@ impl MemberMeshBuilder {
 
     /// Configures optional UDP multicast LAN peer auto-discovery using `config`.
     #[must_use]
-    pub fn discovery(mut self, config: DiscoveryConfig) -> Self {
+    pub const fn discovery(mut self, config: DiscoveryConfig) -> Self {
         self.discovery = Some(config);
         self
     }

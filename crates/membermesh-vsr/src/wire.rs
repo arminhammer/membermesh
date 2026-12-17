@@ -61,6 +61,10 @@ impl ClaimSigner for Ed25519Signer {
 
 /// [`ClaimVerifier`] validating Ed25519 signatures against 32-byte [`PeerId`] public keys.
 #[derive(Clone, Copy, Default, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a stateless marker that callers construct by name"
+)]
 pub struct Ed25519Verifier;
 
 impl ClaimVerifier for Ed25519Verifier {
@@ -71,15 +75,19 @@ impl ClaimVerifier for Ed25519Verifier {
         signature: &[u8; 64],
     ) -> Result<(), ClaimError> {
         let key = VerifyingKey::from_bytes(peer_id.as_bytes())
-            .map_err(|_| ClaimError::invalid_signature(peer_id))?;
+            .map_err(|err| ClaimError::invalid_signature(peer_id).because(err))?;
         let sig = Signature::from_bytes(signature);
         key.verify_strict(payload, &sig)
-            .map_err(|_| ClaimError::invalid_signature(peer_id))
+            .map_err(|err| ClaimError::invalid_signature(peer_id).because(err))
     }
 }
 
 /// Payload for [`VsrMessage::Prepare`].
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct PrepareMsg {
     /// Active configuration epoch.
     pub epoch: EpochNumber,
@@ -95,6 +103,10 @@ pub struct PrepareMsg {
 
 /// Payload for [`VsrMessage::DoViewChange`].
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct DoViewChangeMsg {
     /// Active configuration epoch.
     pub epoch: EpochNumber,
@@ -120,6 +132,10 @@ pub struct DoViewChangeMsg {
 
 /// Payload for [`VsrMessage::StartView`].
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct StartViewMsg {
     /// Active configuration epoch.
     pub epoch: EpochNumber,
@@ -141,6 +157,10 @@ pub struct StartViewMsg {
 
 /// Payload for [`VsrMessage::NewState`] carrying missing log entries or a snapshot during catch-up.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct NewStateMsg {
     /// Active configuration epoch.
     pub epoch: EpochNumber,
@@ -160,6 +180,10 @@ pub struct NewStateMsg {
 
 /// Authoritative state snapshot + tail log returned by the active primary inside [`RecoveryResponseMsg`].
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct RecoveryPrimaryState {
     /// Active validated voter committee for the response's epoch.
     pub config: ReplicaConfig,
@@ -179,6 +203,10 @@ pub struct RecoveryPrimaryState {
 
 /// Payload for [`VsrMessage::RecoveryResponse`] sent by `Normal` replicas to a recovering peer.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct RecoveryResponseMsg {
     /// Responder's active configuration epoch.
     pub epoch: EpochNumber,
@@ -194,6 +222,10 @@ pub struct RecoveryResponseMsg {
 
 /// Payload for [`VsrMessage::EpochTransition`] advancing a replica or newly joined voter cleanly.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct EpochTransitionMsg {
     /// New epoch activated by the committed reconfiguration.
     pub new_epoch: EpochNumber,
@@ -211,6 +243,10 @@ pub struct EpochTransitionMsg {
 
 /// Request for a single indexed chunk of a content-addressed snapshot.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct GetSnapshotChunkMsg {
     /// Responder's configuration epoch.
     pub epoch: EpochNumber,
@@ -226,6 +262,10 @@ pub struct GetSnapshotChunkMsg {
 
 /// Response carrying one verified chunk of a content-addressed snapshot.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct SnapshotChunkMsg {
     /// Sender's configuration epoch.
     pub epoch: EpochNumber,
@@ -342,6 +382,10 @@ struct EnvelopeSignable<'a> {
 
 /// Ed25519-signed VSR protocol envelope routed to a specific [`GroupId`].
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct SignedVsrEnvelope {
     /// Wire version byte (`VSR_WIRE_VERSION`).
     pub version: u8,
@@ -410,7 +454,7 @@ impl SignedVsrEnvelope {
         )?;
         verifier
             .verify(self.sender, &signable, &self.signature)
-            .map_err(|_| WireError::invalid_signature(self.sender.fmt_short()))
+            .map_err(|err| WireError::invalid_signature(self.sender.fmt_short()).because(err))
     }
 
     /// Encodes the signed envelope into bytes bounded by `max_bytes`.
@@ -448,6 +492,10 @@ impl SignedVsrEnvelope {
 
 /// Metadata broadcast to non-voter peers indicating the active quorum-elected VSR leader.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct LeaderAnnouncement {
     /// Target consensus group.
     pub group_id: GroupId,
@@ -465,6 +513,10 @@ pub struct LeaderAnnouncement {
 
 /// Signed [`LeaderAnnouncement`] verifiable by non-voter mesh peers over gossip or RPC.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct SignedLeaderAnnouncement {
     /// Wire version byte.
     pub version: u8,
@@ -514,7 +566,9 @@ impl SignedLeaderAnnouncement {
         let signable = canonical_signable(VSR_ANNOUNCE_SIGNING_DOMAIN, &self.payload)?;
         verifier
             .verify(self.payload.primary, &signable, &self.signature)
-            .map_err(|_| WireError::invalid_signature(self.payload.primary.fmt_short()))
+            .map_err(|err| {
+                WireError::invalid_signature(self.payload.primary.fmt_short()).because(err)
+            })
     }
 
     /// Encodes the signed announcement into bytes bounded by `max_bytes`.
@@ -552,7 +606,7 @@ impl SignedLeaderAnnouncement {
 
 fn canonical_signable<T: Serialize>(domain: &[u8], value: &T) -> Result<Vec<u8>, WireError> {
     let encoded = postcard::to_allocvec(value).map_err(WireError::encode)?;
-    let mut out = Vec::with_capacity(domain.len() + encoded.len());
+    let mut out = Vec::with_capacity(domain.len().saturating_add(encoded.len()));
     out.extend_from_slice(domain);
     out.extend_from_slice(&encoded);
     Ok(out)
@@ -561,14 +615,14 @@ fn canonical_signable<T: Serialize>(domain: &[u8], value: &T) -> Result<Vec<u8>,
 mod sig_bytes {
     use serde::{Deserializer, Serializer};
 
-    pub fn serialize<S>(sig: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(sig: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         serializer.serialize_bytes(sig)
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -585,8 +639,9 @@ mod sig_bytes {
             where
                 E: serde::de::Error,
             {
-                v.try_into()
-                    .map_err(|_| E::invalid_length(v.len(), &"64 bytes"))
+                v.try_into().map_err(|err| {
+                    E::custom(format_args!("expected 64 bytes, got {}: {err}", v.len()))
+                })
             }
         }
 
@@ -595,7 +650,6 @@ mod sig_bytes {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use proptest::prelude::*;
 
@@ -725,8 +779,10 @@ mod tests {
             let ann_round = SignedLeaderAnnouncement::decode_and_verify(&ann_bytes, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier).expect("verify ann");
             prop_assert_eq!(ann_round, ann);
 
-            let _ = SignedVsrEnvelope::decode_and_verify(&garbage, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier);
-            let _ = SignedLeaderAnnouncement::decode_and_verify(&garbage, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier);
+            // Only a panic would fail this: any result is acceptable.
+            drop(std::hint::black_box(SignedVsrEnvelope::decode_and_verify(&garbage, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier)));
+            // Only a panic would fail this: any result is acceptable.
+            drop(std::hint::black_box(SignedLeaderAnnouncement::decode_and_verify(&garbage, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier)));
         }
     }
 

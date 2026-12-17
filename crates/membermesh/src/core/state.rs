@@ -8,6 +8,10 @@ use super::{
 
 /// Monotonic virtual timestamp in milliseconds used inside `membermesh::core`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct SimInstant(pub u64);
 
 impl SimInstant {
@@ -26,6 +30,10 @@ impl SimInstant {
 
 /// Logical ordering and observed age information for a cluster member.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a plain record that engine callers and simulators build field by field"
+)]
 pub struct PeerAge {
     /// Immutable Lamport join sequence assigned when the peer joined.
     pub join_seq: u64,
@@ -37,6 +45,10 @@ pub struct PeerAge {
 
 /// Public snapshot of a single member's state in [`MembershipTable`].
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a plain record that engine callers and simulators build field by field"
+)]
 pub struct MemberView {
     /// Cryptographic peer identifier.
     pub peer_id: PeerId,
@@ -101,6 +113,7 @@ pub enum MembershipEvent {
 
 /// Result returned after applying a claim, indirect alert, or snapshot to [`MembershipTable`].
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
 pub struct ApplyOutcome {
     /// Whether the membership table changed.
     pub changed: bool,
@@ -115,6 +128,7 @@ pub struct ApplyOutcome {
 /// Equality and merge order depend strictly on protocol fields so `merge` is
 /// commutative, associative, and idempotent regardless of delivery order.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct MemberEntryState {
     /// Winning self-signed `Alive` or `Left` claim for this peer.
     pub claim: SignedClaim,
@@ -215,7 +229,7 @@ const fn indirect_kind_rank(kind: IndirectKind) -> u8 {
     }
 }
 
-fn claim_rank(signed: &SignedClaim) -> (u64, Incarnation, u8, SessionId, u64, [u8; 64]) {
+const fn claim_rank(signed: &SignedClaim) -> (u64, Incarnation, u8, SessionId, u64, [u8; 64]) {
     let c = &signed.claim;
     (
         c.join_seq,
@@ -237,7 +251,9 @@ fn alert_applies_to_claim(alert: &SignedIndirectAlert, claim: &SignedClaim) -> b
         && p.incarnation >= c.incarnation
 }
 
-fn alert_rank(alert: &SignedIndirectAlert) -> (u64, Incarnation, u8, SessionId, PeerId, [u8; 64]) {
+const fn alert_rank(
+    alert: &SignedIndirectAlert,
+) -> (u64, Incarnation, u8, SessionId, PeerId, [u8; 64]) {
     (
         alert.payload.join_seq,
         alert.payload.incarnation,
@@ -268,6 +284,10 @@ fn pick_max_alert(
 
 /// Parameters describing the local node's identity and attributes when joining a cluster.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a plain record that engine callers and simulators build field by field"
+)]
 pub struct LocalNodeInit {
     /// Ephemeral process session identifier.
     pub session_id: SessionId,
@@ -1093,12 +1113,6 @@ impl MembershipTable {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 mod tests {
     use proptest::prelude::*;
 

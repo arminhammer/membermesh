@@ -18,7 +18,7 @@ use super::MeshWorld;
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(25);
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 
-fn soak_topic() -> TopicId {
+const fn soak_topic() -> TopicId {
     TopicId::from_bytes([0x9C; 32])
 }
 
@@ -53,7 +53,9 @@ async fn spawn_restartable_node(
 }
 
 async fn wait_rolling_convergence(world: &mut MeshWorld, expected_names: &[String]) {
-    let deadline = Instant::now() + CONVERGE_TIMEOUT;
+    let deadline = Instant::now()
+        .checked_add(CONVERGE_TIMEOUT)
+        .expect("deadline");
     loop {
         let mut all_ok = true;
         let mut sample_nodes = BTreeMap::new();

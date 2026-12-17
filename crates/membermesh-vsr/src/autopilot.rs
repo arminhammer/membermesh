@@ -14,6 +14,10 @@ const LEADER_ANNOUNCEMENT_MAGIC: &[u8; 4] = b"MVLA";
 
 /// Configuration controlling automated SWIM-to-VSR voter committee management.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a configuration record callers build field by field"
+)]
 pub struct AutopilotConfig {
     /// Target odd number of VSR voters (`1`, `3`, `5`, ...).
     pub target_voters: usize,
@@ -69,7 +73,11 @@ pub fn encode_leader_announcement_metadata(
     ann: &SignedLeaderAnnouncement,
 ) -> Result<MemberMetadata, WireError> {
     let encoded = ann.encode(membermesh::core::MAX_METADATA_BYTES)?;
-    let mut buf = Vec::with_capacity(LEADER_ANNOUNCEMENT_MAGIC.len() + encoded.len());
+    let mut buf = Vec::with_capacity(
+        LEADER_ANNOUNCEMENT_MAGIC
+            .len()
+            .saturating_add(encoded.len()),
+    );
     buf.extend_from_slice(LEADER_ANNOUNCEMENT_MAGIC);
     buf.extend_from_slice(&encoded);
     MemberMetadata::try_new(buf).map_err(WireError::encode)
@@ -173,7 +181,6 @@ pub fn compute_autopilot_step(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use iroh::SecretKey;
     use membermesh::IrohSigner;

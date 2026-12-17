@@ -196,7 +196,7 @@ impl ControlClient {
             };
             tokio::time::timeout(self.rpc_timeout, fut)
                 .await
-                .map_err(|_| RpcError::timeout())?
+                .map_err(RpcError::timeout)?
         }
         .instrument(span)
         .await;
@@ -229,7 +229,7 @@ impl ControlClient {
         };
         tokio::time::timeout(self.rpc_timeout, fut)
             .await
-            .map_err(|_| RpcError::timeout())?
+            .map_err(RpcError::timeout)?
     }
 
     /// Executes a request/response [`ControlMessage`] exchange (such as `Ping` -> `Ack` or `PushPullSync`).
@@ -278,7 +278,7 @@ impl ControlClient {
             };
             tokio::time::timeout(self.rpc_timeout, fut)
                 .await
-                .map_err(|_| RpcError::timeout())?
+                .map_err(RpcError::timeout)?
         }
         .instrument(span)
         .await;
@@ -305,7 +305,8 @@ async fn read_bounded_frame(
     recv.read_exact(&mut len_buf)
         .await
         .map_err(RpcError::transport)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
+    // A length that does not fit `usize` is over any limit.
+    let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
     if len > max_bytes {
         return Err(crate::core::WireError::frame_too_large(len, max_bytes).into());
     }
@@ -320,11 +321,12 @@ async fn write_bounded_frame(
     send: &mut iroh::endpoint::SendStream,
     payload: &[u8],
 ) -> Result<(), RpcError> {
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| {
-        RpcError::from(crate::core::WireError::frame_too_large(
+    let len_u32 = u32::try_from(payload.len()).map_err(|err| {
+        crate::core::WireError::frame_too_large(
             payload.len(),
-            u32::MAX as usize,
-        ))
+            usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+        )
+        .caused_by(err)
     })?;
     send.write_all(&len_u32.to_be_bytes())
         .await

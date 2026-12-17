@@ -119,7 +119,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     println!("=== Founding 1-voter node + 2 SWIM joining spares started ===");
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(15))
+        .ok_or("deadline out of range")?;
     loop {
         let mut all_promoted = true;
         for rt in &runtimes {
@@ -153,7 +155,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let follower_mesh = meshes.get(2).ok_or("missing node 2 mesh")?;
     let follower_rt = runtimes.get(2).ok_or("missing node 2 runtime")?;
 
-    let announcement_deadline = Instant::now() + Duration::from_secs(10);
+    let announcement_deadline = Instant::now()
+        .checked_add(Duration::from_secs(10))
+        .ok_or("deadline out of range")?;
     let announcement = loop {
         if let Some(ann) = discover_vsr_leader(follower_mesh, group_id).await? {
             break ann;
@@ -186,7 +190,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         mesh.shutdown().await;
     }
     for router in routers {
-        let _ = router.shutdown().await;
+        router.shutdown().await?;
     }
     for ep in endpoints {
         ep.close().await;

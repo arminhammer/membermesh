@@ -18,9 +18,12 @@ use crate::{
     ClientId, EpochNumber, FencingToken, OpNumber, RequestId, StateMachine, ViewNumber, VsrRuntime,
 };
 
-const KV_CURRENT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv_current");
-const KV_HISTORY: TableDefinition<(&[u8], u64), &[u8]> = TableDefinition::new("kv_history");
-const KV_META: TableDefinition<&str, &[u8]> = TableDefinition::new("kv_meta");
+const KV_CURRENT: TableDefinition<'static, &'static [u8], &'static [u8]> =
+    TableDefinition::new("kv_current");
+const KV_HISTORY: TableDefinition<'static, (&'static [u8], u64), &'static [u8]> =
+    TableDefinition::new("kv_history");
+const KV_META: TableDefinition<'static, &'static str, &'static [u8]> =
+    TableDefinition::new("kv_meta");
 
 const META_REVISION_KEY: &str = "revision";
 const META_COMPACTED_KEY: &str = "compacted_revision";
@@ -32,6 +35,10 @@ const MAX_SNAPSHOT_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Versioned key-value entry stored by [`RedbKvStateMachine`].
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct KvEntry {
     /// Entry key bytes.
     pub key: Vec<u8>,
@@ -49,6 +56,7 @@ pub struct KvEntry {
 
 /// Precondition checked atomically inside [`KvCommand::CompareAndSwap`].
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum CasCondition {
     /// Succeeds only if the key does not currently exist.
     MustNotExist,
@@ -62,6 +70,7 @@ pub enum CasCondition {
 
 /// Single key mutation included in [`KvCommand::Batch`].
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum KvMutation {
     /// Inserts or updates `key` with `value`.
     Put {
@@ -79,6 +88,7 @@ pub enum KvMutation {
 
 /// Deterministic MVCC key-value command replicated over VSR by [`RedbKvStateMachine`].
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum KvCommand {
     /// Inserts or updates `key` with `value`, bumping global MVCC revision.
     Put {
@@ -135,6 +145,7 @@ impl KvCommand {
 
 /// Deterministic response emitted by [`RedbKvStateMachine`] upon applying a [`KvCommand`].
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum KvResponse {
     /// Result of [`KvCommand::Put`].
     Put {
@@ -467,7 +478,7 @@ impl RedbKvStateMachine {
             .map_err(|err| StateMachineError::with_cause("I/O failed", err))
     }
 
-    fn decode_snapshot(&mut self, reader: &mut dyn Read) -> Result<(), StateMachineError> {
+    fn decode_snapshot(&self, reader: &mut dyn Read) -> Result<(), StateMachineError> {
         let mut header = [0u8; SNAPSHOT_HEADER_LEN];
         reader.read_exact(&mut header).map_err(|err| {
             StateMachineError::failed(format!("truncated KV snapshot header: {err}"))
@@ -769,8 +780,9 @@ impl KvReadHandle {
         let txn = self.db.begin_read().map_err(map_redb_err)?;
         let current = txn.open_table(KV_CURRENT).map_err(map_redb_err)?;
         let count = current.len().map_err(map_redb_err)?;
-        usize::try_from(count)
-            .map_err(|_| StateMachineError::failed("kv entry count exceeds usize".to_owned()))
+        usize::try_from(count).map_err(|err| {
+            StateMachineError::failed("kv entry count exceeds usize".to_owned()).because(err)
+        })
     }
 
     /// Returns `true` if no live keys exist in the database.
@@ -1102,10 +1114,9 @@ fn read_meta_u64(
     let Some(guard) = table.get(key).map_err(map_redb_err)? else {
         return Ok(0);
     };
-    let bytes: [u8; 8] = guard
-        .value()
-        .try_into()
-        .map_err(|_| StateMachineError::failed(format!("corrupt u64 metadata `{key}`")))?;
+    let bytes: [u8; 8] = guard.value().try_into().map_err(|err| {
+        StateMachineError::failed(format!("corrupt u64 metadata `{key}`")).because(err)
+    })?;
     Ok(u64::from_le_bytes(bytes))
 }
 
@@ -1160,10 +1171,9 @@ fn apply_put(
     fencing_token: FencingToken,
 ) -> Result<(KvEntry, Option<KvEntry>), StateMachineError> {
     let previous = read_current_entry(current, key)?;
-    let (create_revision, version) = match &previous {
-        Some(prev) => (prev.create_revision, prev.version.saturating_add(1)),
-        None => (revision, 1),
-    };
+    let (create_revision, version) = previous.as_ref().map_or((revision, 1), |prev| {
+        (prev.create_revision, prev.version.saturating_add(1))
+    });
     let entry = KvEntry {
         key: key.to_vec(),
         value,
@@ -1282,8 +1292,9 @@ fn write_len_prefixed_record(
     writer: &mut dyn Write,
     payload: &[u8],
 ) -> Result<(), StateMachineError> {
-    let len_u32 = u32::try_from(payload.len())
-        .map_err(|_| StateMachineError::failed("snapshot record exceeds u32".to_owned()))?;
+    let len_u32 = u32::try_from(payload.len()).map_err(|err| {
+        StateMachineError::failed("snapshot record exceeds u32".to_owned()).because(err)
+    })?;
     writer
         .write_all(&len_u32.to_le_bytes())
         .map_err(|err| StateMachineError::with_cause("I/O failed", err))?;
@@ -1308,8 +1319,9 @@ fn read_len_prefixed_record(reader: &mut dyn Read) -> Result<Vec<u8>, StateMachi
     reader
         .read_exact(&mut len_buf)
         .map_err(|err| StateMachineError::failed(format!("truncated KV record length: {err}")))?;
-    let len = usize::try_from(u32::from_le_bytes(len_buf))
-        .map_err(|_| StateMachineError::failed("KV record length exceeds usize".to_owned()))?;
+    let len = usize::try_from(u32::from_le_bytes(len_buf)).map_err(|err| {
+        StateMachineError::failed("KV record length exceeds usize".to_owned()).because(err)
+    })?;
     if len > MAX_SNAPSHOT_RECORD_BYTES {
         return Err(StateMachineError::failed(format!(
             "KV record length {len} exceeds maximum {MAX_SNAPSHOT_RECORD_BYTES}"
@@ -1323,7 +1335,6 @@ fn read_len_prefixed_record(reader: &mut dyn Read) -> Result<Vec<u8>, StateMachi
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::path::PathBuf;
 
@@ -1340,14 +1351,16 @@ mod tests {
                 "membermesh-vsr-kv-{label}-{}-{seq}.redb",
                 std::process::id()
             ));
-            let _ = std::fs::remove_file(&path);
+            // Absent before the first run, so failing to remove it is fine.
+            drop(std::fs::remove_file(&path));
             Self(path)
         }
     }
 
     impl Drop for TempDbPath {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            // Absent before the first run, so failing to remove it is fine.
+            drop(std::fs::remove_file(&self.0));
         }
     }
 

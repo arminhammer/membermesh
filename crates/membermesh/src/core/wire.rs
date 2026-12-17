@@ -41,6 +41,7 @@ pub enum GossipMessage {
 /// produce distinct wire bytes and are not dropped by `iroh-gossip`'s 90-second
 /// content-hash deduplication cache.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GossipEnvelope {
     /// Wire protocol version ([`WIRE_VERSION`]).
     pub version: u8,
@@ -102,6 +103,10 @@ impl GossipEnvelope {
 
 /// Full-state snapshot exchanged during Push/Pull anti-entropy synchronization.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct SyncSnapshot {
     /// Sender peer identity.
     pub sender: PeerId,
@@ -185,12 +190,6 @@ pub fn decode_control(bytes: &[u8], max_bytes: usize) -> Result<ControlMessage, 
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 mod tests {
     use proptest::prelude::*;
 
@@ -202,12 +201,14 @@ mod tests {
     proptest! {
         #[test]
         fn decode_gossip_never_panics_on_arbitrary_bytes(data in prop::collection::vec(any::<u8>(), 0..8192)) {
-            let _ = GossipEnvelope::decode(&data, DEFAULT_MAX_GOSSIP_BYTES);
+            // Only a panic would fail this: any result is acceptable.
+            drop(std::hint::black_box(GossipEnvelope::decode(&data, DEFAULT_MAX_GOSSIP_BYTES)));
         }
 
         #[test]
         fn decode_control_never_panics_on_arbitrary_bytes(data in prop::collection::vec(any::<u8>(), 0..8192)) {
-            let _ = decode_control(&data, DEFAULT_MAX_CONTROL_BYTES);
+            // Only a panic would fail this: any result is acceptable.
+            drop(std::hint::black_box(decode_control(&data, DEFAULT_MAX_CONTROL_BYTES)));
         }
 
         #[test]
@@ -274,7 +275,11 @@ mod kani_proofs {
             *b = kani::any();
         }
         if let Some(slice) = buf.get(..len) {
-            let _ = GossipEnvelope::decode(slice, DEFAULT_MAX_GOSSIP_BYTES);
+            // Only a panic would fail this: any result is acceptable.
+            drop(std::hint::black_box(GossipEnvelope::decode(
+                slice,
+                DEFAULT_MAX_GOSSIP_BYTES,
+            )));
         }
     }
 
@@ -287,7 +292,11 @@ mod kani_proofs {
             *b = kani::any();
         }
         if let Some(slice) = buf.get(..len) {
-            let _ = decode_control(slice, DEFAULT_MAX_CONTROL_BYTES);
+            // Only a panic would fail this: any result is acceptable.
+            drop(std::hint::black_box(decode_control(
+                slice,
+                DEFAULT_MAX_CONTROL_BYTES,
+            )));
         }
     }
 

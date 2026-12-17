@@ -23,6 +23,10 @@ const SNAPSHOT_PIPELINE_WINDOW: usize = 4;
 
 /// Durable state write requested by [`VsrEngine`] before emitting corresponding protocol effects.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "storage implementations are tested by building requests directly"
+)]
 pub struct PersistRequest {
     /// Correlation identifier echoed back via [`VsrInput::Persisted`].
     pub id: PersistId,
@@ -48,6 +52,7 @@ pub struct PersistRequest {
 
 /// Inputs fed into the Sans-I/O [`VsrEngine`].
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum VsrInput {
     /// Virtual or monotonic clock tick advancing timers, heartbeats, retransmits, and view changes.
     Tick,
@@ -101,6 +106,7 @@ impl VsrInput {
 
 /// Side effects emitted by [`VsrEngine::handle_input`] for the runtime or simulator to execute.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum VsrAction<O> {
     /// Send a signed VSR protocol envelope to `to`.
     Send {
@@ -352,6 +358,12 @@ pub struct VsrEngine<S: StateMachine> {
     recovery_nonce: Option<u64>,
     last_recovery_sent: Option<SimInstant>,
     recovery_responses: BTreeMap<(EpochNumber, ViewNumber), BTreeMap<PeerId, RecoveryResponseMsg>>,
+}
+
+impl<S: StateMachine> std::fmt::Debug for VsrEngine<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VsrEngine").finish_non_exhaustive()
+    }
 }
 
 impl<S: StateMachine> VsrEngine<S> {
@@ -648,7 +660,7 @@ impl<S: StateMachine> VsrEngine<S> {
     /// When `true` (default in [`crate::VsrRuntime`]), the engine emits [`VsrAction::SnapshotNeeded`]
     /// and delays `GetSnapshotChunk` fallback until stream timeout. When `false` (default in [`crate::VsrSimCluster`]),
     /// it immediately pipelines indexed `GetSnapshotChunk` requests over protocol envelopes.
-    pub fn set_streaming_transport(&mut self, enabled: bool) {
+    pub const fn set_streaming_transport(&mut self, enabled: bool) {
         self.streaming_transport = enabled;
     }
 
@@ -1016,29 +1028,24 @@ impl<S: StateMachine> VsrEngine<S> {
             ),
             ReplicaStatus::Recovering => {
                 if self.recovery_nonce.is_some() {
-                    if let Some(last) = self.last_recovery_sent {
-                        SimInstant(
-                            last.0
-                                .saturating_add(self.vsr_config.prepare_retransmit_ms)
-                                .max(now.0.saturating_add(1)),
-                        )
-                    } else {
-                        SimInstant(now.0.saturating_add(1))
-                    }
+                    let soonest = now.0.saturating_add(1);
+                    SimInstant(self.last_recovery_sent.map_or(soonest, |last| {
+                        last.0
+                            .saturating_add(self.vsr_config.prepare_retransmit_ms)
+                            .max(soonest)
+                    }))
                 } else {
                     SimInstant(now.0.saturating_add(self.vsr_config.heartbeat_interval_ms))
                 }
             }
         };
-        if let Some(ref inc) = self.incoming_snapshot {
+        self.incoming_snapshot.as_ref().map_or(base, |inc| {
             let snap_due = inc.fallback_after.map_or_else(
                 || now.0.saturating_add(self.vsr_config.prepare_retransmit_ms),
                 |at| at.0.max(now.0.saturating_add(1)),
             );
             SimInstant(base.0.min(snap_due))
-        } else {
-            base
-        }
+        })
     }
 
     fn handle_tick(
@@ -2284,13 +2291,10 @@ impl<S: StateMachine> VsrEngine<S> {
             if dvc.commit_op > max_commit {
                 max_commit = dvc.commit_op;
             }
-            let replace = match best {
-                None => true,
-                Some(cur) => {
-                    (dvc.last_normal_view, dvc.op_number, dvc.snapshot_op)
-                        > (cur.last_normal_view, cur.op_number, cur.snapshot_op)
-                }
-            };
+            let replace = best.is_none_or(|cur| {
+                (dvc.last_normal_view, dvc.op_number, dvc.snapshot_op)
+                    > (cur.last_normal_view, cur.op_number, cur.snapshot_op)
+            });
             if replace {
                 best = Some(dvc);
             }
@@ -3713,7 +3717,6 @@ const fn msg_epoch(msg: &VsrMessage) -> Option<EpochNumber> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::{Ed25519Signer, Ed25519Verifier, LeaderOnlyStateMachine};

@@ -22,7 +22,7 @@ fn valid_alive_claim(world: &mut CoreWorld, name: String, join_seq: u64) {
     let peer_id = world.peers.peer_id(&name);
     let claim = MemberClaim {
         subject: peer_id,
-        session_id: SessionId(100 + join_seq),
+        session_id: SessionId(100_u64.saturating_add(join_seq)),
         incarnation: Incarnation(1),
         join_seq,
         joined_at_unix_ms: 1_700_000_000_000,

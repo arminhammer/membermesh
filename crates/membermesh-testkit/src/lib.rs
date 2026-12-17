@@ -12,16 +12,35 @@ pub mod sim;
 /// Live cluster trace recorder and formal invariant checker.
 pub mod trace;
 
-use std::{fmt, future::Future, time::Duration};
+use std::{backtrace::Backtrace, fmt, future::Future, time::Duration};
 
 /// Error returned when a BDD scenario exceeds its configured hang watchdog timeout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
+#[derive(Debug)]
 pub struct WatchdogTimeout {
+    scenario: String,
+    limit: Duration,
+    cause: tokio::time::error::Elapsed,
+    backtrace: Backtrace,
+}
+
+impl WatchdogTimeout {
     /// Name of the scenario that timed out.
-    pub scenario: String,
-    /// Configured timeout duration.
-    pub limit: Duration,
+    #[must_use]
+    pub fn scenario(&self) -> &str {
+        &self.scenario
+    }
+
+    /// The watchdog limit it exceeded.
+    #[must_use]
+    pub const fn limit(&self) -> Duration {
+        self.limit
+    }
+
+    /// Where the error was created, if `RUST_BACKTRACE` enabled capture.
+    #[must_use]
+    pub const fn backtrace(&self) -> &Backtrace {
+        &self.backtrace
+    }
 }
 
 impl fmt::Display for WatchdogTimeout {
@@ -34,7 +53,11 @@ impl fmt::Display for WatchdogTimeout {
     }
 }
 
-impl std::error::Error for WatchdogTimeout {}
+impl std::error::Error for WatchdogTimeout {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
 
 /// Returns the BDD scenario watchdog limit from `BDD_SCENARIO_TIMEOUT_SECS`
 /// (defaults to 90s when `BDD_SLOW=1`, otherwise 30s).
@@ -69,5 +92,10 @@ where
     let scenario = scenario.into();
     tokio::time::timeout(limit, fut)
         .await
-        .map_err(|_| WatchdogTimeout { scenario, limit })
+        .map_err(|cause| WatchdogTimeout {
+            scenario,
+            limit,
+            cause,
+            backtrace: Backtrace::capture(),
+        })
 }

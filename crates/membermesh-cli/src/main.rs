@@ -2,7 +2,7 @@
 
 mod vsr;
 
-use std::{fmt::Write as _, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -95,10 +95,13 @@ async fn main() -> Result<()> {
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    let _ = tracing_subscriber::fmt()
+    if let Err(err) = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
-        .try_init();
+        .try_init()
+    {
+        eprintln!("logging was already set up: {err}");
+    }
 }
 
 async fn run_start(args: StartArgs) -> Result<()> {
@@ -241,9 +244,10 @@ pub(crate) fn decode_ticket(hex: &str) -> Result<EndpointAddr> {
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for b in bytes {
-        let _ = write!(out, "{b:02x}");
+        // A nibble is always a base-16 digit.
+        out.extend([b >> 4, b & 0x0f].map(|n| char::from_digit(u32::from(n), 16).unwrap_or('0')));
     }
     out
 }
@@ -263,15 +267,14 @@ fn hex_to_bytes(hex: &str) -> Result<Vec<u8>> {
 
 fn decode_nibble(byte: u8) -> Result<u8> {
     match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        b'0'..=b'9' => Ok(byte.saturating_sub(b'0')),
+        b'a'..=b'f' => Ok(byte.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Ok(byte.saturating_sub(b'A').saturating_add(10)),
         _ => bail!("invalid hex byte: 0x{byte:02x}"),
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::path::PathBuf;
 
@@ -471,7 +474,8 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        let _ = std::fs::remove_file(&path);
+        // Absent before the first run, so failing to remove it is fine.
+        drop(std::fs::remove_file(&path));
 
         assert!(load_secret_key(&path).unwrap().is_none());
 
@@ -485,6 +489,7 @@ mod tests {
         std::fs::write(&path, [1u8; 12]).expect("write bad key");
         assert!(load_secret_key(&path).is_err());
 
-        let _ = std::fs::remove_file(&path);
+        // Absent before the first run, so failing to remove it is fine.
+        drop(std::fs::remove_file(&path));
     }
 }

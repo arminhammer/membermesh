@@ -35,6 +35,10 @@ pub trait StateMachine: Send + Sync + 'static {
 /// Commands act as quorum barriers / fencing checkpoints without maintaining an application KV log,
 /// returning the committed [`FencingToken`] upon apply.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a stateless marker that callers construct by name"
+)]
 pub struct LeaderOnlyStateMachine;
 
 impl StateMachine for LeaderOnlyStateMachine {

@@ -17,6 +17,7 @@ const MAX_WAL_RECORD_BYTES: usize = 128 * 1024 * 1024;
 
 /// Behavior when encountering an incomplete trailing WAL frame during [`FileWalStorage::open`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
 pub enum WalLoadMode {
     /// Reject any truncated trailing frame or checksum mismatch as [`StorageError`].
     Strict,
@@ -27,6 +28,10 @@ pub enum WalLoadMode {
 
 /// Compacted durable snapshot of state-machine state and replica metadata at `snapshot_op`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "storage implementations construct it from what they read back"
+)]
 pub struct SnapshotRecord {
     /// Configuration epoch at the time of compaction.
     pub epoch: EpochNumber,
@@ -46,6 +51,10 @@ pub struct SnapshotRecord {
 
 /// Complete durable replica state reconstructed from snapshot + WAL records on restart.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "storage implementations construct it from what they read back"
+)]
 pub struct PersistedState {
     /// Active configuration epoch.
     pub epoch: EpochNumber,
@@ -510,8 +519,9 @@ fn apply_wal_record(prev: Option<PersistedState>, rec: &WalRecord) -> PersistedS
 fn encode_framed_record<T: Serialize>(magic: [u8; 4], value: &T) -> Result<Vec<u8>, StorageError> {
     let payload = postcard::to_allocvec(value)
         .map_err(|err| StorageError::with_cause("failed to encode record", err))?;
-    let payload_len = u32::try_from(payload.len())
-        .map_err(|_| StorageError::failed("WAL record payload exceeds u32".to_owned()))?;
+    let payload_len = u32::try_from(payload.len()).map_err(|err| {
+        StorageError::failed("WAL record payload exceeds u32".to_owned()).because(err)
+    })?;
     if payload.len() > MAX_WAL_RECORD_BYTES {
         return Err(StorageError::failed(format!(
             "WAL record size {} exceeds maximum {MAX_WAL_RECORD_BYTES}",
@@ -519,7 +529,7 @@ fn encode_framed_record<T: Serialize>(magic: [u8; 4], value: &T) -> Result<Vec<u
         )));
     }
     let checksum = blake3::hash(&payload);
-    let mut frame = Vec::with_capacity(RECORD_HEADER_LEN + payload.len());
+    let mut frame = Vec::with_capacity(RECORD_HEADER_LEN.saturating_add(payload.len()));
     frame.extend_from_slice(&magic);
     frame.extend_from_slice(&payload_len.to_le_bytes());
     frame.extend_from_slice(checksum.as_bytes());
@@ -575,8 +585,9 @@ fn decode_framed_record<T: for<'de> Deserialize<'de>>(
         .get(4..8)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| StorageError::corrupt("invalid header length slice".to_owned()))?;
-    let payload_len = usize::try_from(u32::from_le_bytes(len_bytes))
-        .map_err(|_| StorageError::corrupt("record length exceeds usize".to_owned()))?;
+    let payload_len = usize::try_from(u32::from_le_bytes(len_bytes)).map_err(|err| {
+        StorageError::corrupt("record length exceeds usize".to_owned()).because(err)
+    })?;
     if payload_len > MAX_WAL_RECORD_BYTES {
         return Err(StorageError::corrupt(format!(
             "record length {payload_len} exceeds limit"
@@ -587,7 +598,7 @@ fn decode_framed_record<T: for<'de> Deserialize<'de>>(
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| StorageError::corrupt("invalid header hash slice".to_owned()))?;
 
-    let total_len = RECORD_HEADER_LEN + payload_len;
+    let total_len = RECORD_HEADER_LEN.saturating_add(payload_len);
     let Some(payload) = slice.get(RECORD_HEADER_LEN..total_len) else {
         return Ok(DecodeFrameResult::TruncatedTail);
     };
@@ -642,10 +653,9 @@ fn read_wal_file(path: &Path, mode: WalLoadMode) -> Result<Vec<WalRecord>, Stora
                         .write(true)
                         .open(path)
                         .map_err(StorageError::from)?;
-                    file.set_len(
-                        u64::try_from(offset)
-                            .map_err(|_| StorageError::failed("offset exceeds u64".to_owned()))?,
-                    )
+                    file.set_len(u64::try_from(offset).map_err(|err| {
+                        StorageError::failed("offset exceeds u64".to_owned()).because(err)
+                    })?)
                     .map_err(StorageError::from)?;
                     file.sync_all().map_err(StorageError::from)?;
                     break;
@@ -658,7 +668,6 @@ fn read_wal_file(path: &Path, mode: WalLoadMode) -> Result<Vec<WalRecord>, Stora
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -678,7 +687,8 @@ mod tests {
                 "membermesh-vsr-test-{label}-{}-{seq}",
                 std::process::id()
             ));
-            let _ = fs::remove_dir_all(&path);
+            // Absent before the first run, so failing to remove it is fine.
+            drop(fs::remove_dir_all(&path));
             fs::create_dir_all(&path).expect("create temp dir");
             Self(path)
         }
@@ -686,7 +696,8 @@ mod tests {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            // Absent before the first run, so failing to remove it is fine.
+            drop(fs::remove_dir_all(&self.0));
         }
     }
 

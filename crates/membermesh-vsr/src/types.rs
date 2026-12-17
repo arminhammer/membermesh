@@ -66,7 +66,7 @@ impl fmt::Display for GroupId {
 
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &byte in bytes {
         let hi = usize::from(byte >> 4);
         let lo = usize::from(byte & 0x0f);
@@ -81,6 +81,10 @@ fn encode_hex(bytes: &[u8]) -> String {
 /// Monotonic configuration epoch incremented on each committed voter reconfiguration.
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
 )]
 pub struct EpochNumber(pub u64);
 
@@ -102,6 +106,10 @@ impl fmt::Display for EpochNumber {
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
 )]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct ViewNumber(pub u64);
 
 impl ViewNumber {
@@ -122,6 +130,10 @@ impl fmt::Display for ViewNumber {
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
 )]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct OpNumber(pub u64);
 
 impl OpNumber {
@@ -140,6 +152,10 @@ impl fmt::Display for OpNumber {
 
 /// Client session identifier used for request deduplication.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct ClientId(pub u64);
 
 impl fmt::Display for ClientId {
@@ -150,6 +166,10 @@ impl fmt::Display for ClientId {
 
 /// Per-client monotonic request identifier used for exactly-once client deduplication.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct RequestId(pub u64);
 
 impl RequestId {
@@ -168,6 +188,10 @@ impl fmt::Display for RequestId {
 
 /// Opaque correlation identifier matching [`crate::VsrAction::Persist`] and [`crate::VsrInput::Persisted`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct PersistId(pub u64);
 
 impl PersistId {
@@ -190,6 +214,10 @@ impl fmt::Display for PersistId {
 /// carrying any smaller token from a stale leader.
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
 )]
 pub struct FencingToken {
     /// Active configuration epoch.
@@ -241,20 +269,20 @@ impl ReplicaConfig {
 
     /// Returns the number of voting replicas.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.voters.len()
     }
 
     /// Returns `true` if the voter set is empty (never true for validated instances).
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.voters.is_empty()
     }
 
     /// Returns the majority quorum threshold (`voters.len() / 2 + 1`).
     #[must_use]
-    pub fn quorum(&self) -> usize {
-        self.voters.len() / 2 + 1
+    pub const fn quorum(&self) -> usize {
+        (self.voters.len() / 2).saturating_add(1)
     }
 
     /// Returns the deterministic primary for `view` (`voters[view % voters.len()]`).
@@ -292,6 +320,7 @@ impl ReplicaConfig {
 
 /// Operating mode of a VSR replica.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ReplicaStatus {
     /// Processing normal-case replication, commits, and reads.
     Normal,
@@ -303,6 +332,7 @@ pub enum ReplicaStatus {
 
 /// Replicated operation stored inside a VSR log entry.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum LogOperation {
     /// Client state-machine mutation identified by `(client_id, request_id)`.
     Command {
@@ -326,6 +356,10 @@ pub enum LogOperation {
 
 /// Single entry in the replicated VSR write-ahead log.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct LogEntry {
     /// Epoch in which this entry was proposed.
     pub epoch: EpochNumber,
@@ -339,6 +373,10 @@ pub struct LogEntry {
 
 /// Content-addressed metadata describing a VSR state-machine snapshot for chunked/streaming transfer.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct SnapshotDescriptor {
     /// Highest applied operation index reflected by this snapshot.
     pub snapshot_op: OpNumber,
@@ -406,6 +444,7 @@ impl SnapshotDescriptor {
 
 /// Timing and framing configuration parameters for [`crate::VsrEngine`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct VsrConfig {
     /// Interval between primary heartbeats (ms).
     pub heartbeat_interval_ms: u64,

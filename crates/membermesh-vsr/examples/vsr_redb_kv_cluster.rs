@@ -43,7 +43,9 @@ impl TempClusterDir {
 
 impl Drop for TempClusterDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if let Err(err) = fs::remove_dir_all(&self.path) {
+            eprintln!("could not remove {}: {err}", self.path.display());
+        }
     }
 }
 
@@ -100,7 +102,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )?;
         let router = Router::builder(ep.clone()).accept(VSR_ALPN, proto).spawn();
         let runtime = prepared.start();
-        let client_id = ClientId(u64::try_from(idx + 1)?);
+        let client_id = ClientId(u64::try_from(idx.saturating_add(1))?);
         let store = VsrKvStore::new(runtime.clone(), reader, client_id);
 
         routers.push(router);
@@ -185,7 +187,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         runtime.shutdown().await;
     }
     for router in routers {
-        let _ = router.shutdown().await;
+        router.shutdown().await?;
     }
     for ep in endpoints {
         ep.close().await;

@@ -940,7 +940,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
     fn shuffle_peers(&mut self, peers: &mut [PeerId]) {
         let len = peers.len();
         for i in (1..len).rev() {
-            let j = self.next_rand_idx(i + 1);
+            let j = self.next_rand_idx(i.saturating_add(1));
             peers.swap(i, j);
         }
     }
@@ -950,10 +950,10 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
             return 0;
         }
         let bound = u64::try_from(upper_exclusive).unwrap_or(u64::MAX);
-        usize::try_from(self.next_rand() % bound).unwrap_or(0)
+        usize::try_from(self.next_rand().checked_rem(bound).unwrap_or(0)).unwrap_or(0)
     }
 
-    fn next_rand(&mut self) -> u64 {
+    const fn next_rand(&mut self) -> u64 {
         self.rng_state = self.rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.rng_state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -962,7 +962,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
     }
 }
 
-fn seed_from(peer: PeerId, session: SessionId) -> u64 {
+const fn seed_from(peer: PeerId, session: SessionId) -> u64 {
     let b = peer.as_bytes();
     let head = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
     head ^ session.0.rotate_left(17)

@@ -88,8 +88,9 @@ impl SnapshotAssembler {
                 descriptor.chunk_size
             )));
         }
-        let chunk_size_usize = usize::try_from(descriptor.chunk_size)
-            .map_err(|_| SnapshotError::corrupt("snapshot chunk_size exceeds usize".to_owned()))?;
+        let chunk_size_usize = usize::try_from(descriptor.chunk_size).map_err(|err| {
+            SnapshotError::corrupt("snapshot chunk_size exceeds usize".to_owned()).because(err)
+        })?;
         if chunk_size_usize > max_chunk_bytes {
             return Err(SnapshotError::corrupt(format!(
                 "snapshot chunk_size {chunk_size_usize} exceeds max chunk limit {max_chunk_bytes}"
@@ -99,8 +100,9 @@ impl SnapshotAssembler {
             .chunk_count()
             .filter(|&c| c > 0)
             .ok_or_else(|| SnapshotError::corrupt("invalid snapshot chunk count".to_owned()))?;
-        let chunks_len = usize::try_from(total_chunks)
-            .map_err(|_| SnapshotError::corrupt("snapshot chunk count exceeds usize".to_owned()))?;
+        let chunks_len = usize::try_from(total_chunks).map_err(|err| {
+            SnapshotError::corrupt("snapshot chunk count exceeds usize".to_owned()).because(err)
+        })?;
         Ok(Self {
             descriptor,
             total_chunks,
@@ -158,8 +160,9 @@ impl SnapshotAssembler {
         }
         self.in_flight.remove(&chunk_index);
 
-        let slot_idx = usize::try_from(chunk_index)
-            .map_err(|_| SnapshotError::corrupt("chunk index exceeds usize".to_owned()))?;
+        let slot_idx = usize::try_from(chunk_index).map_err(|err| {
+            SnapshotError::corrupt("chunk index exceeds usize".to_owned()).because(err)
+        })?;
         let slot = self
             .chunks
             .get_mut(slot_idx)
@@ -211,8 +214,9 @@ impl SnapshotAssembler {
                 self.received_count, self.total_chunks
             )));
         }
-        let capacity = usize::try_from(self.descriptor.total_bytes)
-            .map_err(|_| SnapshotError::corrupt("snapshot total_bytes exceeds usize".to_owned()))?;
+        let capacity = usize::try_from(self.descriptor.total_bytes).map_err(|err| {
+            SnapshotError::corrupt("snapshot total_bytes exceeds usize".to_owned()).because(err)
+        })?;
         let mut out = Vec::with_capacity(capacity);
         for (idx, maybe_chunk) in self.chunks.into_iter().enumerate() {
             let chunk = maybe_chunk.ok_or_else(|| {
@@ -230,7 +234,6 @@ impl SnapshotAssembler {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::{EpochNumber, OpNumber};
@@ -284,7 +287,7 @@ mod tests {
 
         let mut asm = SnapshotAssembler::new(desc.clone(), 4096, 1024).expect("asm");
         let bad_chunk = vec![0xCD_u8; 256];
-        let claimed_hash = *blake3::hash(payload.get(..256).unwrap()).as_bytes();
+        let claimed_hash = *blake3::hash(&payload[..256]).as_bytes();
         assert!(asm.insert_chunk(0, claimed_hash, bad_chunk).is_err());
 
         // Insert valid chunk bytes with matching per-chunk hashes, against a descriptor with corrupted full hash.
@@ -294,7 +297,7 @@ mod tests {
         for idx in 0..3_u32 {
             let start = usize::try_from(idx * 256).unwrap();
             let end = (start + 256).min(payload.len());
-            let slice = payload.get(start..end).unwrap().to_vec();
+            let slice = payload[start..end].to_vec();
             let h = *blake3::hash(&slice).as_bytes();
             bad_full_asm.insert_chunk(idx, h, slice).expect("chunk");
         }
@@ -314,7 +317,7 @@ mod tests {
         // Window full before retransmit timeout.
         assert_eq!(
             asm.next_chunks_to_request(SimInstant(50), 2, 100),
-            [] as [u32; 0]
+            [0_u32; 0]
         );
         // After retransmit window expires, 0 and 1 are eligible again.
         assert_eq!(

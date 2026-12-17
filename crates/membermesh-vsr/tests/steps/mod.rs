@@ -1,11 +1,3 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    clippy::needless_pass_by_value
-)]
-
 mod redb_kv;
 mod snapshot_failure;
 mod storage_recovery;
@@ -24,7 +16,7 @@ use membermesh_vsr::{
 };
 
 #[derive(Default, World)]
-pub struct VsrWorld {
+pub(crate) struct VsrWorld {
     pub cluster: Option<VsrSimCluster<LeaderOnlyStateMachine>>,
     pub replica_names: Vec<String>,
     pub prev_primary: Option<String>,
@@ -75,7 +67,7 @@ fn split_csv(csv: &str) -> Vec<String> {
 fn submit_csv(world: &mut VsrWorld, client_id: u64, target: &str, csv: &str) {
     let cluster = world.cluster.as_mut().expect("cluster");
     for item in split_csv(csv) {
-        world.next_client_req += 1;
+        world.next_client_req = world.next_client_req.saturating_add(1);
         let req = RequestId(world.next_client_req);
         cluster.propose(target, ClientId(client_id), req, item.into_bytes());
     }
@@ -138,7 +130,7 @@ fn assert_all_committed_in_order(world: &mut VsrWorld, count: usize, expected_op
             .map(
                 |op| match &engine.log_entry(OpNumber(op)).expect("entry").operation {
                     LogOperation::Command { payload, .. } => payload.clone(),
-                    other @ (LogOperation::NoOp | LogOperation::Reconfiguration { .. }) => {
+                    other @ (LogOperation::NoOp | LogOperation::Reconfiguration { .. } | _) => {
                         panic!("expected command at op {op}, got {other:?}")
                     }
                 },
@@ -212,7 +204,7 @@ fn assert_prefix_and_new_commits(world: &mut VsrWorld, prefix_csv: String, suffi
         .collect();
     let suffix_len = split_csv(&suffix_csv).len();
     expected.extend(split_csv(&suffix_csv).into_iter().map(String::into_bytes));
-    let prefix_len = expected.len() - suffix_len;
+    let prefix_len = expected.len().saturating_sub(suffix_len);
 
     for name in &world.replica_names {
         if name == crashed {
@@ -224,10 +216,10 @@ fn assert_prefix_and_new_commits(world: &mut VsrWorld, prefix_csv: String, suffi
             OpNumber(u64::try_from(expected.len()).unwrap())
         );
         for (idx, exp_bytes) in expected.iter().enumerate() {
-            let op = OpNumber(u64::try_from(idx + 1).unwrap());
+            let op = OpNumber(u64::try_from(idx.saturating_add(1)).unwrap());
             let got = match &engine.log_entry(op).expect("entry").operation {
                 LogOperation::Command { payload, .. } => payload,
-                other @ (LogOperation::NoOp | LogOperation::Reconfiguration { .. }) => {
+                other @ (LogOperation::NoOp | LogOperation::Reconfiguration { .. } | _) => {
                     panic!("unexpected log entry: {other:?}")
                 }
             };
@@ -238,7 +230,7 @@ fn assert_prefix_and_new_commits(world: &mut VsrWorld, prefix_csv: String, suffi
             .map(|i| committed[&OpNumber(u64::try_from(i).unwrap())].0)
             .max()
             .expect("prefix token");
-        for i in (prefix_len + 1)..=expected.len() {
+        for i in prefix_len.saturating_add(1)..=expected.len() {
             let tok = committed[&OpNumber(u64::try_from(i).unwrap())].0;
             assert!(tok.view >= ViewNumber(1));
             assert!(tok > max_prefix_tok);
@@ -248,7 +240,7 @@ fn assert_prefix_and_new_commits(world: &mut VsrWorld, prefix_csv: String, suffi
 
 #[when(regex = r"^the VSR primary is isolated from the remaining (\d+) replicas$")]
 fn isolate_primary(world: &mut VsrWorld, remaining: usize) {
-    assert_eq!(remaining, world.replica_names.len() - 1);
+    assert_eq!(remaining, world.replica_names.len().saturating_sub(1));
     let cluster = world.cluster.as_mut().expect("cluster");
     let primary = cluster.primary_name().expect("active primary");
     world.prev_primary = Some(primary.clone());
@@ -271,9 +263,9 @@ fn submit_to_isolated_primary(world: &mut VsrWorld, cmd: String) {
 fn read_from_isolated_primary(world: &mut VsrWorld) {
     let target = world.prev_primary.clone().expect("isolated primary");
     let cluster = world.cluster.as_mut().expect("cluster");
-    world.next_read_id += 1;
+    world.next_read_id = world.next_read_id.saturating_add(1);
     let lin_id = world.next_read_id;
-    world.next_read_id += 1;
+    world.next_read_id = world.next_read_id.saturating_add(1);
     let lease_id = world.next_read_id;
     world.linear_read_id = Some(lin_id);
     world.leased_read_id = Some(lease_id);
@@ -355,7 +347,7 @@ fn assert_both_cmds_applied(world: &mut VsrWorld, count: usize, first: String, s
             .filter(|e| e.op <= eng.commit_op())
             .filter_map(|e| match e.operation {
                 LogOperation::Command { payload, .. } => Some(payload),
-                LogOperation::NoOp | LogOperation::Reconfiguration { .. } => None,
+                LogOperation::NoOp | LogOperation::Reconfiguration { .. } | _ => None,
             })
             .collect();
         assert_eq!(

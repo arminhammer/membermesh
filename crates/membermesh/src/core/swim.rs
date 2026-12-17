@@ -169,13 +169,13 @@ impl LhaState {
 
     /// Returns the interval multiplier `score + 1` (`1..=9`).
     #[must_use]
-    pub const fn multiplier(self) -> u64 {
-        (self.score as u64).saturating_add(1)
+    pub fn multiplier(self) -> u64 {
+        u64::from(self.score).saturating_add(1)
     }
 
     /// Scales a base interval by `(score + 1)`.
     #[must_use]
-    pub const fn scale_ms(self, base_ms: u64) -> u64 {
+    pub fn scale_ms(self, base_ms: u64) -> u64 {
         base_ms.saturating_mul(self.multiplier())
     }
 }
@@ -218,8 +218,17 @@ pub fn compute_suspicion_timeout_ms(
     let base_timeout = if span == 0 || confirmations == 0 || config.suspicion_confirmations == 0 {
         max_ms
     } else {
-        let num = log2_fp1024((confirmations as u64).saturating_add(1));
-        let den = log2_fp1024((config.suspicion_confirmations as u64).saturating_add(1)).max(1);
+        let num = log2_fp1024(
+            u64::try_from(confirmations)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        );
+        let den = log2_fp1024(
+            u64::try_from(config.suspicion_confirmations)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        )
+        .max(1);
         let ratio_fp = num.min(den);
         let reduction = span.saturating_mul(ratio_fp).checked_div(den).unwrap_or(0);
         max_ms.saturating_sub(reduction).max(min_ms)
@@ -236,6 +245,7 @@ pub fn compute_suspicion_timeout_ms(
 
 /// Active Lifeguard suspicion timer state for a suspected peer.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ActiveSuspicion {
     /// Target peer being suspected.
     pub peer_id: PeerId,
@@ -445,12 +455,6 @@ impl TransmitLimitedQueue {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 mod tests {
     use super::*;
 

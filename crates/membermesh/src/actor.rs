@@ -136,8 +136,8 @@ impl MeshActorHandle {
         self.cmd_tx
             .send(ActorCommand::Members(tx))
             .await
-            .map_err(|_| ClosedError::new())?;
-        rx.await.map_err(|_| ClosedError::new())
+            .map_err(ClosedError::caused_by)?;
+        rx.await.map_err(ClosedError::caused_by)
     }
 
     pub(crate) async fn leader(&self) -> Result<Option<MemberView>, ClosedError> {
@@ -145,8 +145,8 @@ impl MeshActorHandle {
         self.cmd_tx
             .send(ActorCommand::Leader(tx))
             .await
-            .map_err(|_| ClosedError::new())?;
-        rx.await.map_err(|_| ClosedError::new())
+            .map_err(ClosedError::caused_by)?;
+        rx.await.map_err(ClosedError::caused_by)
     }
 
     pub(crate) async fn leader_with_quorum(
@@ -160,8 +160,8 @@ impl MeshActorHandle {
                 reply: tx,
             })
             .await
-            .map_err(|_| ClosedError::new())?;
-        rx.await.map_err(|_| ClosedError::new())
+            .map_err(ClosedError::caused_by)?;
+        rx.await.map_err(ClosedError::caused_by)
     }
 
     pub(crate) async fn peer_age(&self, peer_id: PeerId) -> Result<Option<PeerAge>, ClosedError> {
@@ -169,8 +169,8 @@ impl MeshActorHandle {
         self.cmd_tx
             .send(ActorCommand::PeerAge { peer_id, reply: tx })
             .await
-            .map_err(|_| ClosedError::new())?;
-        rx.await.map_err(|_| ClosedError::new())
+            .map_err(ClosedError::caused_by)?;
+        rx.await.map_err(ClosedError::caused_by)
     }
 
     pub(crate) async fn update_metadata(
@@ -184,8 +184,8 @@ impl MeshActorHandle {
                 reply: tx,
             })
             .await
-            .map_err(|_| UpdateError::closed())?;
-        rx.await.map_err(|_| UpdateError::closed())?
+            .map_err(UpdateError::closed_by)?;
+        rx.await.map_err(UpdateError::closed_by)?
     }
 
     pub(crate) async fn join_peers(&self, peers: Vec<EndpointAddr>) -> Result<(), UpdateError> {
@@ -193,8 +193,8 @@ impl MeshActorHandle {
         self.cmd_tx
             .send(ActorCommand::JoinAdditional { peers, reply: tx })
             .await
-            .map_err(|_| UpdateError::closed())?;
-        rx.await.map_err(|_| UpdateError::closed())?
+            .map_err(UpdateError::closed_by)?;
+        rx.await.map_err(UpdateError::closed_by)?
     }
 
     pub(crate) async fn leave(&self) -> Result<(), UpdateError> {
@@ -202,8 +202,8 @@ impl MeshActorHandle {
         self.cmd_tx
             .send(ActorCommand::Leave(tx))
             .await
-            .map_err(|_| UpdateError::closed())?;
-        rx.await.map_err(|_| UpdateError::closed())?
+            .map_err(UpdateError::closed_by)?;
+        rx.await.map_err(UpdateError::closed_by)?
     }
 }
 
@@ -232,7 +232,9 @@ pub(crate) fn build_control_wiring(
         tx: internal_tx.clone(),
         client: client.clone(),
     });
-    let _ = slot.set(handler);
+    if slot.set(handler).is_err() {
+        debug!("control handler was already installed");
+    }
     (control_protocol, client, internal_tx, internal_rx)
 }
 
@@ -410,7 +412,11 @@ async fn run_actor_loop(
         let sleep_fut = async {
             match next_wakeup {
                 Some(target) => {
-                    let deadline = ctx.start_instant + Duration::from_millis(target.0);
+                    let start = ctx.start_instant;
+                    // A wakeup too far ahead to represent is as good as now: it is re-planned.
+                    let deadline = start
+                        .checked_add(Duration::from_millis(target.0))
+                        .unwrap_or(start);
                     tokio::time::sleep_until(deadline).await;
                 }
                 None => std::future::pending::<()>().await,
@@ -533,7 +539,7 @@ async fn handle_internal_msg(
             register_all_hints(&ctx.engine, &ctx.lookup);
             if let Some(rtx) = reply_tx {
                 let reply = ControlMessage::PushPullSync(Box::new(ctx.engine.table().snapshot()));
-                let _ = rtx.send(Some(reply));
+                answer(rtx, Some(reply));
             }
             acts
         }
@@ -573,16 +579,16 @@ async fn handle_actor_cmd(
     let now = sim_now(ctx.start_instant);
     match cmd {
         ActorCommand::Members(reply) => {
-            let _ = reply.send(ctx.engine.members_ordered());
+            answer(reply, ctx.engine.members_ordered());
         }
         ActorCommand::Leader(reply) => {
-            let _ = reply.send(ctx.engine.leader());
+            answer(reply, ctx.engine.leader());
         }
         ActorCommand::LeaderWithQuorum { min_alive, reply } => {
-            let _ = reply.send(ctx.engine.leader_with_quorum(min_alive));
+            answer(reply, ctx.engine.leader_with_quorum(min_alive));
         }
         ActorCommand::PeerAge { peer_id, reply } => {
-            let _ = reply.send(ctx.engine.peer_age(peer_id, now));
+            answer(reply, ctx.engine.peer_age(peer_id, now));
         }
         ActorCommand::UpdateMetadata { metadata, reply } => {
             let span = debug_span!(
@@ -606,7 +612,7 @@ async fn handle_actor_cmd(
                 )
                 .await;
                 record_cluster_metrics(ctx);
-                let _ = reply.send(Ok(()));
+                answer(reply, Ok(()));
             }
             .instrument(span)
             .await;
@@ -628,7 +634,7 @@ async fn handle_actor_cmd(
                     Arc::clone(&ctx.rpc_sem),
                 );
             }
-            let _ = reply.send(res);
+            answer(reply, res);
         }
         ActorCommand::Leave(reply) => {
             let span = info_span!("membermesh.actor.leave", local = %ctx.local_peer.fmt_short());
@@ -660,13 +666,16 @@ async fn handle_actor_cmd(
                     let c = ctx.client.clone();
                     let s = snap.clone();
                     tokio::spawn(async move {
-                        let _ = c
+                        if let Err(err) = c
                             .send_one_way(p, &ControlMessage::PushPullSync(Box::new(s)))
-                            .await;
+                            .await
+                        {
+                            debug!("farewell sync to a peer failed: {err}");
+                        }
                     });
                 }
                 tokio::time::sleep(Duration::from_millis(120)).await;
-                let _ = reply.send(Ok(()));
+                answer(reply, Ok(()));
             }
             .instrument(span)
             .await;
@@ -754,16 +763,15 @@ async fn dispatch_actions(
                     match &msg {
                         ControlMessage::Ping { .. } | ControlMessage::PingReq { .. } => {
                             if let Ok(reply) = client.request(to, &msg).await {
-                                let _ = internal_tx.send(InternalMsg::ControlAsyncInput {
-                                    from: to,
-                                    msg: reply,
-                                });
+                                deliver_reply(&internal_tx, to, reply);
                             }
                         }
                         ControlMessage::Ack { .. }
                         | ControlMessage::Nack { .. }
                         | ControlMessage::PushPullSync(_) => {
-                            let _ = client.send_one_way(to, &msg).await;
+                            if let Err(err) = client.send_one_way(to, &msg).await {
+                                debug!("one-way control send failed: {err}");
+                            }
                         }
                     }
                 });
@@ -779,7 +787,9 @@ async fn dispatch_actions(
             }
             EngineAction::EmitEvent(ev) => {
                 metrics.record_event(&ev);
-                let _ = events_tx.send(ev);
+                if events_tx.send(ev).is_err() {
+                    debug!("no subscriber for membership events");
+                }
             }
             EngineAction::ScheduleWakeup(at) => {
                 *next_wakeup = Some(at);
@@ -802,12 +812,26 @@ fn spawn_sync_rpc(
         let _permit = permit;
         let msg = ControlMessage::PushPullSync(Box::new(local_snapshot));
         if let Ok(reply) = client.request(to, &msg).await {
-            let _ = internal_tx.send(InternalMsg::ControlAsyncInput {
-                from: to,
-                msg: reply,
-            });
+            deliver_reply(&internal_tx, to, reply);
         }
     });
+}
+
+/// Sends a query result back to the caller, who may have stopped waiting for it.
+fn answer<T>(reply: tokio::sync::oneshot::Sender<T>, value: T) {
+    if reply.send(value).is_err() {
+        debug!("caller stopped waiting for a reply");
+    }
+}
+
+/// Feeds a peer's reply back into the actor, which may be shutting down.
+fn deliver_reply(tx: &mpsc::UnboundedSender<InternalMsg>, from: PeerId, msg: ControlMessage) {
+    if tx
+        .send(InternalMsg::ControlAsyncInput { from, msg })
+        .is_err()
+    {
+        debug!("actor stopped before a control reply arrived");
+    }
 }
 
 fn sim_now(start: tokio::time::Instant) -> SimInstant {

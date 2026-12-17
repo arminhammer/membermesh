@@ -61,7 +61,7 @@ macro_rules! error_struct {
             fn source(&self) -> Option<&(dyn Error + 'static)> {
                 self.cause
                     .as_deref()
-                    .map(|cause| cause as &(dyn Error + 'static))
+                    .map(|cause| -> &(dyn Error + 'static) { cause })
             }
         }
     };
@@ -104,12 +104,14 @@ impl Error for InvalidEndpointIdError {
 /// The mesh actor has shut down, so it could not be queried.
 #[derive(Clone, Debug)]
 pub struct ClosedError {
+    cause: Cause,
     backtrace: Arc<Backtrace>,
 }
 
 impl ClosedError {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn caused_by(cause: impl fmt::Display) -> Self {
         Self {
+            cause: external(cause),
             backtrace: Arc::new(Backtrace::capture()),
         }
     }
@@ -127,7 +129,11 @@ impl fmt::Display for ClosedError {
     }
 }
 
-impl Error for ClosedError {}
+impl Error for ClosedError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&*self.cause)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum StartKind {
@@ -214,8 +220,8 @@ error_struct!(
 );
 
 impl UpdateError {
-    pub(crate) fn closed() -> Self {
-        Self::with_cause(UpdateKind::Closed, None)
+    pub(crate) fn closed_by(cause: impl fmt::Display) -> Self {
+        Self::with_cause(UpdateKind::Closed, Some(external(cause)))
     }
 
     pub(crate) fn gossip(cause: impl fmt::Display) -> Self {
@@ -280,8 +286,8 @@ impl RpcError {
         Self::with_cause(RpcKind::Closed, None)
     }
 
-    pub(crate) fn timeout() -> Self {
-        Self::with_cause(RpcKind::Timeout, None)
+    pub(crate) fn timeout(cause: impl fmt::Display) -> Self {
+        Self::with_cause(RpcKind::Timeout, Some(external(cause)))
     }
 
     pub(crate) fn transport(cause: impl fmt::Display) -> Self {

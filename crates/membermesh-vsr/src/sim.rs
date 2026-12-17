@@ -58,6 +58,10 @@ impl Ord for TimedEvent {
 
 /// Fault-injection parameters for [`VsrSimCluster`].
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a configuration record callers build field by field"
+)]
 pub struct VsrFaultProfile {
     /// Probability (percent, `0..=100`) of dropping any in-flight replica message.
     pub drop_pct: u8,
@@ -112,6 +116,12 @@ pub struct VsrSimCluster<S: StateMachine> {
     queue: BinaryHeap<Reverse<TimedEvent>>,
     committed_history: BTreeMap<OpNumber, LogOperation>,
     highest_fencing_per_op: BTreeMap<OpNumber, FencingToken>,
+}
+
+impl<S: StateMachine> std::fmt::Debug for VsrSimCluster<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VsrSimCluster").finish_non_exhaustive()
+    }
 }
 
 impl<S: StateMachine> VsrSimCluster<S> {
@@ -191,7 +201,7 @@ impl<S: StateMachine> VsrSimCluster<S> {
     }
 
     /// Configures simulated packet loss and latency bounds.
-    pub fn set_fault_profile(&mut self, profile: VsrFaultProfile) {
+    pub const fn set_fault_profile(&mut self, profile: VsrFaultProfile) {
         self.faults = profile;
     }
 
@@ -720,8 +730,10 @@ impl<S: StateMachine> VsrSimCluster<S> {
                     self.schedule_wakeup(replica_name, at);
                 }
                 VsrAction::Compact(snap) => {
-                    if let Some(rep) = self.replicas.get_mut(replica_name) {
-                        let _ = rep.storage.save_snapshot(&snap);
+                    if let Some(rep) = self.replicas.get_mut(replica_name)
+                        && let Err(err) = rep.storage.save_snapshot(&snap)
+                    {
+                        tracing::warn!("simulated snapshot save failed: {err}");
                     }
                 }
                 VsrAction::Recovered { .. } => {

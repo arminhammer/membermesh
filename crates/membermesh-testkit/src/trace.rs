@@ -3,6 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use membermesh::core::{MemberView, PeerId, SessionId};
 
 /// Single sampled observation of a live cluster node's membership state.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a record test harnesses build field by field"
+)]
 #[derive(Clone, Debug)]
 pub struct NodeObservation {
     /// Active ordered roster observed by this node.
@@ -14,6 +18,10 @@ pub struct NodeObservation {
 }
 
 /// Timestamped cluster-wide snapshot recorded during live `iroh` cluster runs.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a record test harnesses build field by field"
+)]
 #[derive(Clone, Debug)]
 pub struct ClusterTraceSample {
     /// Whether the cluster is currently partitioned or has settled post-partition.
@@ -68,7 +76,7 @@ impl TraceRecorder {
             // 1. Total order agreement whenever two nodes observe the same active PeerId set.
             let entries: Vec<(&String, &NodeObservation)> = sample.nodes.iter().collect();
             for i in 0..entries.len() {
-                for j in (i + 1)..entries.len() {
+                for j in i.saturating_add(1)..entries.len() {
                     let (n1, o1) = entries.get(i).ok_or("index error")?;
                     let (n2, o2) = entries.get(j).ok_or("index error")?;
                     let ord1: Vec<PeerId> = o1.roster.iter().map(|m| m.peer_id).collect();

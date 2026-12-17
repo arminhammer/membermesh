@@ -1,11 +1,3 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    clippy::needless_pass_by_value
-)]
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -37,7 +29,7 @@ use super::VsrWorld;
 static LIVE_WAL_SEQ: AtomicU64 = AtomicU64::new(1);
 const LIVE_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub struct LiveWalTempDir {
+pub(crate) struct LiveWalTempDir {
     path: PathBuf,
 }
 
@@ -46,7 +38,8 @@ impl LiveWalTempDir {
         let seq = LIVE_WAL_SEQ.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("vsr-live-{name}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
+        // Absent before the first run, so failing to remove it is fine.
+        drop(fs::remove_dir_all(&path));
         fs::create_dir_all(&path).expect("create live wal dir");
         Self { path }
     }
@@ -54,11 +47,12 @@ impl LiveWalTempDir {
 
 impl Drop for LiveWalTempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        // Absent before the first run, so failing to remove it is fine.
+        drop(fs::remove_dir_all(&self.path));
     }
 }
 
-fn autopilot_topic() -> TopicId {
+const fn autopilot_topic() -> TopicId {
     TopicId::from_bytes([0xD4; 32])
 }
 
@@ -197,7 +191,9 @@ async fn execute_live_reads(world: &mut VsrWorld, primary_name: String) {
     assert!(lin_tok.commit_op >= OpNumber(2));
     world.live_tokens.push(lin_tok);
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(3))
+        .expect("deadline");
     loop {
         match r0.leased_read().await {
             Ok(lease_tok) => {
@@ -223,7 +219,7 @@ async fn assert_live_convergence_and_tokens(
 ) {
     assert_eq!(world.live_order.len(), count);
     let target = OpNumber(expected_commit);
-    let deadline = Instant::now() + LIVE_TIMEOUT;
+    let deadline = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
 
     loop {
         let mut all_ready = true;
@@ -278,7 +274,7 @@ async fn propose_single_on_primary(
         .expect("propose before crash");
     world.live_tokens.push(res.token);
 
-    let deadline = Instant::now() + LIVE_TIMEOUT;
+    let deadline = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
     loop {
         let mut persisted_backups = 0usize;
         for name in &world.live_order {
@@ -290,7 +286,7 @@ async fn propose_single_on_primary(
                 .await
                 .is_ok_and(|s| s.commit_op >= res.op)
             {
-                persisted_backups += 1;
+                persisted_backups = persisted_backups.saturating_add(1);
             }
         }
         if persisted_backups >= 1 {
@@ -327,7 +323,7 @@ async fn assert_survivor_failover_and_commit(
         .filter(|n| !world.live_crashed.contains(n))
         .cloned()
         .collect();
-    let deadline = Instant::now() + LIVE_TIMEOUT;
+    let deadline = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
 
     loop {
         let st = world.vsr_runtimes[&expected_primary]
@@ -352,7 +348,7 @@ async fn assert_survivor_failover_and_commit(
     assert_eq!(post.token.view, ViewNumber(expected_view));
     assert!(post.token > world.live_tokens[0]);
 
-    let commit_deadline = Instant::now() + LIVE_TIMEOUT;
+    let commit_deadline = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
     loop {
         let mut ok = true;
         for name in &survivors {
@@ -470,7 +466,7 @@ async fn given_swim_vsr_autopilot_cluster(world: &mut VsrWorld, count: usize, cs
         runtimes.insert(name, runtime);
     }
 
-    let deadline = Instant::now() + LIVE_TIMEOUT;
+    let deadline = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
     loop {
         let mut converged = true;
         for name in &names {
@@ -577,7 +573,7 @@ async fn assert_autopilot_promoted_and_leader_discovered(
     );
     let expected_primary =
         peer_id_from_endpoint(world.live_cluster.as_ref().unwrap().id("r0").unwrap());
-    let deadline = Instant::now() + LIVE_TIMEOUT;
+    let deadline = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
 
     loop {
         let mut ok = true;
@@ -764,7 +760,7 @@ impl StateMachine for BlobKvStateMachine {
     fn apply(&mut self, _token: FencingToken, command: &[u8]) -> Self::Output {
         if let Some(pos) = command.iter().position(|&b| b == b'=') {
             let key = String::from_utf8_lossy(&command[..pos]).into_owned();
-            let val = command[pos + 1..].to_vec();
+            let val = command[pos.saturating_add(1)..].to_vec();
             let len = val.len();
             self.entries.insert(key, val);
             len
@@ -893,7 +889,7 @@ async fn run_isolated_blob_streaming_vsr_cluster(world: &mut VsrWorld) {
                 // Commit 4 entries * 150 KiB = 600 KiB (> 2x DEFAULT_MAX_VSR_FRAME_BYTES).
                 for seq in 1..=4_u64 {
                     let mut cmd = format!("blob-{seq:02}=").into_bytes();
-                    let fill = u8::try_from(seq * 17).unwrap();
+                    let fill = u8::try_from(seq.saturating_mul(17)).unwrap();
                     cmd.extend(std::iter::repeat_n(fill, 150 * 1024));
                     let res = runtimes["r0"]
                         .propose(ClientId(1), RequestId(seq), cmd)
@@ -902,7 +898,7 @@ async fn run_isolated_blob_streaming_vsr_cluster(world: &mut VsrWorld) {
                     assert_eq!(res.op, OpNumber(seq));
                 }
 
-                let r1_wait = Instant::now() + LIVE_TIMEOUT;
+                let r1_wait = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
                 loop {
                     let st1 = runtimes["r1"].status().await.expect("r1 status");
                     if st1.commit_op >= OpNumber(4) && st1.applied_op >= OpNumber(4) {
@@ -931,7 +927,7 @@ async fn run_isolated_blob_streaming_vsr_cluster(world: &mut VsrWorld) {
 
                 // Heal r2 and submit tail op cleanly even if isolated r2 bumped the cluster view.
                 matrix.heal_all();
-                let propose_deadline = Instant::now() + LIVE_TIMEOUT;
+                let propose_deadline = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
                 let tail_op = loop {
                     match runtimes["r0"]
                         .propose_or_forward(ClientId(1), RequestId(5), b"tail=ok".to_vec())
@@ -946,7 +942,7 @@ async fn run_isolated_blob_streaming_vsr_cluster(world: &mut VsrWorld) {
                 };
                 assert!(tail_op >= OpNumber(5));
 
-                let deadline = Instant::now() + LIVE_TIMEOUT;
+                let deadline = Instant::now().checked_add(LIVE_TIMEOUT).expect("deadline");
                 loop {
                     let st0 = runtimes["r0"].status().await.expect("r0 status");
                     let st1 = runtimes["r1"].status().await.expect("r1 status");

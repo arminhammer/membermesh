@@ -1,11 +1,3 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    clippy::needless_pass_by_value
-)]
-
 use std::{
     collections::BTreeMap,
     fs,
@@ -29,7 +21,7 @@ use super::VsrWorld;
 static REDB_BDD_SEQ: AtomicU64 = AtomicU64::new(1);
 const LIVE_KV_TIMEOUT: Duration = Duration::from_secs(25);
 
-pub struct KvNodeTempDir {
+pub(crate) struct KvNodeTempDir {
     path: PathBuf,
 }
 
@@ -38,7 +30,8 @@ impl KvNodeTempDir {
         let seq = REDB_BDD_SEQ.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("vsr-redb-bdd-{name}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
+        // Absent before the first run, so failing to remove it is fine.
+        drop(fs::remove_dir_all(&path));
         fs::create_dir_all(&path).expect("create redb bdd dir");
         Self { path }
     }
@@ -46,7 +39,8 @@ impl KvNodeTempDir {
 
 impl Drop for KvNodeTempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        // Absent before the first run, so failing to remove it is fine.
+        drop(fs::remove_dir_all(&self.path));
     }
 }
 
@@ -109,7 +103,7 @@ async fn spawn_live_redb_cluster(
             .spawn();
         cluster.insert_node(&name, sk, ep, Some(router));
         let runtime = prepared.start();
-        let client_id = ClientId(u64::try_from(idx + 1).unwrap());
+        let client_id = ClientId(u64::try_from(idx.saturating_add(1)).unwrap());
         let store = VsrKvStore::new(runtime.clone(), reader, client_id);
         runtimes.insert(name.clone(), runtime);
         stores.insert(name.clone(), store);
@@ -241,7 +235,9 @@ async fn execute_live_kv_ops(world: &mut VsrWorld, csv: String) {
     assert_eq!(alice_rev1.expect("alice rev 1").value, b"v1");
 
     // Retry briefly for lease establishment after initial heartbeats.
-    let lease_deadline = Instant::now() + Duration::from_secs(3);
+    let lease_deadline = Instant::now()
+        .checked_add(Duration::from_secs(3))
+        .expect("deadline");
     loop {
         match r0.get_leased(b"user/bob").await {
             Ok((_, Some(entry))) => {
@@ -285,7 +281,9 @@ async fn execute_live_kv_ops(world: &mut VsrWorld, csv: String) {
     "all 3 live RedbKv nodes converge with identical snapshots, MVCC history, and durable disk reopen"
 )]
 async fn assert_live_kv_converged_and_reopen(world: &mut VsrWorld) {
-    let deadline = Instant::now() + LIVE_KV_TIMEOUT;
+    let deadline = Instant::now()
+        .checked_add(LIVE_KV_TIMEOUT)
+        .expect("deadline");
     loop {
         let mut ready = true;
         for name in &world.live_order {
@@ -358,7 +356,7 @@ async fn live_kv_partition_600k_stream(world: &mut VsrWorld) {
 
     let s0 = &world.kv_stores["r0"];
     for seq in 1..=4_u64 {
-        let fill = u8::try_from(seq * 23).unwrap();
+        let fill = u8::try_from(seq.saturating_mul(23)).unwrap();
         let (_, resp) = s0
             .put(
                 format!("blob/{seq:02}").into_bytes(),
@@ -369,7 +367,9 @@ async fn live_kv_partition_600k_stream(world: &mut VsrWorld) {
         assert!(matches!(resp, KvResponse::Put { revision, .. } if revision == seq));
     }
 
-    let r1_wait = Instant::now() + LIVE_KV_TIMEOUT;
+    let r1_wait = Instant::now()
+        .checked_add(LIVE_KV_TIMEOUT)
+        .expect("deadline");
     loop {
         let st1 = world.kv_runtimes["r1"].status().await.expect("r1 status");
         if st1.commit_op >= OpNumber(4) && st1.applied_op >= OpNumber(4) {
@@ -405,7 +405,9 @@ async fn live_kv_partition_600k_stream(world: &mut VsrWorld) {
 
     // Heal r2 and commit CAS tail write cleanly even if r2 bumped the cluster view while partitioned.
     matrix.heal_all();
-    let cas_deadline = Instant::now() + LIVE_KV_TIMEOUT;
+    let cas_deadline = Instant::now()
+        .checked_add(LIVE_KV_TIMEOUT)
+        .expect("deadline");
     loop {
         match s0
             .compare_and_swap_or_forward(
@@ -429,7 +431,9 @@ async fn live_kv_partition_600k_stream(world: &mut VsrWorld) {
     "live RedbKv node \"r2\" restores the streamed redb snapshot atomically and matches primary MVCC state on disk"
 )]
 async fn assert_live_kv_streamed_restore_on_disk(world: &mut VsrWorld) {
-    let deadline = Instant::now() + LIVE_KV_TIMEOUT;
+    let deadline = Instant::now()
+        .checked_add(LIVE_KV_TIMEOUT)
+        .expect("deadline");
     let expected_snap = loop {
         let st0 = world.kv_runtimes["r0"].status().await.expect("r0 status");
         let st1 = world.kv_runtimes["r1"].status().await.expect("r1 status");

@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "../../README.md"
+keywords = ["p2p", "membership", "cli"]
+categories = ["command-line-utilities"]
 description = "Demo CLI for running membermesh SWIM and VSR replicated KV clusters over iroh"
 include = ["/src/**/*", "/Cargo.toml"]
 

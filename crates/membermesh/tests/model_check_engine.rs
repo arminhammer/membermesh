@@ -1,10 +1,9 @@
 //! Stateright exhaustive model checker for the Sans-I/O SWIM + Lifeguard `Engine`.
 
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "test harness helpers: a failed expectation should fail the test"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,8 +20,8 @@ use stateright::{Checker as _, Model, Property};
 struct FastSigner(PeerId);
 
 impl FastSigner {
-    fn from_index(idx: u8) -> Self {
-        Self(PeerId::from_bytes([idx + 10; 32]))
+    const fn from_index(idx: u8) -> Self {
+        Self(PeerId::from_bytes([idx.saturating_add(10); 32]))
     }
 }
 
@@ -103,7 +102,7 @@ struct EngineSwimModel {
 }
 
 impl EngineSwimModel {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             signers: [
                 FastSigner::from_index(0),
@@ -125,9 +124,9 @@ impl EngineSwimModel {
     ) -> (Engine<FastSigner, FastVerifier>, u64) {
         let mut init_engines: Vec<Engine<FastSigner, FastVerifier>> = Vec::with_capacity(3);
         let mut prev_snap: Option<SyncSnapshot> = None;
-        for i in 0..3 {
+        for i in 0_usize..3 {
             let init = LocalNodeInit {
-                session_id: SessionId((i as u64) + 1),
+                session_id: SessionId(u64::try_from(i).expect("index").saturating_add(1)),
                 joined_at_unix_ms: 1_700_000_000_000,
                 metadata: MemberMetadata::default(),
                 addr_hint: None,
@@ -329,7 +328,12 @@ impl Model for EngineSwimModel {
             }
             EngineModelAction::AdvanceTick { node, delta_ms } => {
                 let (_, last_t) = self.replay_node(node, &last_state.node_traces[node]);
-                self.apply_and_collect(&mut next, node, last_t + delta_ms, &TraceInput::Tick);
+                self.apply_and_collect(
+                    &mut next,
+                    node,
+                    last_t.saturating_add(delta_ms),
+                    &TraceInput::Tick,
+                );
             }
             EngineModelAction::Deliver { to, msg } => {
                 next.in_flight.remove(&(to, msg.clone()));
@@ -352,7 +356,7 @@ impl Model for EngineSwimModel {
                         self.apply_and_collect(
                             &mut next,
                             to,
-                            last_t + 10,
+                            last_t.saturating_add(10),
                             &TraceInput::Gossip(bytes),
                         );
                     }
@@ -360,7 +364,7 @@ impl Model for EngineSwimModel {
                         self.apply_and_collect(
                             &mut next,
                             to,
-                            last_t + 10,
+                            last_t.saturating_add(10),
                             &TraceInput::Control { from, bytes },
                         );
                     }
@@ -368,7 +372,7 @@ impl Model for EngineSwimModel {
                         self.apply_and_collect(
                             &mut next,
                             to,
-                            last_t + 10,
+                            last_t.saturating_add(10),
                             &TraceInput::Control { from, bytes },
                         );
                         let (eng, _) = self.replay_node(to, &next.node_traces[to]);
@@ -400,8 +404,8 @@ impl Model for EngineSwimModel {
                 let engines: Vec<_> = (0..3)
                     .map(|i| model.replay_node(i, &state.node_traces[i]).0)
                     .collect();
-                for i in 0..3 {
-                    for j in (i + 1)..3 {
+                for i in 0_usize..3 {
+                    for j in i.saturating_add(1)..3 {
                         let oi: Vec<PeerId> = engines[i]
                             .members_ordered()
                             .into_iter()

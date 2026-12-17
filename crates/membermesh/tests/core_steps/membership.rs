@@ -36,8 +36,9 @@ fn setup_sequential_cluster(world: &mut CoreWorld, names: &[&str]) {
     for (idx, &name) in names.iter().enumerate() {
         let signer = world.peers.signer(name).clone();
         let init = LocalNodeInit {
-            session_id: SessionId(10 + idx as u64),
-            joined_at_unix_ms: 1_700_000_000_000 + (idx as u64) * 1_000,
+            session_id: SessionId(10_u64.saturating_add(u64::try_from(idx).expect("index"))),
+            joined_at_unix_ms: 1_700_000_000_000_u64
+                .saturating_add(u64::try_from(idx).expect("index").saturating_mul(1_000)),
             metadata: MemberMetadata::default(),
             addr_hint: None,
             admission_token: None,
@@ -430,7 +431,7 @@ fn independent_founders(world: &mut CoreWorld, a: String, b: String, seq: u64) {
         let table = MembershipTable::found(
             &signer,
             LocalNodeInit {
-                session_id: SessionId(1 + idx as u64),
+                session_id: SessionId(u64::try_from(idx).expect("index").saturating_add(1)),
                 joined_at_unix_ms: 1_700_000_000_000,
                 metadata: MemberMetadata::default(),
                 addr_hint: None,

@@ -287,7 +287,9 @@ pub(crate) async fn run_vsr(args: VsrArgs) -> Result<()> {
         eprintln!("leave warning: {err}");
     }
     mesh.shutdown().await;
-    let _ = router.shutdown().await;
+    if let Err(err) = router.shutdown().await {
+        eprintln!("router shutdown warning: {err}");
+    }
     endpoint.close().await;
     Ok(())
 }
@@ -313,9 +315,9 @@ pub(crate) fn load_secret_key(path: &Path) -> Result<Option<SecretKey>> {
         return Ok(None);
     }
     let bytes = fs::read(path).with_context(|| format!("read secret key {}", path.display()))?;
-    let fixed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+    let fixed: [u8; 32] = bytes.as_slice().try_into().map_err(|err| {
         anyhow::anyhow!(
-            "invalid secret key length in {}: expected 32 bytes, found {}",
+            "invalid secret key length in {}: expected 32 bytes, found {}: {err}",
             path.display(),
             bytes.len()
         )
@@ -349,7 +351,9 @@ fn spawn_stdin_reader() -> mpsc::UnboundedReceiver<String> {
 
 fn print_prompt() {
     print!("vsr> ");
-    let _ = std::io::stdout().flush();
+    if let Err(err) = std::io::stdout().flush() {
+        eprintln!("could not flush the prompt: {err}");
+    }
 }
 
 fn print_repl_help() {
@@ -467,14 +471,13 @@ pub(crate) fn parse_repl_command(line: &str) -> Result<Option<ReplCommand>> {
 
 fn split_first_token(input: &str) -> (&str, &str) {
     let trimmed = input.trim_start();
-    match trimmed.find(char::is_whitespace) {
-        Some(idx) => {
+    trimmed
+        .find(char::is_whitespace)
+        .map_or((trimmed, ""), |idx| {
             let token = trimmed.get(..idx).unwrap_or("");
             let rest = trimmed.get(idx..).unwrap_or("").trim_start();
             (token, rest)
-        }
-        None => (trimmed, ""),
-    }
+        })
 }
 
 async fn execute_repl_command(
@@ -579,7 +582,8 @@ async fn execute_repl_command(
                 KvResponse::Put { .. }
                 | KvResponse::Delete { .. }
                 | KvResponse::CompareAndSwap { .. }
-                | KvResponse::Batch { .. } => println!("unexpected response: {resp:?}"),
+                | KvResponse::Batch { .. }
+                | _ => println!("unexpected response: {resp:?}"),
             }
         }
         ReplCommand::Quit => {}

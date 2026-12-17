@@ -1,10 +1,14 @@
 //! Cucumber BDD test runner for `membermesh`.
 
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    clippy::indexing_slicing
+    reason = "test harness helpers: a failed expectation should fail the test"
+)]
+#![expect(
+    clippy::needless_pass_by_ref_mut,
+    reason = "cucumber passes the world to every step as `&mut`"
 )]
 
 mod steps;
@@ -70,16 +74,18 @@ async fn main() {
         .max_concurrent_scenarios(concurrency)
         .fail_on_skipped()
         .before(move |_feature, _rule, scenario, _world| {
-            let mut guard = active_before.lock().expect("active scenario map poisoned");
-            guard.insert(scenario.name.clone(), Instant::now());
+            active_before
+                .lock()
+                .expect("active scenario map poisoned")
+                .insert(scenario.name.clone(), Instant::now());
             Box::pin(async {})
         })
         .after(
             move |_feature, _rule, scenario, _ev: &ScenarioFinished, world| {
-                {
-                    let mut guard = active_after.lock().expect("active scenario map poisoned");
-                    guard.remove(&scenario.name);
-                }
+                active_after
+                    .lock()
+                    .expect("active scenario map poisoned")
+                    .remove(&scenario.name);
                 let (cluster, meshes, tasks) = match world {
                     Some(w) => (
                         w.cluster.take(),

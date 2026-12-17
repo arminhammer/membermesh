@@ -30,6 +30,10 @@ pub trait AdmissionPolicy: Send + Sync + fmt::Debug {
 
 /// Default permissive [`AdmissionPolicy`] allowing any valid Ed25519 peer into the cluster.
 #[derive(Clone, Copy, Default, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a stateless marker that callers construct by name"
+)]
 pub struct OpenAdmission;
 
 impl AdmissionPolicy for OpenAdmission {
@@ -167,7 +171,7 @@ impl CorePolicyAdapter {
 
 impl ClaimPolicy for CorePolicyAdapter {
     fn authorize(&self, claim: &MemberClaim) -> Result<(), ClaimError> {
-        if let Ok(()) = self.policy.verify_claim(self.topic_id, claim) {
+        if self.policy.verify_claim(self.topic_id, claim).is_ok() {
             self.metrics.record_admission(true);
             tracing::debug!(
                 peer = %claim.subject.fmt_short(),

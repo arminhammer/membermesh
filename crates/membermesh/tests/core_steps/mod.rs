@@ -15,7 +15,7 @@ use membermesh_testkit::{
 };
 
 #[derive(Default, World)]
-pub struct CoreWorld {
+pub(crate) struct CoreWorld {
     pub version: Option<&'static str>,
     pub peers: PeerDirectory,
     pub claims: BTreeMap<String, MemberClaim>,
@@ -43,10 +43,10 @@ impl std::fmt::Debug for CoreWorld {
 }
 
 #[given("the membermesh::core module is loaded")]
-fn core_loaded(_world: &mut CoreWorld) {}
+const fn core_loaded(_world: &mut CoreWorld) {}
 
 #[when("I query the crate version")]
-fn query_version(world: &mut CoreWorld) {
+const fn query_version(world: &mut CoreWorld) {
     world.version = Some(membermesh::core::crate_version());
 }
 

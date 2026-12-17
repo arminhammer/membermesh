@@ -37,7 +37,7 @@ impl ProtocolHandler for EchoProtocol {
     }
 }
 
-fn topic() -> TopicId {
+const fn topic() -> TopicId {
     TopicId::from_bytes([0x77; 32])
 }
 
@@ -84,7 +84,7 @@ async fn wait_roster(world: &MeshWorld, expected: &[&str], leader_name: &str) {
         .map(|n| peer_id_from_endpoint(cluster.id(n).expect("id")))
         .collect();
     let leader_id = peer_id_from_endpoint(cluster.id(leader_name).expect("leader"));
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now().checked_add(TIMEOUT).expect("deadline");
     loop {
         let mut ok = true;
         for name in expected {
@@ -222,7 +222,7 @@ async fn event_stream_observes_transitions(
     let cluster = world.cluster.as_ref().expect("cluster");
     let subject_id = peer_id_from_endpoint(cluster.id(&subject).expect("subject id"));
     let sink = world.observed_events.as_ref().expect("observed events");
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now().checked_add(TIMEOUT).expect("deadline");
     loop {
         let guard = sink.lock().await;
         let saw_updated = guard.iter().any(|ev| {

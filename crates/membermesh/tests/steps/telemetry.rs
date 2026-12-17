@@ -26,7 +26,7 @@ use super::MeshWorld;
 
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(12);
 
-fn otel_topic() -> TopicId {
+const fn otel_topic() -> TopicId {
     TopicId::from_bytes([0xC3; 32])
 }
 
@@ -75,7 +75,9 @@ async fn wait_roster(world: &MeshWorld, expected: &[&str]) {
         .iter()
         .map(|n| peer_id_from_endpoint(cluster.id(n).expect("id")))
         .collect();
-    let deadline = Instant::now() + CONVERGE_TIMEOUT;
+    let deadline = Instant::now()
+        .checked_add(CONVERGE_TIMEOUT)
+        .expect("deadline");
     loop {
         let mut ok = true;
         for name in expected {
@@ -388,7 +390,9 @@ async fn run_isolated_traced_cluster(world: &mut MeshWorld, a: String, b: String
                 meshes.insert(a.clone(), mesh_a);
                 meshes.insert(b.clone(), mesh_b);
 
-                let deadline = Instant::now() + CONVERGE_TIMEOUT;
+                let deadline = Instant::now()
+                    .checked_add(CONVERGE_TIMEOUT)
+                    .expect("deadline");
                 loop {
                     let len_a = meshes[&a].members().await.expect("members a").len();
                     let len_b = meshes[&b].members().await.expect("members b").len();

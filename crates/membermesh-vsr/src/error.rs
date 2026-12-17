@@ -12,6 +12,18 @@ use crate::{ReplicaStatus, ViewNumber};
 
 type Cause = Arc<dyn Error + Send + Sync + 'static>;
 
+/// The message of an upstream error whose type is not kept.
+#[derive(Debug)]
+struct CauseMessage(String);
+
+impl fmt::Display for CauseMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for CauseMessage {}
+
 macro_rules! error_struct {
     ($(#[$doc:meta])* $name:ident, $kind:ident) => {
         $(#[$doc])*
@@ -56,7 +68,7 @@ macro_rules! error_struct {
             fn source(&self) -> Option<&(dyn Error + 'static)> {
                 self.cause
                     .as_deref()
-                    .map(|cause| cause as &(dyn Error + 'static))
+                    .map(|cause| -> &(dyn Error + 'static) { cause })
             }
         }
     };
@@ -87,6 +99,31 @@ wraps_cause! {
     CompactError, CompactKind;
     EngineError, EngineKind;
 }
+
+/// Adds `because`, for errors whose upstream cause is kept as a message.
+macro_rules! keeps_cause_message {
+    ($($name:ident),+) => {$(
+        impl $name {
+            pub(crate) fn because(mut self, cause: impl fmt::Display) -> Self {
+                self.cause = Some(Arc::new(CauseMessage(cause.to_string())));
+                self
+            }
+        }
+    )+};
+}
+
+keeps_cause_message!(
+    ProposeError,
+    ReadError,
+    ReconfigureError,
+    CompactError,
+    RuntimeClosedError,
+    StateMachineError,
+    SnapshotError,
+    StorageError,
+    TransportError,
+    WireError
+);
 
 // ---- configuration --------------------------------------------------------------------------
 

@@ -55,6 +55,10 @@ impl ClaimSigner for IrohSigner {
 
 /// [`ClaimVerifier`] verifying Ed25519 signatures using `iroh` [`EndpointId`] keys.
 #[derive(Clone, Copy, Debug, Default)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a stateless marker that callers construct by name"
+)]
 pub struct IrohVerifier;
 
 impl ClaimVerifier for IrohVerifier {
@@ -65,10 +69,10 @@ impl ClaimVerifier for IrohVerifier {
         signature: &[u8; 64],
     ) -> Result<(), ClaimError> {
         let endpoint_id = EndpointId::from_bytes(peer_id.as_bytes())
-            .map_err(|_| ClaimError::invalid_signature(peer_id))?;
+            .map_err(|err| ClaimError::invalid_signature(peer_id).because(err))?;
         let sig = Signature::from_bytes(signature);
         endpoint_id
             .verify(payload, &sig)
-            .map_err(|_| ClaimError::invalid_signature(peer_id))
+            .map_err(|err| ClaimError::invalid_signature(peer_id).because(err))
     }
 }

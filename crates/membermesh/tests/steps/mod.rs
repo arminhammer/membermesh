@@ -18,7 +18,7 @@ use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
 use tokio::sync::Mutex;
 
 #[derive(Default, World)]
-pub struct MeshWorld {
+pub(crate) struct MeshWorld {
     pub cluster: Option<LocalIrohCluster>,
     pub tables: BTreeMap<String, Arc<Mutex<MembershipTable>>>,
     pub clients: BTreeMap<String, ControlClient>,

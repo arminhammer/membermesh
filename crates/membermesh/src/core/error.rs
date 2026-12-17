@@ -9,6 +9,17 @@ use super::PeerId;
 
 type Cause = Arc<dyn Error + Send + Sync + 'static>;
 
+#[derive(Debug)]
+struct CauseMessage(String);
+
+impl fmt::Display for CauseMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for CauseMessage {}
+
 /// The parts every error carries besides its kind.
 #[derive(Clone, Debug)]
 struct Context {
@@ -47,7 +58,7 @@ macro_rules! error_struct {
                 self.context
                     .cause
                     .as_deref()
-                    .map(|cause| cause as &(dyn Error + 'static))
+                    .map(|cause| -> &(dyn Error + 'static) { cause })
             }
         }
     };
@@ -166,6 +177,14 @@ impl ClaimError {
         })
     }
 
+    /// Records what led to this error. Only the message is kept, so that the upstream type is not
+    /// part of this API.
+    #[must_use]
+    pub fn because(mut self, cause: impl fmt::Display) -> Self {
+        self.context.cause = Some(Arc::new(CauseMessage(cause.to_string())));
+        self
+    }
+
     pub(crate) fn subject_mismatch(subject: PeerId, signer: PeerId) -> Self {
         Self::new(ClaimKind::SubjectMismatch {
             subject: subject.fmt_short(),
@@ -240,6 +259,12 @@ impl WireError {
             kind,
             context: Context::new(),
         }
+    }
+
+    /// Attaches the upstream error that led here.
+    pub(crate) fn caused_by(mut self, cause: impl Error + Send + Sync + 'static) -> Self {
+        self.context.cause = Some(Arc::new(cause));
+        self
     }
 
     pub(crate) fn empty() -> Self {

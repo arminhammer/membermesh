@@ -20,7 +20,6 @@ use super::MeshWorld;
 
 #[derive(Debug)]
 struct TestControlHandler {
-    name: String,
     table: Arc<Mutex<MembershipTable>>,
     signer: IrohSigner,
     client: ControlClient,
@@ -28,8 +27,7 @@ struct TestControlHandler {
 }
 
 impl ControlHandler for TestControlHandler {
-    fn handle(&self, from: membermesh::core::PeerId, msg: ControlMessage) -> ControlFuture {
-        let name = self.name.clone();
+    fn handle(&self, _from: membermesh::core::PeerId, msg: ControlMessage) -> ControlFuture {
         let table = Arc::clone(&self.table);
         let signer = self.signer.clone();
         let client = self.client.clone();
@@ -58,10 +56,15 @@ impl ControlHandler for TestControlHandler {
                 }
                 ControlMessage::PushPullSync(remote_snap) => {
                     let mut guard = table.lock().await;
-                    let _ =
-                        guard.merge_snapshot(&remote_snap, &IrohVerifier, &signer, SimInstant(10));
+                    // Only the merged table matters to the scenarios, not what changed.
+                    drop(guard.merge_snapshot(
+                        &remote_snap,
+                        &IrohVerifier,
+                        &signer,
+                        SimInstant(10),
+                    ));
                     let reply = guard.snapshot();
-                    let _ = (name, from);
+                    drop(guard);
                     Some(ControlMessage::PushPullSync(Box::new(reply)))
                 }
                 ControlMessage::Ack { .. } | ControlMessage::Nack { .. } | _ => None,
@@ -78,7 +81,7 @@ async fn setup_cluster(world: &mut MeshWorld, names: &[&str]) {
         let (secret_key, endpoint) = cluster.bind_endpoint(name).await.expect("bind");
         let signer = IrohSigner::new(secret_key.clone());
         let init = LocalNodeInit {
-            session_id: SessionId((idx as u64) + 1),
+            session_id: SessionId(u64::try_from(idx).expect("index").saturating_add(1)),
             joined_at_unix_ms: 1_700_000_000_000,
             metadata: MemberMetadata::default(),
             addr_hint: None,
@@ -89,7 +92,6 @@ async fn setup_cluster(world: &mut MeshWorld, names: &[&str]) {
         ));
         let client = ControlClient::new(endpoint.clone(), Duration::from_secs(3));
         let handler = Arc::new(TestControlHandler {
-            name: name.to_owned(),
             table: Arc::clone(&table),
             signer,
             client: client.clone(),
@@ -359,6 +361,7 @@ async fn both_contain_four(
                 "peer {side} missing expected member {id}"
             );
         }
+        drop(guard);
     }
 }
 

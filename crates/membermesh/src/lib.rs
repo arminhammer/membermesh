@@ -106,7 +106,7 @@ impl PreparedMemberMesh {
 
     /// Configures optional LAN multicast peer auto-discovery before starting the cluster actor.
     #[must_use]
-    pub fn with_discovery(mut self, discovery: DiscoveryConfig) -> Self {
+    pub const fn with_discovery(mut self, discovery: DiscoveryConfig) -> Self {
         self.discovery = Some(discovery);
         self
     }
@@ -455,8 +455,10 @@ impl MemberMesh {
     /// Shuts down the actor and (if standalone) its owned [`Router`] and [`Endpoint`].
     pub async fn shutdown(&self) {
         self.actor_task.abort();
-        if let Some(router) = &self.router {
-            let _ = router.shutdown().await;
+        if let Some(router) = &self.router
+            && let Err(err) = router.shutdown().await
+        {
+            tracing::debug!("router shutdown failed: {err}");
         }
         if self.owns_endpoint {
             self.endpoint.close().await;

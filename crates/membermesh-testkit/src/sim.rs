@@ -92,6 +92,12 @@ pub struct SimCluster {
     session_counter: u64,
 }
 
+impl std::fmt::Debug for SimCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimCluster").finish_non_exhaustive()
+    }
+}
+
 impl SimCluster {
     /// Creates a cluster with `names` joining sequentially at `t = 0`.
     ///

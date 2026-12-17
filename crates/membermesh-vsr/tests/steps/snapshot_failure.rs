@@ -1,9 +1,3 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::needless_pass_by_value
-)]
-
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -19,7 +13,7 @@ use super::{VsrWorld, split_csv};
 
 /// An append-only journal whose snapshots fail while `fail` is set.
 #[derive(Clone, Debug)]
-pub struct JournalStateMachine {
+pub(crate) struct JournalStateMachine {
     entries: Vec<String>,
     fail: Arc<AtomicBool>,
 }
@@ -62,14 +56,14 @@ impl StateMachine for JournalStateMachine {
 }
 
 /// A simulated cluster of journals sharing one snapshot fault switch.
-pub struct JournalCluster {
+pub(crate) struct JournalCluster {
     sim: VsrSimCluster<JournalStateMachine>,
     fail: Arc<AtomicBool>,
     requests: u64,
     compaction: Option<Result<bool, CompactError>>,
 }
 
-fn journal_cluster(world: &mut VsrWorld) -> &mut JournalCluster {
+const fn journal_cluster(world: &mut VsrWorld) -> &mut JournalCluster {
     world.journal.as_mut().expect("journal cluster")
 }
 
@@ -110,7 +104,7 @@ fn given_compacting_journal_cluster(world: &mut VsrWorld, csv: String, ops: u64)
 fn commit_entries(world: &mut VsrWorld, csv: String) {
     let cluster = journal_cluster(world);
     for entry in split_csv(&csv) {
-        cluster.requests += 1;
+        cluster.requests = cluster.requests.saturating_add(1);
         let primary = cluster.sim.primary_name().expect("primary");
         cluster.sim.propose(
             &primary,

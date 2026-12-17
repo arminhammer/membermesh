@@ -1,11 +1,9 @@
 //! Deterministic simulation (DST) suite exercising fault injection, partitions, view
 //! changes, leases, linearizable reads, and single-step epoch reconfiguration in `membermesh-vsr`.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    reason = "test harness helpers: a failed expectation should fail the test"
 )]
 
 use std::collections::BTreeMap;
@@ -404,7 +402,8 @@ fn dst_compacted_primary_catches_up_lagging_backup_via_snapshot() {
 fn large_kv_command(idx: usize, value_len: usize) -> Vec<u8> {
     let mut val = String::with_capacity(value_len);
     for pos in 0..value_len {
-        let ch = char::from(b'a' + u8::try_from((idx + pos) % 26).unwrap());
+        let offset = u8::try_from(idx.saturating_add(pos) % 26).unwrap();
+        let ch = char::from(b'a'.saturating_add(offset));
         val.push(ch);
     }
     format!("big-{idx:02}={val}").into_bytes()

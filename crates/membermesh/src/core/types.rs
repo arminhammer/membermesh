@@ -66,7 +66,7 @@ impl fmt::Display for PeerId {
 
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &byte in bytes {
         let hi = usize::from(byte >> 4);
         let lo = usize::from(byte & 0x0f);
@@ -83,6 +83,10 @@ fn encode_hex(bytes: &[u8]) -> String {
 /// Same `SessionId` across a network partition allows refuting `Dead` while
 /// preserving `join_seq`; a process restart generates a fresh `SessionId`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct SessionId(pub u64);
 
 impl fmt::Display for SessionId {
@@ -93,6 +97,10 @@ impl fmt::Display for SessionId {
 
 /// Monotonic incarnation counter used by a peer to refute false `Suspect` or `Dead` claims.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct Incarnation(pub u64);
 
 impl Incarnation {
@@ -113,6 +121,10 @@ impl fmt::Display for Incarnation {
 ///
 /// Ordered first by Lamport `join_seq` (lowest = oldest), breaking ties by `peer_id`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct JoinOrder {
     /// Lamport join sequence assigned when the peer joined the cluster.
     pub join_seq: u64,
@@ -226,6 +238,10 @@ impl<'de> Deserialize<'de> for AddrHint {
 
 /// Self-asserted membership claim signed by `subject`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct MemberClaim {
     /// Peer described and signed by this claim.
     pub subject: PeerId,
@@ -250,6 +266,7 @@ pub struct MemberClaim {
 
 /// Cryptographically signed [`MemberClaim`].
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SignedClaim {
     /// The underlying claim.
     pub claim: MemberClaim,
@@ -299,6 +316,10 @@ pub enum IndirectKind {
 
 /// Unsigned payload of a peer-reported suspicion or death assertion.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct IndirectAlertPayload {
     /// Target peer being reported.
     pub subject: PeerId,
@@ -316,6 +337,7 @@ pub struct IndirectAlertPayload {
 
 /// Signed peer-reported `Suspect` or `Dead` assertion.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SignedIndirectAlert {
     /// The indirect alert payload.
     pub payload: IndirectAlertPayload,
@@ -391,6 +413,10 @@ pub trait ClaimPolicy: Send + Sync + fmt::Debug {
 
 /// Default permissive [`ClaimPolicy`] that accepts any cryptographically valid claim.
 #[derive(Clone, Copy, Default, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a stateless marker that callers construct by name"
+)]
 pub struct AcceptAllPolicy;
 
 impl ClaimPolicy for AcceptAllPolicy {
@@ -401,7 +427,7 @@ impl ClaimPolicy for AcceptAllPolicy {
 
 fn canonical_signable_bytes<T: Serialize>(domain: &[u8], value: &T) -> Result<Vec<u8>, ClaimError> {
     let encoded = postcard::to_allocvec(value).map_err(ClaimError::encode)?;
-    let mut out = Vec::with_capacity(domain.len() + encoded.len());
+    let mut out = Vec::with_capacity(domain.len().saturating_add(encoded.len()));
     out.extend_from_slice(domain);
     out.extend_from_slice(&encoded);
     Ok(out)
@@ -410,14 +436,14 @@ fn canonical_signable_bytes<T: Serialize>(domain: &[u8], value: &T) -> Result<Ve
 mod sig_bytes {
     use serde::{Deserializer, Serializer};
 
-    pub fn serialize<S>(sig: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(sig: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         serializer.serialize_bytes(sig)
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -434,8 +460,9 @@ mod sig_bytes {
             where
                 E: serde::de::Error,
             {
-                v.try_into()
-                    .map_err(|_| E::invalid_length(v.len(), &"64 bytes"))
+                v.try_into().map_err(|err| {
+                    E::custom(format_args!("expected 64 bytes, got {}: {err}", v.len()))
+                })
             }
         }
 

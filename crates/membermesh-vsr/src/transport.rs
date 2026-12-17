@@ -252,7 +252,9 @@ impl VsrProtocol {
                             SnapshotError::corrupt("chunk offset overflow".to_owned())
                         })?,
                 )
-                .map_err(|_| SnapshotError::corrupt("chunk offset exceeds usize".to_owned()))?;
+                .map_err(|err| {
+                    SnapshotError::corrupt("chunk offset exceeds usize".to_owned()).because(err)
+                })?;
                 let end = start
                     .checked_add(expected_len)
                     .ok_or_else(|| SnapshotError::corrupt("chunk end overflow".to_owned()))?;
@@ -345,7 +347,7 @@ impl VsrTransportClient {
                     .inflight
                     .acquire()
                     .await
-                    .map_err(|_| TransportError::closed())?;
+                    .map_err(|err| TransportError::closed().because(err))?;
                 let conn = self
                     .endpoint
                     .connect(EndpointAddr::new(target), VSR_ALPN)
@@ -356,12 +358,14 @@ impl VsrTransportClient {
                 write_bounded_frame(&mut send, &rpc_bytes).await?;
                 send.finish().map_err(TransportError::connection)?;
                 // Wait for peer FIN so the connection isn't torn down before the frame is read.
-                let _ = recv.read_to_end(16).await;
+                if let Err(err) = recv.read_to_end(16).await {
+                    tracing::debug!("peer closed the stream without finishing it: {err}");
+                }
                 Ok::<(), TransportError>(())
             };
             tokio::time::timeout(self.rpc_timeout, fut)
                 .await
-                .map_err(|_| TransportError::timeout())?
+                .map_err(|err| TransportError::timeout().because(err))?
         }
         .instrument(span)
         .await;
@@ -446,13 +450,13 @@ impl VsrTransportClient {
                 .inflight
                 .acquire()
                 .await
-                .map_err(|_| TransportError::closed())?;
+                .map_err(|err| TransportError::closed().because(err))?;
             let conn = tokio::time::timeout(
                 self.rpc_timeout,
                 self.endpoint.connect(EndpointAddr::new(target), VSR_ALPN),
             )
             .await
-            .map_err(|_| TransportError::timeout())?
+            .map_err(|err| TransportError::timeout().because(err))?
             .map_err(TransportError::connection)?;
 
             let remote_peer = peer_id_from_endpoint(conn.remote_id());
@@ -472,7 +476,7 @@ impl VsrTransportClient {
                 ),
             )
             .await
-            .map_err(|_| TransportError::timeout())??;
+            .map_err(|err| TransportError::timeout().because(err))??;
             let header: StreamSnapshotHeader =
                 postcard::from_bytes(&header_bytes).map_err(WireError::decode)?;
             let server_desc = match header {
@@ -494,7 +498,7 @@ impl VsrTransportClient {
                     read_bounded_frame(&mut recv, chunk_frame_limit),
                 )
                 .await
-                .map_err(|_| TransportError::timeout())??;
+                .map_err(|err| TransportError::timeout().because(err))??;
                 let chunk: StreamSnapshotChunk =
                     postcard::from_bytes(&chunk_bytes).map_err(WireError::decode)?;
                 let payload_len = u64::try_from(chunk.data.len()).unwrap_or(0);
@@ -553,7 +557,7 @@ impl VsrTransportClient {
                     .inflight
                     .acquire()
                     .await
-                    .map_err(|_| TransportError::closed())?;
+                    .map_err(|err| TransportError::closed().because(err))?;
                 let conn = self
                     .endpoint
                     .connect(EndpointAddr::new(target), VSR_ALPN)
@@ -573,7 +577,7 @@ impl VsrTransportClient {
             };
             tokio::time::timeout(self.rpc_timeout, fut)
                 .await
-                .map_err(|_| TransportError::timeout())?
+                .map_err(|err| TransportError::timeout().because(err))?
         }
         .instrument(span)
         .await;
@@ -600,7 +604,8 @@ async fn read_bounded_frame(
     recv.read_exact(&mut len_buf)
         .await
         .map_err(TransportError::connection)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
+    // A length that does not fit `usize` is over any limit.
+    let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
     if len > max_bytes {
         return Err(WireError::frame_too_large(len, max_bytes).into());
     }
@@ -612,8 +617,13 @@ async fn read_bounded_frame(
 }
 
 async fn write_bounded_frame(send: &mut SendStream, payload: &[u8]) -> Result<(), TransportError> {
-    let len_u32 = u32::try_from(payload.len())
-        .map_err(|_| WireError::frame_too_large(payload.len(), u32::MAX as usize))?;
+    let len_u32 = u32::try_from(payload.len()).map_err(|err| {
+        WireError::frame_too_large(
+            payload.len(),
+            usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+        )
+        .because(err)
+    })?;
     send.write_all(&len_u32.to_be_bytes())
         .await
         .map_err(TransportError::connection)?;
@@ -624,7 +634,6 @@ async fn write_bounded_frame(send: &mut SendStream, payload: &[u8]) -> Result<()
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -719,7 +728,7 @@ mod tests {
             bytes: Arc::from(payload.clone()),
             serve_count: AtomicU32::new(0),
         });
-        let _ = slot.set(handler.clone());
+        assert!(slot.set(handler.clone()).is_ok(), "handler installed once");
 
         let router = Router::builder(server_ep.clone())
             .accept(VSR_ALPN, proto)
@@ -737,7 +746,7 @@ mod tests {
         for idx in 0..5_u32 {
             let start = usize::try_from(idx).unwrap() * chunk_size;
             let end = start + chunk_size;
-            let slice = payload.get(start..end).unwrap().to_vec();
+            let slice = payload[start..end].to_vec();
             let hash = *blake3::hash(&slice).as_bytes();
             assert!(
                 assembler
@@ -764,7 +773,7 @@ mod tests {
             .expect_err("missing snapshot should fail");
         assert!(matches!(err, ref e if e.is_not_found()));
 
-        let _ = router.shutdown().await;
+        router.shutdown().await.expect("router shutdown");
         client_ep.close().await;
     }
 }

@@ -138,9 +138,9 @@ pub(crate) fn format_topic_short(topic_id: TopicId) -> String {
 
 impl MeshMetrics {
     pub(crate) fn noop() -> Self {
-        let cell = Arc::new(OnceLock::new());
-        let _ = cell.set(None);
-        Self { cell }
+        Self {
+            cell: Arc::new(OnceLock::from(None)),
+        }
     }
 
     pub(crate) fn lazy() -> Self {
@@ -152,17 +152,16 @@ impl MeshMetrics {
         meter: Option<&opentelemetry::metrics::Meter>,
         topic_id: TopicId,
     ) {
-        let fallback;
-        let active_meter = if let Some(m) = meter {
-            m
-        } else {
-            fallback = opentelemetry::global::meter(METER_NAME);
-            &fallback
-        };
-        let _ = self.cell.set(Some(OtelInstruments::new(
-            active_meter,
-            format_topic_short(topic_id),
-        )));
+        // The first meter wins; a later call keeps the instruments already built.
+        self.cell.get_or_init(|| {
+            let active_meter = meter
+                .cloned()
+                .unwrap_or_else(|| opentelemetry::global::meter(METER_NAME));
+            Some(OtelInstruments::new(
+                &active_meter,
+                format_topic_short(topic_id),
+            ))
+        });
     }
 
     fn instruments(&self) -> Option<&OtelInstruments> {

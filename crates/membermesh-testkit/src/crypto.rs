@@ -37,6 +37,10 @@ impl ClaimSigner for TestSigner {
 
 /// Ed25519 signature verifier for [`PeerId`] keys in tests.
 #[derive(Debug, Default, Clone, Copy)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a stateless marker that callers construct by name"
+)]
 pub struct TestVerifier;
 
 impl ClaimVerifier for TestVerifier {
@@ -47,11 +51,11 @@ impl ClaimVerifier for TestVerifier {
         signature: &[u8; 64],
     ) -> Result<(), ClaimError> {
         let verifying_key = VerifyingKey::from_bytes(peer_id.as_bytes())
-            .map_err(|_| ClaimError::invalid_signature(peer_id))?;
+            .map_err(|err| ClaimError::invalid_signature(peer_id).because(err))?;
         let sig = Signature::from_bytes(signature);
         verifying_key
             .verify_strict(payload, &sig)
-            .map_err(|_| ClaimError::invalid_signature(peer_id))
+            .map_err(|err| ClaimError::invalid_signature(peer_id).because(err))
     }
 }
 

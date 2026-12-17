@@ -1,11 +1,3 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    clippy::needless_pass_by_value
-)]
-
 use std::{
     fs::{self, OpenOptions},
     io::{Seek as _, SeekFrom, Write as _},
@@ -29,7 +21,7 @@ use super::{VsrWorld, submit_csv};
 
 static BDD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub struct BddTempDir {
+pub(crate) struct BddTempDir {
     path: PathBuf,
 }
 
@@ -37,7 +29,8 @@ impl BddTempDir {
     fn new(prefix: &str) -> Self {
         let seq = BDD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
+        // Absent before the first run, so failing to remove it is fine.
+        drop(fs::remove_dir_all(&path));
         fs::create_dir_all(&path).expect("create bdd temp dir");
         Self { path }
     }
@@ -45,7 +38,8 @@ impl BddTempDir {
 
 impl Drop for BddTempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        // Absent before the first run, so failing to remove it is fine.
+        drop(fs::remove_dir_all(&self.path));
     }
 }
 
