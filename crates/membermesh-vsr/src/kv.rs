@@ -400,8 +400,8 @@ impl RedbKvStateMachine {
 
     fn reset_empty(&self) -> Result<(), VsrError> {
         let write_txn = self.db.begin_write().map_err(map_redb_err)?;
-        let _ = write_txn.delete_table(KV_CURRENT);
-        let _ = write_txn.delete_table(KV_HISTORY);
+        write_txn.delete_table(KV_CURRENT).map_err(map_redb_err)?;
+        write_txn.delete_table(KV_HISTORY).map_err(map_redb_err)?;
         {
             let _ = write_txn.open_table(KV_CURRENT).map_err(map_redb_err)?;
             let _ = write_txn.open_table(KV_HISTORY).map_err(map_redb_err)?;
@@ -517,8 +517,8 @@ impl StateMachine for RedbKvStateMachine {
         };
 
         let write_txn = self.db.begin_write().map_err(map_redb_err)?;
-        let _ = write_txn.delete_table(KV_CURRENT);
-        let _ = write_txn.delete_table(KV_HISTORY);
+        write_txn.delete_table(KV_CURRENT).map_err(map_redb_err)?;
+        write_txn.delete_table(KV_HISTORY).map_err(map_redb_err)?;
         {
             let mut current = write_txn.open_table(KV_CURRENT).map_err(map_redb_err)?;
             let mut history = write_txn.open_table(KV_HISTORY).map_err(map_redb_err)?;

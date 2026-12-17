@@ -39,3 +39,10 @@ Feature: Durable VSR WAL storage, atomic snapshots, and crash recovery
     And client 1 submits commands "s5" to the VSR cluster
     And the VSR simulator runs until idle
     Then replica "r2" restores snapshot_op 4 and commits up to op 5
+
+  @implemented
+  Scenario: A replica that cannot write its WAL reports the failure and stops serving writes
+    Given a live single-voter VSR replica whose WAL writes can be made to fail
+    When the WAL starts failing and a client proposes "lost=1"
+    Then the proposal fails with a storage error instead of timing out
+    And a later proposal is also refused with a storage error

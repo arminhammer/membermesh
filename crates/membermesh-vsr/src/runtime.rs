@@ -10,7 +10,7 @@ use membermesh::{
     IrohSigner, IrohVerifier, MemberMesh, endpoint_id_from_peer, peer_id_from_endpoint,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tracing::{Instrument as _, debug, debug_span, info_span};
+use tracing::{Instrument as _, debug, debug_span, error, info_span};
 
 use crate::{
     AutopilotConfig, ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, EpochNumber, FencingToken, GroupId,
@@ -886,6 +886,8 @@ struct ActorCtx<S: StateMachine> {
     autopilot_reconfig_inflight: bool,
     published_initial_leader: bool,
     active_snapshot_pull: Option<[u8; 32]>,
+    /// Set by the first failed WAL write; the replica takes no further part in consensus.
+    storage_failure: Option<String>,
 }
 
 impl<S: StateMachine> ActorCtx<S> {
@@ -917,7 +919,11 @@ impl<S: StateMachine> ActorCtx<S> {
     }
 
     fn maybe_publish_initial_leader(&mut self) {
-        if self.published_initial_leader || !self.engine.is_primary() || self.mesh.is_none() {
+        if self.storage_failure.is_some()
+            || self.published_initial_leader
+            || !self.engine.is_primary()
+            || self.mesh.is_none()
+        {
             return;
         }
         if let Ok(ann) = SignedLeaderAnnouncement::sign(
@@ -947,7 +953,57 @@ impl<S: StateMachine> ActorCtx<S> {
         }
     }
 
+    /// Stops the replica after a failed WAL write and fails everything waiting on it.
+    ///
+    /// Carrying on would let later writes be acknowledged on top of a gap in the log.
+    fn halt(&mut self, reason: String) {
+        error!("vsr replica halted, WAL write failed: {reason}");
+        let failure = VsrError::Storage(reason.clone());
+        for (_, (_, reply)) in self.pending_proposals.drain() {
+            let _ = reply.send(Err(failure.clone()));
+        }
+        for (_, reply) in self.pending_reads.drain() {
+            let _ = reply.send(Err(failure.clone()));
+        }
+        if let Some((_, reply)) = self.pending_reconfig.take() {
+            let _ = reply.send(Err(failure));
+        }
+        self.storage_failure = Some(reason);
+    }
+
+    /// Answers a command on a halted replica. Status queries are still served.
+    fn refuse(cmd: RuntimeCmd<S::Output>, reason: &str) -> Option<RuntimeCmd<S::Output>> {
+        let failure = VsrError::Storage(reason.to_owned());
+        match cmd {
+            RuntimeCmd::ProposeLocal { reply, .. } => {
+                let _ = reply.send(Err(failure));
+            }
+            RuntimeCmd::ProposeOrRedirect { reply, .. } => {
+                let _ = reply.send(ForwardProposeReply::Rejected(failure.to_string()));
+            }
+            RuntimeCmd::ReadLocal { reply, .. } => {
+                let _ = reply.send(Err(failure));
+            }
+            RuntimeCmd::ReadOrRedirect { reply, .. } => {
+                let _ = reply.send(ForwardReadReply::Failed(failure.to_string()));
+            }
+            RuntimeCmd::Reconfigure { reply, .. } => {
+                let _ = reply.send(Err(failure));
+            }
+            RuntimeCmd::Compact { reply } => {
+                let _ = reply.send(Err(failure));
+            }
+            cmd @ (RuntimeCmd::Status { .. } | RuntimeCmd::SnapshotBytes { .. }) => {
+                return Some(cmd);
+            }
+        }
+        None
+    }
+
     fn drive(&mut self, input: VsrInput) {
+        if self.storage_failure.is_some() {
+            return;
+        }
         let actions = self
             .engine
             .handle_input(self.sim_now(), input, &self.signer, &self.verifier);
@@ -1065,6 +1121,13 @@ impl<S: StateMachine> ActorCtx<S> {
     }
 
     fn handle_command(&mut self, cmd: RuntimeCmd<S::Output>) {
+        let cmd = match self.storage_failure {
+            Some(ref reason) => match Self::refuse(cmd, reason) {
+                Some(cmd) => cmd,
+                None => return,
+            },
+            None => cmd,
+        };
         match cmd {
             RuntimeCmd::ProposeLocal {
                 client_id,
@@ -1368,6 +1431,7 @@ async fn run_vsr_actor<S: StateMachine>(mut init: VsrActorInit<S>) {
         autopilot_reconfig_inflight: false,
         published_initial_leader: false,
         active_snapshot_pull: None,
+        storage_failure: None,
     };
     ctx.record_metrics();
     ctx.maybe_publish_initial_leader();
@@ -1392,7 +1456,7 @@ async fn run_vsr_actor<S: StateMachine>(mut init: VsrActorInit<S>) {
                     }
                     InternalVsrMsg::PersistDone { id, err } => {
                         if let Some(msg) = err {
-                            debug!("vsr persist {id:?} failed: {msg}");
+                            ctx.halt(format!("persist {}: {msg}", id.0));
                         } else {
                             ctx.drive(VsrInput::Persisted { id });
                         }

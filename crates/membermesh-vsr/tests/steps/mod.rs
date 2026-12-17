@@ -11,6 +11,7 @@ mod storage_recovery;
 mod vsr_live;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, atomic::AtomicBool};
 
 use cucumber::{World, given, then, when};
 use membermesh::core::{ClaimSigner as _, PeerId};
@@ -52,6 +53,8 @@ pub struct VsrWorld {
         BTreeMap<String, membermesh_vsr::VsrRuntime<membermesh_vsr::RedbKvStateMachine>>,
     pub kv_stores: BTreeMap<String, membermesh_vsr::VsrKvStore>,
     pub kv_dirs: BTreeMap<String, redb_kv::KvNodeTempDir>,
+    pub wal_fault: Option<Arc<AtomicBool>>,
+    pub proposal_errors: Vec<membermesh_vsr::VsrError>,
 }
 
 impl std::fmt::Debug for VsrWorld {

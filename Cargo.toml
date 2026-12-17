@@ -69,3 +69,8 @@ tokio = { version = "1.45", features = ["macros", "net", "rt-multi-thread", "syn
 tracing = "0.1"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Dependencies are optimised in dev and test builds: unoptimised TLS and signature
+# code makes each QUIC handshake slow enough to trip the RPC timeouts in live tests.
+[profile.dev.package."*"]
+opt-level = 2
