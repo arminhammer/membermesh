@@ -336,8 +336,11 @@ pub struct VsrEngine<S: StateMachine> {
     start_view_change_votes: BTreeMap<ViewNumber, BTreeSet<PeerId>>,
     do_view_change_msgs: BTreeMap<ViewNumber, BTreeMap<PeerId, DoViewChangeMsg>>,
     pending_reconfig: Option<OpNumber>,
-    /// An epoch transition could not be built, so the primary still owes it to the voters.
-    transition_withheld: bool,
+    /// The last epoch transition built here, resent as-is so that a snapshot download it started
+    /// can carry on.
+    transition: Option<EpochTransitionMsg>,
+    /// The newest epoch each peer has sent a message in.
+    peer_epochs: BTreeMap<PeerId, EpochNumber>,
     next_read_seq: u64,
     pending_reads: BTreeMap<u64, PendingRead>,
     lease_probes: BTreeMap<u64, LeaseProbeRound>,
@@ -402,7 +405,8 @@ impl<S: StateMachine> VsrEngine<S> {
             start_view_change_votes: BTreeMap::new(),
             do_view_change_msgs: BTreeMap::new(),
             pending_reconfig: None,
-            transition_withheld: false,
+            transition: None,
+            peer_epochs: BTreeMap::new(),
             next_read_seq: 0,
             pending_reads: BTreeMap::new(),
             lease_probes: BTreeMap::new(),
@@ -462,7 +466,8 @@ impl<S: StateMachine> VsrEngine<S> {
             start_view_change_votes: BTreeMap::new(),
             do_view_change_msgs: BTreeMap::new(),
             pending_reconfig: None,
-            transition_withheld: false,
+            transition: None,
+            peer_epochs: BTreeMap::new(),
             next_read_seq: 0,
             pending_reads: BTreeMap::new(),
             lease_probes: BTreeMap::new(),
@@ -622,7 +627,8 @@ impl<S: StateMachine> VsrEngine<S> {
             start_view_change_votes: BTreeMap::new(),
             do_view_change_msgs: BTreeMap::new(),
             pending_reconfig,
-            transition_withheld: false,
+            transition: None,
+            peer_epochs: BTreeMap::new(),
             next_read_seq: 0,
             pending_reads: BTreeMap::new(),
             lease_probes: BTreeMap::new(),
@@ -715,14 +721,13 @@ impl<S: StateMachine> VsrEngine<S> {
     }
 
     /// Returns `None` if the state machine cannot produce a snapshot. Nothing is sent then: an
-    /// empty payload would replace the receiver's state. The primary sends it on a later tick,
-    /// because a joining replica has no way to ask for it.
+    /// empty payload would replace the receiver's state. The primary tries again with its next
+    /// heartbeat.
     fn build_epoch_transition_msg(&mut self) -> Option<EpochTransitionMsg> {
         let raw = match self.state_machine.snapshot() {
             Ok(raw) => raw,
             Err(err) => {
                 warn!("vsr epoch transition withheld: {err}");
-                self.transition_withheld = true;
                 return None;
             }
         };
@@ -738,14 +743,59 @@ impl<S: StateMachine> VsrEngine<S> {
         let entries =
             cap_entries_to_budget(self.log_entries(), self.vsr_config.max_frame_bytes / 2);
 
-        Some(EpochTransitionMsg {
+        let msg = EpochTransitionMsg {
             new_epoch: self.epoch,
             new_config: self.config.clone(),
             commit_op: self.commit_op,
             snapshot,
             snapshot_descriptor: Some(desc),
             entries,
-        })
+        };
+        self.transition = Some(msg.clone());
+        Some(msg)
+    }
+
+    /// Resends the current epoch transition to voters not yet heard from in this epoch. A joining
+    /// replica cannot ask for it, so one lost message would otherwise strand it.
+    fn resend_epoch_transition(
+        &mut self,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        if self.epoch.0 == 0 {
+            return;
+        }
+        let missing: Vec<PeerId> = self
+            .config
+            .voters()
+            .iter()
+            .copied()
+            .filter(|&peer| {
+                peer != self.local_id && self.peer_epochs.get(&peer) != Some(&self.epoch)
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let reusable = self.transition.as_ref().filter(|msg| {
+            msg.new_epoch == self.epoch
+                && (!msg.snapshot.is_empty()
+                    || msg.snapshot_descriptor.as_ref().is_none_or(|desc| {
+                        desc.total_bytes == 0
+                            || self.snapshot_cache.get(&desc.blake3_hash).is_some()
+                    }))
+        });
+        let msg = match reusable {
+            Some(msg) => msg.clone(),
+            None => match self.build_epoch_transition_msg() {
+                Some(msg) => msg,
+                None => return,
+            },
+        };
+        let msg = VsrMessage::EpochTransition(Box::new(msg));
+        for peer in missing {
+            self.push_send(peer, msg.clone(), actions, signer);
+        }
     }
 
     fn install_snapshot_if_newer(
@@ -991,27 +1041,6 @@ impl<S: StateMachine> VsrEngine<S> {
         }
     }
 
-    fn send_withheld_transition(
-        &mut self,
-        actions: &mut Vec<VsrAction<S::Output>>,
-        signer: &impl ClaimSigner,
-    ) {
-        if !self.transition_withheld {
-            return;
-        }
-        let Some(msg) = self.build_epoch_transition_msg() else {
-            return;
-        };
-        self.transition_withheld = false;
-        let msg = VsrMessage::EpochTransition(Box::new(msg));
-        let peers: Vec<PeerId> = self.config.voters().to_vec();
-        for peer in peers {
-            if peer != self.local_id {
-                self.push_send(peer, msg.clone(), actions, signer);
-            }
-        }
-    }
-
     fn handle_tick(
         &mut self,
         now: SimInstant,
@@ -1048,7 +1077,6 @@ impl<S: StateMachine> VsrEngine<S> {
         match self.status {
             ReplicaStatus::Normal => {
                 if self.is_primary() {
-                    self.send_withheld_transition(actions, signer);
                     self.tick_primary(now, actions, signer);
                 } else if now.0.saturating_sub(self.last_primary_activity.0)
                     >= self.vsr_config.view_change_timeout_ms
@@ -1162,6 +1190,7 @@ impl<S: StateMachine> VsrEngine<S> {
                 read_seq: seq,
             };
             self.broadcast_to_backups(&hb, actions, signer);
+            self.resend_epoch_transition(actions, signer);
         }
     }
 
@@ -1498,6 +1527,10 @@ impl<S: StateMachine> VsrEngine<S> {
 
         if !self.config.contains(self.local_id) || !self.config.contains(sender) {
             return;
+        }
+
+        if let Some(epoch) = msg_epoch(&envelope.message) {
+            self.peer_epochs.insert(sender, epoch);
         }
 
         // If sender is lagging in an older epoch, help it catch up cleanly.
@@ -2968,6 +3001,11 @@ impl<S: StateMachine> VsrEngine<S> {
         signer: &impl ClaimSigner,
     ) {
         if msg.new_epoch <= self.epoch {
+            return;
+        }
+        // A replica that lost its state has to finish the recovery protocol first. A joining
+        // replica is also `Recovering`, but has no recovery nonce.
+        if self.status == ReplicaStatus::Recovering && self.recovery_nonce.is_some() {
             return;
         }
         let sender_authorized = self.config.contains(sender) || msg.new_config.contains(sender);

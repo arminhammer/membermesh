@@ -140,15 +140,13 @@ fn fail_and_compact(world: &mut VsrWorld) {
     cluster.compaction = Some(cluster.sim.compact_replica(&primary));
 }
 
-#[when(regex = r#"^snapshots start failing and replica "([^"]+)" joins the cluster$"#)]
-fn fail_and_join(world: &mut VsrWorld, name: String) {
-    snapshots_fail(world);
-    let cluster = journal_cluster(world);
+/// Adds journal replica `name` and proposes the configuration that makes it a voter.
+fn propose_join(cluster: &mut JournalCluster, name: &str) {
     let primary = cluster.sim.primary_name().expect("primary");
     let journal = JournalStateMachine::new(&cluster.fail);
     let joining = cluster
         .sim
-        .add_joining_replica(&name, journal)
+        .add_joining_replica(name, journal)
         .expect("join");
     let mut voters = cluster
         .sim
@@ -161,7 +159,36 @@ fn fail_and_join(world: &mut VsrWorld, name: String) {
     cluster
         .sim
         .propose_reconfiguration(&primary, ReplicaConfig::new(voters).expect("config"));
+}
+
+#[when(regex = r#"^snapshots start failing and replica "([^"]+)" joins the cluster$"#)]
+fn fail_and_join(world: &mut VsrWorld, name: String) {
+    snapshots_fail(world);
+    let cluster = journal_cluster(world);
+    propose_join(cluster, &name);
     cluster.sim.run_until_quiescent(5_000).expect("reconfigure");
+}
+
+#[when(regex = r#"^replica "([^"]+)" joins while cut off from the cluster$"#)]
+fn join_cut_off(world: &mut VsrWorld, name: String) {
+    let cluster = journal_cluster(world);
+    propose_join(cluster, &name);
+    cluster.sim.isolate(&name);
+    cluster.sim.run_until_quiescent(5_000).expect("reconfigure");
+}
+
+#[when("the journal cluster network heals")]
+fn heal_journal_network(world: &mut VsrWorld) {
+    let cluster = journal_cluster(world);
+    cluster.sim.heal_all();
+    // Long enough for many heartbeats and retransmissions.
+    cluster.sim.advance_by(10_000).expect("advance after heal");
+}
+
+#[then(regex = r#"^replica "([^"]+)" is in epoch (\d+)$"#)]
+fn then_epoch(world: &mut VsrWorld, name: String, epoch: u64) {
+    let engine = journal_cluster(world).sim.engine(&name).expect("replica");
+    assert_eq!(engine.epoch().0, epoch, "replica {name}");
 }
 
 #[then("the compaction fails with a state machine error")]

@@ -10,10 +10,13 @@
 
 use std::collections::BTreeMap;
 
+use membermesh::core::{ClaimSigner as _, SimInstant};
 use membermesh_vsr::{
-    CasCondition, ClientId, EpochNumber, FencingToken, GroupId, KvCommand, KvMutation, KvResponse,
-    LeaderOnlyStateMachine, OpNumber, RedbKvStateMachine, ReplicaConfig, ReplicaStatus, RequestId,
-    StateMachine, StateMachineError, ViewNumber, VsrConfig, VsrFaultProfile, VsrSimCluster,
+    CasCondition, ClientId, Ed25519Signer, Ed25519Verifier, EpochNumber, EpochTransitionMsg,
+    FencingToken, GroupId, KvCommand, KvMutation, KvResponse, LeaderOnlyStateMachine, OpNumber,
+    RedbKvStateMachine, ReplicaConfig, ReplicaStatus, RequestId, SignedVsrEnvelope, StateMachine,
+    StateMachineError, ViewNumber, VsrConfig, VsrEngine, VsrFaultProfile, VsrInput, VsrMessage,
+    VsrSimCluster,
 };
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -957,4 +960,41 @@ fn dst_redb_mvcc_kv_cross_view_catchup_produces_identical_fencing_tokens_and_sna
             .fencing_token,
         expected_token
     );
+}
+
+#[test]
+fn a_replica_that_lost_its_state_ignores_an_epoch_transition() {
+    let primary = Ed25519Signer::from_seed([1; 32]);
+    let wiped = Ed25519Signer::from_seed([2; 32]);
+    let config = ReplicaConfig::new(vec![primary.peer_id(), wiped.peer_id()]).expect("config");
+    let group = GroupId::from_label(b"dst-wiped-transition");
+    let mut engine = VsrEngine::new_recovering(
+        group,
+        wiped.peer_id(),
+        config.clone(),
+        VsrConfig::lan(),
+        LeaderOnlyStateMachine,
+        1,
+        SimInstant(0),
+    )
+    .expect("engine");
+    let transition = VsrMessage::EpochTransition(Box::new(EpochTransitionMsg {
+        new_epoch: EpochNumber(1),
+        new_config: config,
+        commit_op: OpNumber(0),
+        snapshot: Vec::new(),
+        snapshot_descriptor: None,
+        entries: Vec::new(),
+    }));
+    let envelope = SignedVsrEnvelope::sign(group, transition, &primary).expect("sign");
+
+    engine.handle_input(
+        SimInstant(1),
+        VsrInput::envelope(envelope),
+        &wiped,
+        &Ed25519Verifier,
+    );
+
+    assert_eq!(engine.status(), ReplicaStatus::Recovering);
+    assert_eq!(engine.epoch(), EpochNumber(0));
 }

@@ -71,3 +71,14 @@ Feature: Durable VSR WAL storage, atomic snapshots, and crash recovery
     When snapshots recover
     And the journal entries "d" are committed
     Then replica "r3" holds the journal "a,b,c,d"
+
+  @implemented
+  Scenario: A joining replica that misses the epoch transition still joins once the network heals
+    Given a simulated VSR cluster "r0,r1,r2" whose state snapshots can be made to fail
+    And the journal entries "a,b,c" are committed
+    When replica "r3" joins while cut off from the cluster
+    And the journal cluster network heals
+    And the journal entries "d" are committed
+    Then replica "r0" is in epoch 1
+    And replica "r3" is in epoch 1
+    And replica "r3" holds the journal "a,b,c,d"
