@@ -15,7 +15,12 @@ pub trait StateMachine: Send + Sync + 'static {
     fn apply(&mut self, token: FencingToken, command: &[u8]) -> Self::Output;
 
     /// Captures a deterministic snapshot of the full state-machine state.
-    fn snapshot(&self) -> Vec<u8>;
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateMachineError`] if the state cannot be read or serialized. The engine then
+    /// keeps its log: never return a partial or empty snapshot in place of an error.
+    fn snapshot(&self) -> Result<Vec<u8>, StateMachineError>;
 
     /// Restores state-machine state from a previously captured snapshot.
     ///
@@ -39,8 +44,8 @@ impl StateMachine for LeaderOnlyStateMachine {
         token
     }
 
-    fn snapshot(&self) -> Vec<u8> {
-        Vec::new()
+    fn snapshot(&self) -> Result<Vec<u8>, StateMachineError> {
+        Ok(Vec::new())
     }
 
     fn restore(&mut self, snapshot: &[u8]) -> Result<(), StateMachineError> {

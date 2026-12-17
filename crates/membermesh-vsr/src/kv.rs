@@ -558,12 +558,10 @@ impl StateMachine for RedbKvStateMachine {
         }
     }
 
-    fn snapshot(&self) -> Vec<u8> {
+    fn snapshot(&self) -> Result<Vec<u8>, StateMachineError> {
         let mut out = Vec::new();
-        if self.encode_snapshot(&mut out).is_err() {
-            return Vec::new();
-        }
-        out
+        self.encode_snapshot(&mut out)?;
+        Ok(out)
     }
 
     fn restore(&mut self, snapshot: &[u8]) -> Result<(), StateMachineError> {
@@ -1661,12 +1659,12 @@ mod tests {
                 tok(5),
                 &KvCommand::Compact { up_to_revision: 2 }.encode().unwrap(),
             );
-            sm.snapshot()
+            sm.snapshot().expect("snapshot")
         };
 
         // Reopen from disk and compare canonical snapshot + reader state.
         let disk_reopened = RedbKvStateMachine::open(&tmp.0).expect("reopen disk redb");
-        assert_eq!(disk_reopened.snapshot(), snap_bytes);
+        assert_eq!(disk_reopened.snapshot().expect("snapshot"), snap_bytes);
         assert_eq!(disk_reopened.reader().revision().unwrap(), 4);
         assert_eq!(disk_reopened.reader().compacted_revision().unwrap(), 2);
         assert_eq!(disk_reopened.reader().last_fencing_token().unwrap(), tok(5));
@@ -1674,7 +1672,7 @@ mod tests {
         // Restore into an independent in-memory DB.
         let mut target = RedbKvStateMachine::in_memory().expect("in_memory");
         target.restore(&snap_bytes).expect("restore");
-        assert_eq!(target.snapshot(), snap_bytes);
+        assert_eq!(target.snapshot().expect("snapshot"), snap_bytes);
         assert_eq!(
             target.reader().get(b"k-3").unwrap().unwrap().value,
             b"val-3"

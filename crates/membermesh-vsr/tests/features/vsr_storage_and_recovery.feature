@@ -46,3 +46,28 @@ Feature: Durable VSR WAL storage, atomic snapshots, and crash recovery
     When the WAL starts failing and a client proposes "lost=1"
     Then the proposal fails with a storage error instead of timing out
     And a later proposal is also refused with a storage error
+
+  @implemented
+  Scenario: A replica that cannot snapshot its state keeps its log
+    Given a simulated VSR cluster "r0,r1,r2" whose state snapshots can be made to fail
+    And the journal entries "a,b,c" are committed
+    When snapshots start failing and the primary compacts its log
+    Then the compaction fails with a state machine error
+    And the primary still holds 3 log entries and no snapshot
+
+  @implemented
+  Scenario: Automatic compaction is skipped while snapshots fail
+    Given a simulated VSR cluster "r0,r1,r2" compacting every 2 operations whose snapshots can be made to fail
+    When snapshots start failing
+    And the journal entries "a,b,c" are committed
+    Then the primary still holds 3 log entries and no snapshot
+
+  @implemented
+  Scenario: A joining replica is never handed an empty state in place of a failed snapshot
+    Given a simulated VSR cluster "r0,r1,r2" whose state snapshots can be made to fail
+    And the journal entries "a,b,c" are committed
+    When snapshots start failing and replica "r3" joins the cluster
+    Then replica "r3" has not applied any operation without its entries
+    When snapshots recover
+    And the journal entries "d" are committed
+    Then replica "r3" holds the journal "a,b,c,d"

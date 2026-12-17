@@ -1,6 +1,6 @@
 use crate::{
     CompactError, ConfigError, ProposeError, ReadError, ReconfigureError, RuntimeClosedError,
-    StorageError, TransportError,
+    StateMachineError, StorageError, TransportError,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -203,7 +203,7 @@ enum RuntimeCmd<O> {
         reply: oneshot::Sender<VsrStatusSnapshot>,
     },
     SnapshotBytes {
-        reply: oneshot::Sender<Vec<u8>>,
+        reply: oneshot::Sender<Result<Vec<u8>, StateMachineError>>,
     },
 }
 
@@ -743,15 +743,15 @@ impl<S: StateMachine> VsrRuntime<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeClosedError`] if the runtime has stopped.
-    pub async fn state_machine_snapshot(&self) -> Result<Vec<u8>, RuntimeClosedError> {
+    /// Returns [`ReadError`] if the runtime has stopped or the state machine cannot be read.
+    pub async fn state_machine_snapshot(&self) -> Result<Vec<u8>, ReadError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(InternalVsrMsg::Command(RuntimeCmd::SnapshotBytes {
                 reply: reply_tx,
             }))
-            .map_err(|_| RuntimeClosedError::closed())?;
-        reply_rx.await.map_err(|_| RuntimeClosedError::closed())
+            .map_err(|_| ReadError::closed())?;
+        Ok(reply_rx.await.map_err(|_| ReadError::closed())??)
     }
 
     /// Subscribes to [`VsrEvent`] notifications emitted by this runtime.
@@ -1241,7 +1241,14 @@ impl<S: StateMachine> ActorCtx<S> {
                 self.drive(VsrInput::ProposeReconfiguration { new_config });
             }
             RuntimeCmd::Compact { reply } => {
-                if let Some(snap) = self.engine.compact_now() {
+                let compacted = match self.engine.compact_now() {
+                    Ok(compacted) => compacted,
+                    Err(err) => {
+                        let _ = reply.send(Err(CompactError::from(err)));
+                        return;
+                    }
+                };
+                if let Some(snap) = compacted {
                     self.record_metrics();
                     if let Err(mpsc::error::SendError(StorageOp::Compact {
                         done: Some(reply),

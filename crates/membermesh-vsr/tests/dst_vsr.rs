@@ -31,8 +31,9 @@ impl StateMachine for KvStateMachine {
         Some(v.to_owned())
     }
 
-    fn snapshot(&self) -> Vec<u8> {
-        postcard::to_allocvec(&self.map).expect("serialize KV snapshot")
+    fn snapshot(&self) -> Result<Vec<u8>, StateMachineError> {
+        postcard::to_allocvec(&self.map)
+            .map_err(|err| StateMachineError::with_cause("failed to encode snapshot", err))
     }
 
     fn restore(&mut self, snapshot: &[u8]) -> Result<(), StateMachineError> {
@@ -264,13 +265,18 @@ fn dst_durable_crash_and_restart_preserves_state_and_safety() {
         cluster.advance_by(400).expect("heartbeat catch-up");
         cluster.run_until_quiescent(3_000).expect("settle batch2");
 
-        let ref_snap = cluster.engine("r0").unwrap().state_machine().snapshot();
+        let ref_snap = cluster
+            .engine("r0")
+            .unwrap()
+            .state_machine()
+            .snapshot()
+            .expect("snapshot");
         for name in ["r0", "r1", "r2", "r3", "r4"] {
             let eng = cluster.engine(name).unwrap();
             assert_eq!(eng.status(), ReplicaStatus::Normal);
             assert_eq!(eng.commit_op(), OpNumber(7), "seed {seed} replica {name}");
             assert_eq!(
-                eng.state_machine().snapshot(),
+                eng.state_machine().snapshot().expect("snapshot"),
                 ref_snap,
                 "seed {seed} snapshot mismatch on {name}"
             );
@@ -316,8 +322,13 @@ fn dst_wiped_replica_recovers_via_vsr_recovery_and_becomes_primary() {
         assert_eq!(r1.commit_op(), OpNumber(3));
         assert_eq!(cluster.recovery_count("r1"), 1);
         assert_eq!(
-            r1.state_machine().snapshot(),
-            cluster.engine("r0").unwrap().state_machine().snapshot()
+            r1.state_machine().snapshot().expect("snapshot"),
+            cluster
+                .engine("r0")
+                .unwrap()
+                .state_machine()
+                .snapshot()
+                .expect("snapshot")
         );
 
         // Crash r0; recovered r1 leads view 1 and commits k4=v4 safely.
@@ -333,7 +344,8 @@ fn dst_wiped_replica_recovers_via_vsr_recovery_and_becomes_primary() {
             let eng = cluster.engine(name).unwrap();
             assert_eq!(eng.commit_op(), OpNumber(4));
             let kv: BTreeMap<String, String> =
-                postcard::from_bytes(&eng.state_machine().snapshot()).expect("kv");
+                postcard::from_bytes(&eng.state_machine().snapshot().expect("snapshot"))
+                    .expect("kv");
             assert_eq!(kv.get("k1").map(String::as_str), Some("v1b"));
             assert_eq!(kv.get("k4").map(String::as_str), Some("v4"));
         }
@@ -373,11 +385,16 @@ fn dst_compacted_primary_catches_up_lagging_backup_via_snapshot() {
             .run_until_quiescent(2_000)
             .expect("r2 catches up via snapshot");
 
-        let r0_snap = cluster.engine("r0").unwrap().state_machine().snapshot();
+        let r0_snap = cluster
+            .engine("r0")
+            .unwrap()
+            .state_machine()
+            .snapshot()
+            .expect("snapshot");
         let r2 = cluster.engine("r2").unwrap();
         assert!(r2.snapshot_op() >= OpNumber(5));
         assert_eq!(r2.commit_op(), OpNumber(6));
-        assert_eq!(r2.state_machine().snapshot(), r0_snap);
+        assert_eq!(r2.state_machine().snapshot().expect("snapshot"), r0_snap);
     }
 }
 
@@ -426,6 +443,7 @@ fn dst_chunked_snapshot_catchup_under_packet_loss_and_reordering() {
                 .unwrap()
                 .state_machine()
                 .snapshot()
+                .expect("snapshot")
                 .len()
                 > 16 * 1024
         );
@@ -452,7 +470,7 @@ fn dst_chunked_snapshot_catchup_under_packet_loss_and_reordering() {
 
         let primary = cluster.primary_name().expect("active primary");
         let p_eng = cluster.engine(&primary).unwrap();
-        let ref_snap = p_eng.state_machine().snapshot();
+        let ref_snap = p_eng.state_machine().snapshot().expect("snapshot");
         let r2 = cluster.engine("r2").unwrap();
         assert!(
             r2.snapshot_op() >= OpNumber(8),
@@ -463,7 +481,11 @@ fn dst_chunked_snapshot_catchup_under_packet_loss_and_reordering() {
         );
         assert_eq!(r2.commit_op(), p_eng.commit_op(), "seed {seed}");
         assert!(r2.commit_op() >= OpNumber(9), "seed {seed}");
-        assert_eq!(r2.state_machine().snapshot(), ref_snap, "seed {seed}");
+        assert_eq!(
+            r2.state_machine().snapshot().expect("snapshot"),
+            ref_snap,
+            "seed {seed}"
+        );
     }
 }
 
@@ -498,6 +520,7 @@ fn dst_chunked_snapshot_wiped_recovery_and_epoch_reconfiguration() {
             .unwrap()
             .state_machine()
             .snapshot()
+            .expect("snapshot")
             .len()
             > 12 * 1024
     );
@@ -511,12 +534,17 @@ fn dst_chunked_snapshot_wiped_recovery_and_epoch_reconfiguration() {
         .run_until_quiescent(5_000)
         .expect("r1 multi-chunk recovery");
 
-    let r0_snap = cluster.engine("r0").unwrap().state_machine().snapshot();
+    let r0_snap = cluster
+        .engine("r0")
+        .unwrap()
+        .state_machine()
+        .snapshot()
+        .expect("snapshot");
     let r1 = cluster.engine("r1").unwrap();
     assert_eq!(r1.status(), ReplicaStatus::Normal);
     assert_eq!(r1.snapshot_op(), OpNumber(6));
     assert_eq!(r1.commit_op(), OpNumber(6));
-    assert_eq!(r1.state_machine().snapshot(), r0_snap);
+    assert_eq!(r1.state_machine().snapshot().expect("snapshot"), r0_snap);
 
     // 2. Epoch reconfiguration adding 4th voter over multi-chunk EpochTransition transfer.
     let r3_id = cluster
@@ -533,7 +561,7 @@ fn dst_chunked_snapshot_wiped_recovery_and_epoch_reconfiguration() {
     assert_eq!(r3.epoch().0, 1);
     assert_eq!(r3.status(), ReplicaStatus::Normal);
     assert_eq!(r3.commit_op(), OpNumber(7));
-    assert_eq!(r3.state_machine().snapshot(), r0_snap);
+    assert_eq!(r3.state_machine().snapshot().expect("snapshot"), r0_snap);
 }
 
 #[test]
@@ -580,11 +608,16 @@ fn dst_chunked_snapshot_view_change_start_view() {
         .run_until_quiescent(2_000)
         .expect("commit in view 1");
 
-    let r1_snap = cluster.engine("r1").unwrap().state_machine().snapshot();
+    let r1_snap = cluster
+        .engine("r1")
+        .unwrap()
+        .state_machine()
+        .snapshot()
+        .expect("snapshot");
     let r2 = cluster.engine("r2").unwrap();
     assert!(r2.snapshot_op() >= OpNumber(6));
     assert_eq!(r2.commit_op(), OpNumber(7));
-    assert_eq!(r2.state_machine().snapshot(), r1_snap);
+    assert_eq!(r2.state_machine().snapshot().expect("snapshot"), r1_snap);
 }
 
 #[test]
@@ -738,7 +771,10 @@ fn dst_redb_mvcc_kv_replication_cas_failover_and_streaming_compaction() {
 
     let r1_sm = cluster.engine("r1").unwrap().state_machine();
     let r2_sm = cluster.engine("r2").unwrap().state_machine();
-    assert_eq!(r2_sm.snapshot(), r1_sm.snapshot());
+    assert_eq!(
+        r2_sm.snapshot().expect("snapshot"),
+        r1_sm.snapshot().expect("snapshot")
+    );
 
     let r2_reader = r2_sm.reader();
     assert_eq!(
@@ -808,9 +844,19 @@ fn dst_redb_mvcc_kv_wiped_recovery_and_epoch_reconfiguration() {
         .run_until_quiescent(5_000)
         .expect("r1 multi-chunk redb recovery");
 
-    let r0_snap = cluster.engine("r0").unwrap().state_machine().snapshot();
+    let r0_snap = cluster
+        .engine("r0")
+        .unwrap()
+        .state_machine()
+        .snapshot()
+        .expect("snapshot");
     assert_eq!(
-        cluster.engine("r1").unwrap().state_machine().snapshot(),
+        cluster
+            .engine("r1")
+            .unwrap()
+            .state_machine()
+            .snapshot()
+            .expect("snapshot"),
         r0_snap
     );
 
@@ -831,7 +877,7 @@ fn dst_redb_mvcc_kv_wiped_recovery_and_epoch_reconfiguration() {
     let r3 = cluster.engine("r3").unwrap();
     assert_eq!(r3.epoch().0, 1);
     assert_eq!(r3.status(), ReplicaStatus::Normal);
-    assert_eq!(r3.state_machine().snapshot(), r0_snap);
+    assert_eq!(r3.state_machine().snapshot().expect("snapshot"), r0_snap);
 }
 
 #[test]
@@ -878,9 +924,15 @@ fn dst_redb_mvcc_kv_cross_view_catchup_produces_identical_fencing_tokens_and_sna
     assert_eq!(e2.view(), e0.view());
     assert_eq!(e2.commit_op(), OpNumber(1));
 
-    let expected_snap = e0.state_machine().snapshot();
-    assert_eq!(e1.state_machine().snapshot(), expected_snap);
-    assert_eq!(e2.state_machine().snapshot(), expected_snap);
+    let expected_snap = e0.state_machine().snapshot().expect("snapshot");
+    assert_eq!(
+        e1.state_machine().snapshot().expect("snapshot"),
+        expected_snap
+    );
+    assert_eq!(
+        e2.state_machine().snapshot().expect("snapshot"),
+        expected_snap
+    );
 
     let expected_token = FencingToken {
         epoch: EpochNumber(0),

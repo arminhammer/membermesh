@@ -7,6 +7,7 @@
 )]
 
 mod redb_kv;
+mod snapshot_failure;
 mod storage_recovery;
 mod vsr_live;
 
@@ -55,6 +56,7 @@ pub struct VsrWorld {
     pub kv_dirs: BTreeMap<String, redb_kv::KvNodeTempDir>,
     pub wal_fault: Option<Arc<AtomicBool>>,
     pub proposal_errors: Vec<membermesh_vsr::ProposeError>,
+    pub journal: Option<snapshot_failure::JournalCluster>,
 }
 
 impl std::fmt::Debug for VsrWorld {

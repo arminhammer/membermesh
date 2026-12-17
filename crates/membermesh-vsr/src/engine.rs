@@ -1,4 +1,6 @@
-use crate::{ConfigError, EngineError, ProposeError, ReadError, ReconfigureError};
+use crate::{
+    ConfigError, EngineError, ProposeError, ReadError, ReconfigureError, StateMachineError,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -334,6 +336,8 @@ pub struct VsrEngine<S: StateMachine> {
     start_view_change_votes: BTreeMap<ViewNumber, BTreeSet<PeerId>>,
     do_view_change_msgs: BTreeMap<ViewNumber, BTreeMap<PeerId, DoViewChangeMsg>>,
     pending_reconfig: Option<OpNumber>,
+    /// An epoch transition could not be built, so the primary still owes it to the voters.
+    transition_withheld: bool,
     next_read_seq: u64,
     pending_reads: BTreeMap<u64, PendingRead>,
     lease_probes: BTreeMap<u64, LeaseProbeRound>,
@@ -398,6 +402,7 @@ impl<S: StateMachine> VsrEngine<S> {
             start_view_change_votes: BTreeMap::new(),
             do_view_change_msgs: BTreeMap::new(),
             pending_reconfig: None,
+            transition_withheld: false,
             next_read_seq: 0,
             pending_reads: BTreeMap::new(),
             lease_probes: BTreeMap::new(),
@@ -457,6 +462,7 @@ impl<S: StateMachine> VsrEngine<S> {
             start_view_change_votes: BTreeMap::new(),
             do_view_change_msgs: BTreeMap::new(),
             pending_reconfig: None,
+            transition_withheld: false,
             next_read_seq: 0,
             pending_reads: BTreeMap::new(),
             lease_probes: BTreeMap::new(),
@@ -616,6 +622,7 @@ impl<S: StateMachine> VsrEngine<S> {
             start_view_change_votes: BTreeMap::new(),
             do_view_change_msgs: BTreeMap::new(),
             pending_reconfig,
+            transition_withheld: false,
             next_read_seq: 0,
             pending_reads: BTreeMap::new(),
             lease_probes: BTreeMap::new(),
@@ -652,14 +659,19 @@ impl<S: StateMachine> VsrEngine<S> {
 
     /// Compacts all applied log entries up through `applied_op` into a [`SnapshotRecord`].
     ///
-    /// Returns `None` if no new operations have been applied since `snapshot_op`.
-    #[must_use]
-    pub fn compact_now(&mut self) -> Option<SnapshotRecord> {
+    /// Returns `Ok(None)` if no new operations have been applied since `snapshot_op`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateMachineError`] if the state machine cannot produce a snapshot. The log and
+    /// the previous snapshot are left unchanged.
+    pub fn compact_now(&mut self) -> Result<Option<SnapshotRecord>, StateMachineError> {
         if self.applied_op <= self.snapshot_op {
-            return None;
+            return Ok(None);
         }
+        // Take the snapshot before changing anything, so a failure leaves the log intact.
+        let raw = self.state_machine.snapshot()?;
         self.snapshot_op = self.applied_op;
-        let raw = self.state_machine.snapshot();
         let chunk_size = u32::try_from(self.vsr_config.snapshot_chunk_bytes).unwrap_or(u32::MAX);
         let desc = SnapshotDescriptor::from_bytes(self.snapshot_op, self.epoch, &raw, chunk_size);
         let arc_bytes: Arc<[u8]> = Arc::from(raw.clone());
@@ -668,7 +680,7 @@ impl<S: StateMachine> VsrEngine<S> {
         self.snapshot_bytes = arc_bytes;
         self.snapshot_descriptor = Some(desc);
         self.log.retain(|&op, _| op > self.snapshot_op);
-        Some(SnapshotRecord {
+        Ok(Some(SnapshotRecord {
             epoch: self.epoch,
             view: self.view,
             last_normal_view: self.last_normal_view,
@@ -676,7 +688,7 @@ impl<S: StateMachine> VsrEngine<S> {
             config: self.config.clone(),
             snapshot_op: self.snapshot_op,
             snapshot: raw,
-        })
+        }))
     }
 
     fn snapshot_wire_payload(&self) -> (Option<Vec<u8>>, Option<SnapshotDescriptor>) {
@@ -702,8 +714,18 @@ impl<S: StateMachine> VsrEngine<S> {
         }
     }
 
-    fn build_epoch_transition_msg(&mut self) -> EpochTransitionMsg {
-        let raw = self.state_machine.snapshot();
+    /// Returns `None` if the state machine cannot produce a snapshot. Nothing is sent then: an
+    /// empty payload would replace the receiver's state. The primary sends it on a later tick,
+    /// because a joining replica has no way to ask for it.
+    fn build_epoch_transition_msg(&mut self) -> Option<EpochTransitionMsg> {
+        let raw = match self.state_machine.snapshot() {
+            Ok(raw) => raw,
+            Err(err) => {
+                warn!("vsr epoch transition withheld: {err}");
+                self.transition_withheld = true;
+                return None;
+            }
+        };
         let chunk_size = u32::try_from(self.vsr_config.snapshot_chunk_bytes).unwrap_or(u32::MAX);
         let desc = SnapshotDescriptor::from_bytes(self.commit_op, self.epoch, &raw, chunk_size);
         let arc_bytes: Arc<[u8]> = Arc::from(raw.clone());
@@ -716,14 +738,14 @@ impl<S: StateMachine> VsrEngine<S> {
         let entries =
             cap_entries_to_budget(self.log_entries(), self.vsr_config.max_frame_bytes / 2);
 
-        EpochTransitionMsg {
+        Some(EpochTransitionMsg {
             new_epoch: self.epoch,
             new_config: self.config.clone(),
             commit_op: self.commit_op,
             snapshot,
             snapshot_descriptor: Some(desc),
             entries,
-        }
+        })
     }
 
     fn install_snapshot_if_newer(
@@ -969,6 +991,27 @@ impl<S: StateMachine> VsrEngine<S> {
         }
     }
 
+    fn send_withheld_transition(
+        &mut self,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        if !self.transition_withheld {
+            return;
+        }
+        let Some(msg) = self.build_epoch_transition_msg() else {
+            return;
+        };
+        self.transition_withheld = false;
+        let msg = VsrMessage::EpochTransition(Box::new(msg));
+        let peers: Vec<PeerId> = self.config.voters().to_vec();
+        for peer in peers {
+            if peer != self.local_id {
+                self.push_send(peer, msg.clone(), actions, signer);
+            }
+        }
+    }
+
     fn handle_tick(
         &mut self,
         now: SimInstant,
@@ -1005,6 +1048,7 @@ impl<S: StateMachine> VsrEngine<S> {
         match self.status {
             ReplicaStatus::Normal => {
                 if self.is_primary() {
+                    self.send_withheld_transition(actions, signer);
                     self.tick_primary(now, actions, signer);
                 } else if now.0.saturating_sub(self.last_primary_activity.0)
                     >= self.vsr_config.view_change_timeout_ms
@@ -1458,8 +1502,10 @@ impl<S: StateMachine> VsrEngine<S> {
 
         // If sender is lagging in an older epoch, help it catch up cleanly.
         if msg_epoch(&envelope.message).is_some_and(|e| e < self.epoch) {
-            let sync_msg = VsrMessage::EpochTransition(Box::new(self.build_epoch_transition_msg()));
-            self.push_send(sender, sync_msg, actions, signer);
+            if let Some(msg) = self.build_epoch_transition_msg() {
+                let sync_msg = VsrMessage::EpochTransition(Box::new(msg));
+                self.push_send(sender, sync_msg, actions, signer);
+            }
             return;
         }
 
@@ -1683,15 +1729,16 @@ impl<S: StateMachine> VsrEngine<S> {
                 }
             }
             if epoch_changed {
-                let trans_msg =
-                    VsrMessage::EpochTransition(Box::new(self.build_epoch_transition_msg()));
-                for &peer in self.config.voters() {
-                    if peer != self.local_id {
-                        sends.push(DeferredSend {
-                            to: peer,
-                            message: trans_msg.clone(),
-                            require_same_epoch_view: None,
-                        });
+                if let Some(msg) = self.build_epoch_transition_msg() {
+                    let trans_msg = VsrMessage::EpochTransition(Box::new(msg));
+                    for &peer in self.config.voters() {
+                        if peer != self.local_id {
+                            sends.push(DeferredSend {
+                                to: peer,
+                                message: trans_msg.clone(),
+                                require_same_epoch_view: None,
+                            });
+                        }
                     }
                 }
                 if let Ok(ann) = SignedLeaderAnnouncement::sign(
@@ -2326,14 +2373,16 @@ impl<S: StateMachine> VsrEngine<S> {
             .collect();
 
         if epoch_changed {
-            let trans = VsrMessage::EpochTransition(Box::new(self.build_epoch_transition_msg()));
-            for &peer in self.config.voters() {
-                if peer != self.local_id {
-                    sends.push(DeferredSend {
-                        to: peer,
-                        message: trans.clone(),
-                        require_same_epoch_view: None,
-                    });
+            if let Some(msg) = self.build_epoch_transition_msg() {
+                let trans = VsrMessage::EpochTransition(Box::new(msg));
+                for &peer in self.config.voters() {
+                    if peer != self.local_id {
+                        sends.push(DeferredSend {
+                            to: peer,
+                            message: trans.clone(),
+                            require_same_epoch_view: None,
+                        });
+                    }
                 }
             }
         } else if prev_epoch == self.epoch && self.config.len() == 1 {
@@ -3450,9 +3499,12 @@ impl<S: StateMachine> VsrEngine<S> {
         if self.vsr_config.snapshot_interval_ops > 0
             && self.applied_op.0.saturating_sub(self.snapshot_op.0)
                 >= self.vsr_config.snapshot_interval_ops
-            && let Some(snap) = self.compact_now()
         {
-            actions.push(VsrAction::Compact(Box::new(snap)));
+            match self.compact_now() {
+                Ok(Some(snap)) => actions.push(VsrAction::Compact(Box::new(snap))),
+                Ok(None) => {}
+                Err(err) => warn!("vsr compaction skipped: {err}"),
+            }
         }
     }
 

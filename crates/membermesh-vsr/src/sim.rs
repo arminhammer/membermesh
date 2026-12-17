@@ -1,4 +1,4 @@
-use crate::{ConfigError, EngineError, ProposeError, ReadError};
+use crate::{CompactError, ConfigError, EngineError, ProposeError, ReadError};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap},
@@ -337,14 +337,13 @@ impl<S: StateMachine> VsrSimCluster<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError`] if `name` is missing or snapshot persistence fails.
-    pub fn compact_replica(&mut self, name: &str) -> Result<bool, EngineError> {
+    /// Returns [`CompactError`] if `name` is unknown, the snapshot cannot be produced, or it cannot
+    /// be persisted.
+    pub fn compact_replica(&mut self, name: &str) -> Result<bool, CompactError> {
         let Some(rep) = self.replicas.get_mut(name) else {
-            return Err(EngineError::from(ConfigError::invalid(format!(
-                "unknown replica `{name}`"
-            ))));
+            return Err(CompactError::unknown_replica(name));
         };
-        let Some(snap) = rep.engine.compact_now() else {
+        let Some(snap) = rep.engine.compact_now()? else {
             return Ok(false);
         };
         rep.storage.save_snapshot(&snap)?;
@@ -849,7 +848,9 @@ impl<S: StateMachine> VsrSimCluster<S> {
         for rep in self.replicas.values() {
             if !rep.crashed && rep.engine.status() == ReplicaStatus::Normal {
                 let op = rep.engine.applied_op();
-                let snap = rep.engine.state_machine().snapshot();
+                let Ok(snap) = rep.engine.state_machine().snapshot() else {
+                    continue;
+                };
                 if let Some((other_name, other_snap)) = sm_by_op.get(&op) {
                     if other_snap != &snap {
                         return Err(format!(

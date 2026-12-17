@@ -332,7 +332,7 @@ async fn assert_live_kv_converged_and_reopen(world: &mut VsrWorld) {
     // Reopen each node's on-disk redb database independently and verify durable state.
     for path in db_paths {
         let reopened = RedbKvStateMachine::open(&path).expect("reopen disk redb");
-        assert_eq!(reopened.snapshot(), ref_snap);
+        assert_eq!(reopened.snapshot().expect("snapshot"), ref_snap);
         let reader = reopened.reader();
         assert_eq!(reader.get(b"user/alice").unwrap().unwrap().value, b"v3");
         assert_eq!(
@@ -466,7 +466,7 @@ async fn assert_live_kv_streamed_restore_on_disk(world: &mut VsrWorld) {
     shutdown_kv_cluster(world).await;
 
     let reopened = RedbKvStateMachine::open(&r2_db_path).expect("reopen r2 disk redb");
-    assert_eq!(reopened.snapshot(), expected_snap);
+    assert_eq!(reopened.snapshot().expect("snapshot"), expected_snap);
     let reader = reopened.reader();
     assert_eq!(
         reader.get(b"tail/cas").unwrap().unwrap().value,

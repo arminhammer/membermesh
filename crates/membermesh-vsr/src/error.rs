@@ -734,6 +734,8 @@ impl RuntimeClosedError {
 pub(crate) enum CompactKind {
     Closed,
     Storage,
+    StateMachine,
+    UnknownReplica(String),
 }
 
 impl fmt::Display for CompactKind {
@@ -741,6 +743,8 @@ impl fmt::Display for CompactKind {
         match self {
             Self::Closed => f.write_str("VSR runtime is closed"),
             Self::Storage => f.write_str("VSR compaction could not be persisted"),
+            Self::StateMachine => f.write_str("VSR state machine could not produce a snapshot"),
+            Self::UnknownReplica(name) => write!(f, "unknown replica `{name}`"),
         }
     }
 }
@@ -756,10 +760,26 @@ impl CompactError {
         Self::new(CompactKind::Closed)
     }
 
+    pub(crate) fn unknown_replica(name: &str) -> Self {
+        Self::new(CompactKind::UnknownReplica(name.to_owned()))
+    }
+
     /// Whether durable storage failed.
     #[must_use]
     pub const fn is_storage(&self) -> bool {
         matches!(self.kind, CompactKind::Storage)
+    }
+
+    /// Whether the state machine could not produce a snapshot. The log is left unchanged.
+    #[must_use]
+    pub const fn is_state_machine(&self) -> bool {
+        matches!(self.kind, CompactKind::StateMachine)
+    }
+}
+
+impl From<StateMachineError> for CompactError {
+    fn from(err: StateMachineError) -> Self {
+        Self::caused_by(CompactKind::StateMachine, err)
     }
 }
 

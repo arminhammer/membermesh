@@ -773,8 +773,9 @@ impl StateMachine for BlobKvStateMachine {
         }
     }
 
-    fn snapshot(&self) -> Vec<u8> {
-        postcard::to_allocvec(&self.entries).expect("encode blob snapshot")
+    fn snapshot(&self) -> Result<Vec<u8>, StateMachineError> {
+        postcard::to_allocvec(&self.entries)
+            .map_err(|err| StateMachineError::with_cause("failed to encode snapshot", err))
     }
 
     fn restore(&mut self, snapshot: &[u8]) -> Result<(), StateMachineError> {
