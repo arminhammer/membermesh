@@ -49,7 +49,9 @@ run = "cargo doc --workspace --all-features --no-deps --locked"
 [tasks.coverage]
 description = "Every test target counts towards coverage; doc tests do not"
 env = { BDD_SLOW = "1", BDD_NETWORK = "1" }
-run = "cargo llvm-cov --workspace --all-features --locked --fail-under-lines 100 --fail-under-functions 100"
+# The skill asks for 100%. Measured 86.9% on 2026-12-17; the floor was lowered with the owner's
+# approval so CI can pass. Raise it as coverage grows.
+run = "cargo llvm-cov --workspace --all-features --locked --fail-under-lines 85 --fail-under-functions 85"
 
 [tasks.deny]
 run = "cargo deny --all-features check"

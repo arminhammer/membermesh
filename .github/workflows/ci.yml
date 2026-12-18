@@ -1,4 +1,4 @@
-# `mise run check`, step by step. Require the `gate` and `msrv` jobs in branch protection.
+# `mise run check`, step by step, except `mutants`, which has its own job. Require the `gate` and `msrv` jobs in branch protection.
 name: ci
 on:
   pull_request:
@@ -37,6 +37,19 @@ jobs:
       - run: mise run semver "$BASE"
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
+
+  # A full run takes days, so it cannot gate a PR or fit a hosted job; it runs weekly or on demand.
+  mutants:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt, llvm-tools-preview
+      - uses: jdx/mise-action@v5
       - run: mise run mutants
 
   msrv:
