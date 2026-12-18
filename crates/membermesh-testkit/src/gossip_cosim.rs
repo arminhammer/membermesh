@@ -120,14 +120,20 @@ pub struct GossipCosimCluster {
     queue: BinaryHeap<Reverse<TimedCosimItem>>,
 }
 
+impl std::fmt::Debug for GossipCosimCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GossipCosimCluster").finish_non_exhaustive()
+    }
+}
+
 impl GossipCosimCluster {
     /// Builds an `N`-node cluster where all peers subscribe to a single `iroh-gossip`
     /// topic (default `HyParView` active view = 5) and join sequentially.
     ///
     /// # Errors
     ///
-    /// Returns [`membermesh::core::CoreError`] if engine initialization fails.
-    pub fn new(count: usize, seed: u64) -> Result<Self, membermesh::core::CoreError> {
+    /// Returns [`membermesh::core::FoundingError`] if engine initialization fails.
+    pub fn new(count: usize, seed: u64) -> Result<Self, membermesh::core::FoundingError> {
         let mut rng = StdRng::seed_from_u64(seed);
         let topic = TopicId::from_bytes([0x77; 32]);
         let base_instant = N0Instant::now();
@@ -150,8 +156,9 @@ impl GossipCosimCluster {
             let signer = TestSigner::from_name(&label);
             let peer_id = signer.peer_id();
             let init = LocalNodeInit {
-                session_id: SessionId(u64::try_from(idx + 1).unwrap_or(1)),
-                joined_at_unix_ms: 1_700_000_000_000 + u64::try_from(idx * 100).unwrap_or(0),
+                session_id: SessionId(u64::try_from(idx.saturating_add(1)).unwrap_or(1)),
+                joined_at_unix_ms: 1_700_000_000_000_u64
+                    .saturating_add(u64::try_from(idx.saturating_mul(100)).unwrap_or(0)),
                 metadata: MemberMetadata::default(),
                 addr_hint: None,
                 admission_token: None,
@@ -256,7 +263,9 @@ impl GossipCosimCluster {
     }
 
     fn n0_now(&self) -> N0Instant {
-        self.base_instant + Duration::from_millis(self.now.0)
+        self.base_instant
+            .checked_add(Duration::from_millis(self.now.0))
+            .unwrap_or(self.base_instant)
     }
 
     fn process_event(&mut self, event: CosimEvent) {

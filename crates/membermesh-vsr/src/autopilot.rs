@@ -1,3 +1,5 @@
+use crate::{ConfigError, WireError};
+use membermesh::ClosedError;
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -6,12 +8,16 @@ use std::{
 use membermesh::core::{MemberMetadata, MemberStatus, MemberView, PeerAge, PeerId};
 use membermesh::{IrohVerifier, MemberMesh};
 
-use crate::{GroupId, ReplicaConfig, SignedLeaderAnnouncement, VsrError};
+use crate::{GroupId, ReplicaConfig, SignedLeaderAnnouncement};
 
 const LEADER_ANNOUNCEMENT_MAGIC: &[u8; 4] = b"MVLA";
 
 /// Configuration controlling automated SWIM-to-VSR voter committee management.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a configuration record callers build field by field"
+)]
 pub struct AutopilotConfig {
     /// Target odd number of VSR voters (`1`, `3`, `5`, ...).
     pub target_voters: usize,
@@ -42,15 +48,15 @@ impl AutopilotConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::InvalidConfiguration`] if `target_voters` is even/zero or `min_quorum` exceeds `target_voters`.
-    pub fn validate(&self) -> Result<(), VsrError> {
+    /// Returns [`ConfigError`] if `target_voters` is even/zero or `min_quorum` exceeds `target_voters`.
+    pub fn validate(&self) -> Result<(), ConfigError> {
         if self.target_voters == 0 || self.target_voters.is_multiple_of(2) {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "AutopilotConfig::target_voters must be a positive odd number".to_owned(),
             ));
         }
         if self.min_quorum == 0 || self.min_quorum > self.target_voters {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "AutopilotConfig::min_quorum must be within 1..=target_voters".to_owned(),
             ));
         }
@@ -62,15 +68,19 @@ impl AutopilotConfig {
 ///
 /// # Errors
 ///
-/// Returns [`VsrError`] if serialization or metadata size limits fail.
+/// Returns [`WireError`] if serialization or metadata size limits fail.
 pub fn encode_leader_announcement_metadata(
     ann: &SignedLeaderAnnouncement,
-) -> Result<MemberMetadata, VsrError> {
+) -> Result<MemberMetadata, WireError> {
     let encoded = ann.encode(membermesh::core::MAX_METADATA_BYTES)?;
-    let mut buf = Vec::with_capacity(LEADER_ANNOUNCEMENT_MAGIC.len() + encoded.len());
+    let mut buf = Vec::with_capacity(
+        LEADER_ANNOUNCEMENT_MAGIC
+            .len()
+            .saturating_add(encoded.len()),
+    );
     buf.extend_from_slice(LEADER_ANNOUNCEMENT_MAGIC);
     buf.extend_from_slice(&encoded);
-    MemberMetadata::try_new(buf).map_err(|err| VsrError::Encode(err.to_string()))
+    MemberMetadata::try_new(buf).map_err(WireError::encode)
 }
 
 /// Decodes and cryptographically verifies a VSR leader announcement stored in [`MemberMetadata`].
@@ -91,15 +101,12 @@ pub fn decode_leader_announcement_metadata(
 ///
 /// # Errors
 ///
-/// Returns [`VsrError::Transport`] if querying the local [`MemberMesh`] actor fails.
+/// Returns [`ClosedError`] if querying the local [`MemberMesh`] actor fails.
 pub async fn discover_vsr_leader(
     mesh: &MemberMesh,
     group_id: GroupId,
-) -> Result<Option<SignedLeaderAnnouncement>, VsrError> {
-    let members = mesh
-        .members()
-        .await
-        .map_err(|err| VsrError::Transport(err.to_string()))?;
+) -> Result<Option<SignedLeaderAnnouncement>, ClosedError> {
+    let members = mesh.members().await?;
     Ok(members
         .into_iter()
         .filter_map(|m| decode_leader_announcement_metadata(&m.metadata))
@@ -174,7 +181,6 @@ pub fn compute_autopilot_step(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use iroh::SecretKey;
     use membermesh::IrohSigner;

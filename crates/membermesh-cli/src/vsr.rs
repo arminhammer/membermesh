@@ -102,6 +102,116 @@ pub(crate) enum ReplCommand {
     Quit,
 }
 
+/// Restores the engine from `storage`, or starts it fresh as the founder or a joining spare.
+fn open_engine(
+    storage: &FileWalStorage,
+    sm: RedbKvStateMachine,
+    group_id: GroupId,
+    local_peer: PeerId,
+    vsr_config: VsrConfig,
+    founder: bool,
+) -> Result<VsrEngine<RedbKvStateMachine>> {
+    let persisted = storage.load().context("load persisted VSR WAL")?;
+    let engine = if let Some(state) = persisted {
+        VsrEngine::from_persisted(group_id, local_peer, vsr_config, sm, state, SimInstant(0))
+            .context("restore VsrEngine from persisted WAL/snapshot")?
+    } else if founder {
+        VsrEngine::new(
+            group_id,
+            local_peer,
+            ReplicaConfig::new(vec![local_peer])?,
+            vsr_config,
+            sm,
+            SimInstant(0),
+        )
+        .context("initialize founding VsrEngine")?
+    } else {
+        VsrEngine::new_joining(
+            group_id,
+            local_peer,
+            ReplicaConfig::new(vec![local_peer])?,
+            vsr_config,
+            sm,
+            SimInstant(0),
+        )
+        .context("initialize joining VsrEngine")?
+    };
+    Ok(engine)
+}
+
+fn print_banner(
+    args: &VsrArgs,
+    endpoint: &Endpoint,
+    group_id: GroupId,
+    resumed_from_disk: bool,
+    autopilot: &AutopilotConfig,
+) -> Result<()> {
+    let ticket = encode_ticket(&endpoint.addr()).context("encode bootstrap ticket")?;
+    let role_mode = if resumed_from_disk {
+        "resumed from disk WAL + redb snapshot"
+    } else if args.founder {
+        "founding 1-voter primary"
+    } else {
+        "joining spare (waiting for Autopilot promotion)"
+    };
+    println!("Node ID:   {}", endpoint.id());
+    println!("Group ID:  {group_id:?} (topic {:?})", args.topic);
+    println!("Data Dir:  {}", args.data_dir.display());
+    println!("VSR Mode:  {role_mode}");
+    println!(
+        "Autopilot: target_voters={}, min_quorum={}",
+        autopilot.target_voters, autopilot.min_quorum
+    );
+    println!("Bootstrap: --bootstrap {ticket}");
+    if args.auto_discover {
+        println!(
+            "Discovery: enabled (UDP multicast {DEFAULT_MULTICAST_ADDR}:{DEFAULT_DISCOVERY_PORT})"
+        );
+    } else {
+        println!("Discovery: disabled (pass --auto-discover to enable LAN multicast)");
+    }
+    print_repl_help();
+    Ok(())
+}
+
+/// Reads commands until `quit`, end of input or Ctrl+C, printing VSR events as they arrive.
+async fn run_repl(store: &VsrKvStore, runtime: &VsrRuntime<RedbKvStateMachine>, mesh: &MemberMesh) {
+    let mut vsr_events = runtime.subscribe();
+    let mut stdin_rx = spawn_stdin_reader();
+    print_prompt();
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("\nCtrl+C received, shutting down VSR node...");
+                break;
+            }
+            maybe_line = stdin_rx.recv() => {
+                let Some(line) = maybe_line else {
+                    break;
+                };
+                match parse_repl_command(&line) {
+                    Ok(Some(ReplCommand::Quit)) => break,
+                    Ok(Some(cmd)) => {
+                        if let Err(err) = execute_repl_command(&cmd, store, runtime, mesh).await {
+                            println!("error: {err}");
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => println!("parse error: {err}"),
+                }
+                print_prompt();
+            }
+            event = vsr_events.recv() => {
+                if let Ok(ev) = event {
+                    print_vsr_event(&ev);
+                    print_prompt();
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn run_vsr(args: VsrArgs) -> Result<()> {
     let autopilot = AutopilotConfig {
         target_voters: args.target_voters,
@@ -148,7 +258,7 @@ pub(crate) async fn run_vsr(args: VsrArgs) -> Result<()> {
     let local_peer = peer_id_from_endpoint(endpoint.id());
 
     let admission: Arc<dyn AdmissionPolicy> = match args.secret {
-        Some(pass) => Arc::new(SharedSecretAdmission::from_passphrase(&pass)),
+        Some(ref pass) => Arc::new(SharedSecretAdmission::from_passphrase(pass)),
         None => Arc::new(OpenAdmission),
     };
 
@@ -171,32 +281,8 @@ pub(crate) async fn run_vsr(args: VsrArgs) -> Result<()> {
     let reader = sm.reader();
     let vsr_config = vsr_config_for_profile(args.profile);
 
-    let persisted = storage.load().context("load persisted VSR WAL")?;
-    let resumed_from_disk = persisted.is_some();
-    let engine = if let Some(state) = persisted {
-        VsrEngine::from_persisted(group_id, local_peer, vsr_config, sm, state, SimInstant(0))
-            .context("restore VsrEngine from persisted WAL/snapshot")?
-    } else if args.founder {
-        VsrEngine::new(
-            group_id,
-            local_peer,
-            ReplicaConfig::new(vec![local_peer])?,
-            vsr_config,
-            sm,
-            SimInstant(0),
-        )
-        .context("initialize founding VsrEngine")?
-    } else {
-        VsrEngine::new_joining(
-            group_id,
-            local_peer,
-            ReplicaConfig::new(vec![local_peer])?,
-            vsr_config,
-            sm,
-            SimInstant(0),
-        )
-        .context("initialize joining VsrEngine")?
-    };
+    let resumed_from_disk = storage.load().context("load persisted VSR WAL")?.is_some();
+    let engine = open_engine(&storage, sm, group_id, local_peer, vsr_config, args.founder)?;
 
     let (prepared_vsr, vsr_proto) = VsrRuntime::prepare(
         endpoint.clone(),
@@ -220,66 +306,9 @@ pub(crate) async fn run_vsr(args: VsrArgs) -> Result<()> {
     let client_id = client_id_from_peer(local_peer);
     let store = VsrKvStore::new(runtime.clone(), reader, client_id);
 
-    let ticket = encode_ticket(&endpoint.addr()).context("encode bootstrap ticket")?;
-    let role_mode = if resumed_from_disk {
-        "resumed from disk WAL + redb snapshot"
-    } else if args.founder {
-        "founding 1-voter primary"
-    } else {
-        "joining spare (waiting for Autopilot promotion)"
-    };
-    println!("Node ID:   {}", endpoint.id());
-    println!("Group ID:  {group_id:?} (topic {:?})", args.topic);
-    println!("Data Dir:  {}", args.data_dir.display());
-    println!("VSR Mode:  {role_mode}");
-    println!(
-        "Autopilot: target_voters={}, min_quorum={}",
-        autopilot.target_voters, autopilot.min_quorum
-    );
-    println!("Bootstrap: --bootstrap {ticket}");
-    if args.auto_discover {
-        println!(
-            "Discovery: enabled (UDP multicast {DEFAULT_MULTICAST_ADDR}:{DEFAULT_DISCOVERY_PORT})"
-        );
-    } else {
-        println!("Discovery: disabled (pass --auto-discover to enable LAN multicast)");
-    }
-    print_repl_help();
+    print_banner(&args, &endpoint, group_id, resumed_from_disk, &autopilot)?;
 
-    let mut vsr_events = runtime.subscribe();
-    let mut stdin_rx = spawn_stdin_reader();
-    print_prompt();
-
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                println!("\nCtrl+C received, shutting down VSR node...");
-                break;
-            }
-            maybe_line = stdin_rx.recv() => {
-                let Some(line) = maybe_line else {
-                    break;
-                };
-                match parse_repl_command(&line) {
-                    Ok(Some(ReplCommand::Quit)) => break,
-                    Ok(Some(cmd)) => {
-                        if let Err(err) = execute_repl_command(&cmd, &store, &runtime, &mesh).await {
-                            println!("error: {err}");
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(err) => println!("parse error: {err}"),
-                }
-                print_prompt();
-            }
-            event = vsr_events.recv() => {
-                if let Ok(ev) = event {
-                    print_vsr_event(&ev);
-                    print_prompt();
-                }
-            }
-        }
-    }
+    run_repl(&store, &runtime, &mesh).await;
 
     drop(store);
     runtime.shutdown().await;
@@ -287,7 +316,9 @@ pub(crate) async fn run_vsr(args: VsrArgs) -> Result<()> {
         eprintln!("leave warning: {err}");
     }
     mesh.shutdown().await;
-    let _ = router.shutdown().await;
+    if let Err(err) = router.shutdown().await {
+        eprintln!("router shutdown warning: {err}");
+    }
     endpoint.close().await;
     Ok(())
 }
@@ -313,9 +344,9 @@ pub(crate) fn load_secret_key(path: &Path) -> Result<Option<SecretKey>> {
         return Ok(None);
     }
     let bytes = fs::read(path).with_context(|| format!("read secret key {}", path.display()))?;
-    let fixed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+    let fixed: [u8; 32] = bytes.as_slice().try_into().map_err(|err| {
         anyhow::anyhow!(
-            "invalid secret key length in {}: expected 32 bytes, found {}",
+            "invalid secret key length in {}: expected 32 bytes, found {}: {err}",
             path.display(),
             bytes.len()
         )
@@ -349,7 +380,9 @@ fn spawn_stdin_reader() -> mpsc::UnboundedReceiver<String> {
 
 fn print_prompt() {
     print!("vsr> ");
-    let _ = std::io::stdout().flush();
+    if let Err(err) = std::io::stdout().flush() {
+        eprintln!("could not flush the prompt: {err}");
+    }
 }
 
 fn print_repl_help() {
@@ -467,14 +500,73 @@ pub(crate) fn parse_repl_command(line: &str) -> Result<Option<ReplCommand>> {
 
 fn split_first_token(input: &str) -> (&str, &str) {
     let trimmed = input.trim_start();
-    match trimmed.find(char::is_whitespace) {
-        Some(idx) => {
+    trimmed
+        .find(char::is_whitespace)
+        .map_or((trimmed, ""), |idx| {
             let token = trimmed.get(..idx).unwrap_or("");
             let rest = trimmed.get(idx..).unwrap_or("").trim_start();
             (token, rest)
+        })
+}
+
+async fn print_status(
+    store: &VsrKvStore,
+    runtime: &VsrRuntime<RedbKvStateMachine>,
+    mesh: &MemberMesh,
+) -> Result<()> {
+    let st = runtime.status().await?;
+    let swim_members = mesh.members().await.map_or(0, |m| m.len());
+    let rev = store.reader().revision()?;
+    let compacted = store.reader().compacted_revision()?;
+    let key_count = store.reader().len()?;
+    let primary = st
+        .primary
+        .map_or_else(|| "none".to_owned(), |p| p.fmt_short());
+    let voters: Vec<String> = st.config.voters().iter().map(PeerId::fmt_short).collect();
+    println!(
+        "VSR epoch={} view={} status={:?} primary={} is_primary={} commit_op={} applied_op={} snapshot_op={} voters={:?} swim_active={} kv_rev={} kv_compacted={} kv_keys={}",
+        st.epoch,
+        st.view,
+        st.status,
+        primary,
+        st.is_primary,
+        st.commit_op,
+        st.applied_op,
+        st.snapshot_op,
+        voters,
+        swim_members,
+        rev,
+        compacted,
+        key_count,
+    );
+    Ok(())
+}
+
+/// Compacts the KV history through `revision`, then the VSR log.
+async fn compact(
+    store: &VsrKvStore,
+    runtime: &VsrRuntime<RedbKvStateMachine>,
+    revision: u64,
+) -> Result<()> {
+    let (token, resp) = store.compact_revisions(revision).await?;
+    let wal_compacted = runtime.compact_now().await?;
+    match resp {
+        KvResponse::Compact {
+            compacted_revision,
+            pruned_entries,
+        } => {
+            println!(
+                "compacted rev={compacted_revision} pruned={pruned_entries} wal_snapshot_op={wal_compacted:?} token={token:?}"
+            );
         }
-        None => (trimmed, ""),
+        KvResponse::Rejected { reason } => println!("rejected: {reason}"),
+        KvResponse::Put { .. }
+        | KvResponse::Delete { .. }
+        | KvResponse::CompareAndSwap { .. }
+        | KvResponse::Batch { .. }
+        | _ => println!("unexpected response: {resp:?}"),
     }
+    Ok(())
 }
 
 async fn execute_repl_command(
@@ -486,31 +578,7 @@ async fn execute_repl_command(
     match cmd {
         ReplCommand::Help => print_repl_help(),
         ReplCommand::Status => {
-            let st = runtime.status().await?;
-            let swim_members = mesh.members().await.map_or(0, |m| m.len());
-            let rev = store.reader().revision()?;
-            let compacted = store.reader().compacted_revision()?;
-            let key_count = store.reader().len()?;
-            let primary = st
-                .primary
-                .map_or_else(|| "none".to_owned(), |p| p.fmt_short());
-            let voters: Vec<String> = st.config.voters().iter().map(PeerId::fmt_short).collect();
-            println!(
-                "VSR epoch={} view={} status={:?} primary={} is_primary={} commit_op={} applied_op={} snapshot_op={} voters={:?} swim_active={} kv_rev={} kv_compacted={} kv_keys={}",
-                st.epoch,
-                st.view,
-                st.status,
-                primary,
-                st.is_primary,
-                st.commit_op,
-                st.applied_op,
-                st.snapshot_op,
-                voters,
-                swim_members,
-                rev,
-                compacted,
-                key_count,
-            );
+            print_status(store, runtime, mesh).await?;
         }
         ReplCommand::Put { key, value } => {
             let token = store
@@ -563,25 +631,7 @@ async fn execute_repl_command(
                 );
             }
         }
-        ReplCommand::Compact { revision } => {
-            let (token, resp) = store.compact_revisions(*revision).await?;
-            let wal_compacted = runtime.compact_now().await?;
-            match resp {
-                KvResponse::Compact {
-                    compacted_revision,
-                    pruned_entries,
-                } => {
-                    println!(
-                        "compacted rev={compacted_revision} pruned={pruned_entries} wal_snapshot_op={wal_compacted:?} token={token:?}"
-                    );
-                }
-                KvResponse::Rejected { reason } => println!("rejected: {reason}"),
-                KvResponse::Put { .. }
-                | KvResponse::Delete { .. }
-                | KvResponse::CompareAndSwap { .. }
-                | KvResponse::Batch { .. } => println!("unexpected response: {resp:?}"),
-            }
-        }
+        ReplCommand::Compact { revision } => compact(store, runtime, *revision).await?,
         ReplCommand::Quit => {}
     }
     Ok(())

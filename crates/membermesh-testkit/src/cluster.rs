@@ -128,6 +128,7 @@ impl<H: ProtocolHandler> ProtocolHandler for PartitionedHandler<H> {
 }
 
 /// Offline loopback `iroh` node bundle managed by [`LocalIrohCluster`].
+#[non_exhaustive]
 pub struct LocalIrohNode {
     /// Node name.
     pub name: String,
@@ -139,11 +140,23 @@ pub struct LocalIrohNode {
     pub router: Option<Router>,
 }
 
+impl std::fmt::Debug for LocalIrohNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalIrohNode").finish_non_exhaustive()
+    }
+}
+
 /// Offline multi-node `iroh` cluster harness using `MemoryLookup` and `RelayMode::Disabled`.
 pub struct LocalIrohCluster {
     lookup: MemoryLookup,
     matrix: PartitionMatrix,
     nodes: BTreeMap<String, LocalIrohNode>,
+}
+
+impl std::fmt::Debug for LocalIrohCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalIrohCluster").finish_non_exhaustive()
+    }
 }
 
 impl Default for LocalIrohCluster {
@@ -165,7 +178,7 @@ impl LocalIrohCluster {
 
     /// Returns a reference to the shared [`MemoryLookup`].
     #[must_use]
-    pub fn lookup(&self) -> &MemoryLookup {
+    pub const fn lookup(&self) -> &MemoryLookup {
         &self.lookup
     }
 
@@ -280,8 +293,10 @@ impl LocalIrohCluster {
     /// Shuts down and removes a single node by `name`, freeing its sockets before restart.
     pub async fn remove_and_close(&mut self, name: &str) {
         if let Some(node) = self.nodes.remove(name) {
-            if let Some(router) = node.router {
-                let _ = router.shutdown().await;
+            if let Some(router) = node.router
+                && let Err(err) = router.shutdown().await
+            {
+                eprintln!("router shutdown failed: {err}");
             }
             node.endpoint.close().await;
         }
@@ -290,8 +305,10 @@ impl LocalIrohCluster {
     /// Shuts down and closes every endpoint cleanly.
     pub async fn shutdown_all(self) {
         for (_, node) in self.nodes {
-            if let Some(router) = node.router {
-                let _ = router.shutdown().await;
+            if let Some(router) = node.router
+                && let Err(err) = router.shutdown().await
+            {
+                eprintln!("router shutdown failed: {err}");
             }
             node.endpoint.close().await;
         }

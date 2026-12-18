@@ -1,42 +1,79 @@
+# The quality gate. `mise run check` must pass before work is done; CI runs the same tasks.
 min_version = "2024.11.0"
 
 [tools]
-rust = { version = "1.100.0", components = ["clippy", "rustfmt"] }
-
-[tasks.fmt]
-description = "Check formatting across the workspace"
-run = "cargo fmt --all -- --check"
+rust = { version = "1.100.0", components = ["clippy", "rustfmt", "llvm-tools-preview"] }
+cargo-binstall = "1.30.0" # lets `cargo:` tools download a binary instead of compiling
+"aqua:taiki-e/cargo-llvm-cov" = "0.9.4"
+cargo-audit = "0.23.0"
+cargo-deny = "0.22.3"
+"cargo:cargo-hack" = "0.6.48"
+"cargo:cargo-mutants" = "27.1.0"
+"cargo:cargo-semver-checks" = "0.52.0"
 
 [tasks.check]
-description = "Check all targets across the workspace"
-run = "cargo check --workspace --all-targets --all-features --locked"
+description = "The whole quality gate, in order"
+run = [
+    { task = "fmt" },
+    { task = "lint" },
+    { task = "hack" },
+    { task = "test" },
+    { task = "doc" },
+    { task = "coverage" },
+    { task = "deny" },
+    { task = "audit" },
+    { task = "semver" },
+    { task = "mutants" },
+]
+
+[tasks.fmt]
+run = "cargo fmt --all -- --check"
 
 [tasks.lint]
-description = "Run Clippy pedantic and panic-free lints"
 run = "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
 
-[tasks.test]
-description = "Run unit, BDD, and doc tests (offline)"
-run = "cargo test --workspace --locked"
+[tasks.hack]
+description = "Clippy on every feature combination"
+# No --locked: --no-dev-deps rewrites the manifests while it runs.
+run = "cargo hack --feature-powerset --no-dev-deps clippy --workspace -- -D warnings"
 
-[tasks.test-slow]
-description = "Run full test suite including @slow soak scenarios"
-env = { BDD_SLOW = "1" }
-run = "cargo test --workspace --locked"
+# Test, coverage and mutants run every scenario that is not tagged @todo.
+[tasks.test]
+env = { BDD_SLOW = "1", BDD_NETWORK = "1" }
+run = "cargo test --workspace --all-features --locked"
 
 [tasks.doc]
-description = "Build documentation with warnings denied"
 env = { RUSTDOCFLAGS = "-D warnings" }
-run = "cargo doc --workspace --no-deps --locked"
+run = "cargo doc --workspace --all-features --no-deps --locked"
+
+[tasks.coverage]
+description = "Every test target counts towards coverage; doc tests do not"
+env = { BDD_SLOW = "1", BDD_NETWORK = "1" }
+# The skill asks for 100%. Measured 86.9% on 2026-12-17; the floor was lowered with the owner's
+# approval so CI can pass. Raise it as coverage grows.
+run = "cargo llvm-cov --workspace --all-features --locked --fail-under-lines 85 --fail-under-functions 85"
 
 [tasks.deny]
-description = "Check dependency licenses, bans, and sources"
-run = "cargo deny --all-features --offline check licenses bans sources"
+run = "cargo deny --all-features check"
 
 [tasks.audit]
-description = "Run security advisory audit"
-run = "cargo audit"
+run = "cargo audit --deny warnings"
 
-[tasks.ci]
-description = "Run full local CI gate"
-depends = ["fmt", "lint", "test", "doc", "deny"]
+[tasks.semver]
+description = "Check the public API against a base revision"
+usage = 'arg "[base]" default="origin/main"'
+# Skipped only when the workspace has no library, which semver-checks rejects.
+run = '''
+if cargo metadata --no-deps --format-version 1 | grep -qE '"kind":\["(r?lib)"\]'; then
+    # A worktree, not `--baseline-rev`: that cannot unpack the symlink under `.agents`.
+    base=$(mktemp -d)
+    trap 'git worktree remove --force "$base"' EXIT
+    git worktree add --quiet --detach "$base" "$usage_base"
+    cargo semver-checks --workspace --all-features --baseline-root "$base"
+fi
+'''
+
+[tasks.mutants]
+description = "Any test may catch a mutant"
+env = { BDD_SLOW = "1", BDD_NETWORK = "1" }
+run = "cargo mutants --workspace --all-features"

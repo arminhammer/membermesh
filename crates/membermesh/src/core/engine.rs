@@ -4,7 +4,7 @@ use bytes::Bytes;
 use tracing::debug;
 
 use super::{
-    AcceptAllPolicy, ClaimPolicy, ClaimSigner, ClaimVerifier, ControlMessage, CoreError,
+    AcceptAllPolicy, ClaimPolicy, ClaimSigner, ClaimVerifier, ControlMessage, FoundingError,
     GossipEnvelope, GossipItem, GossipMessage, IndirectAlertPayload, IndirectKind, LocalNodeInit,
     MemberMetadata, MemberStatus, MemberView, MembershipEvent, MembershipTable, PeerAge, PeerId,
     ProtocolConfig, SessionId, SignedIndirectAlert, SimInstant, SyncSnapshot,
@@ -108,14 +108,14 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if `config` is invalid or signing the initial claim fails.
+    /// Returns [`FoundingError`] if `config` is invalid or signing the initial claim fails.
     pub fn found(
         signer: S,
         verifier: V,
         init: LocalNodeInit,
         config: ProtocolConfig,
         now: SimInstant,
-    ) -> Result<(Self, Vec<EngineAction>), CoreError> {
+    ) -> Result<(Self, Vec<EngineAction>), FoundingError> {
         Self::found_with_policy(
             signer,
             verifier,
@@ -130,7 +130,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if `config` is invalid or signing the initial claim fails.
+    /// Returns [`FoundingError`] if `config` is invalid or signing the initial claim fails.
     pub fn found_with_policy(
         signer: S,
         verifier: V,
@@ -138,7 +138,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
         init: LocalNodeInit,
         config: ProtocolConfig,
         now: SimInstant,
-    ) -> Result<(Self, Vec<EngineAction>), CoreError> {
+    ) -> Result<(Self, Vec<EngineAction>), FoundingError> {
         config.validate()?;
         let rng_seed = seed_from(signer.peer_id(), init.session_id);
         let table = MembershipTable::found(&signer, init, now)?;
@@ -151,7 +151,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if `config` is invalid, snapshot verification fails,
+    /// Returns [`FoundingError`] if `config` is invalid, snapshot verification fails,
     /// or signing the local claim fails.
     pub fn join_after_sync(
         signer: S,
@@ -160,7 +160,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
         initial_snapshot: Option<&SyncSnapshot>,
         config: ProtocolConfig,
         now: SimInstant,
-    ) -> Result<(Self, Vec<EngineAction>), CoreError> {
+    ) -> Result<(Self, Vec<EngineAction>), FoundingError> {
         Self::join_after_sync_with_policy(
             signer,
             verifier,
@@ -176,7 +176,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if `config` is invalid, snapshot verification fails,
+    /// Returns [`FoundingError`] if `config` is invalid, snapshot verification fails,
     /// or signing the local claim fails.
     pub fn join_after_sync_with_policy(
         signer: S,
@@ -186,7 +186,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
         initial_snapshot: Option<&SyncSnapshot>,
         config: ProtocolConfig,
         now: SimInstant,
-    ) -> Result<(Self, Vec<EngineAction>), CoreError> {
+    ) -> Result<(Self, Vec<EngineAction>), FoundingError> {
         config.validate()?;
         let rng_seed = seed_from(signer.peer_id(), init.session_id);
         let table = MembershipTable::join_after_sync_with_policy(
@@ -397,23 +397,8 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
         actions
     }
 
-    fn handle_tick(&mut self, now: SimInstant, actions: &mut Vec<EngineAction>) {
-        // Detect local CPU/event-loop starvation when a tick arrives significantly late.
-        let stall_threshold = self
-            .next_probe_at
-            .saturating_add_ms(self.lha.scale_ms(self.config.probe_timeout_ms));
-        if now > stall_threshold {
-            self.lha.increment();
-            self.next_probe_at =
-                now.saturating_add_ms(self.lha.scale_ms(self.config.probe_interval_ms));
-            // Extend active suspicions proportionally to avoid false evictions right after stall.
-            for susp in self.suspicions.values_mut() {
-                let extra_ms = self.config.probe_interval_ms.saturating_mul(2);
-                susp.deadline = susp.deadline.max(now.saturating_add_ms(extra_ms));
-            }
-        }
-
-        // 1. Expire indirect relay probes and reply Nack to requesters.
+    /// Gives up on relay probes past their deadline and tells each requester.
+    fn expire_relays(&mut self, now: SimInstant, actions: &mut Vec<EngineAction>) {
         let expired_relays: Vec<u64> = self
             .pending_indirect
             .iter()
@@ -430,8 +415,10 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
                 });
             }
         }
+    }
 
-        // 2. Progress pending outbound probe.
+    /// Escalates the outbound probe to relays, then to suspicion.
+    fn progress_probe(&mut self, now: SimInstant, actions: &mut Vec<EngineAction>) {
         if let Some(mut probe) = self.pending_probe.take() {
             if !probe.indirect_sent && now >= probe.direct_deadline {
                 let intermediaries = self.pick_intermediaries(probe.target);
@@ -456,19 +443,10 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
                 self.pending_probe = Some(probe);
             }
         }
+    }
 
-        // 3. Expire suspicions whose Lifeguard deadline elapsed -> mark Dead.
-        let expired_suspects: Vec<PeerId> = self
-            .suspicions
-            .iter()
-            .filter_map(|(&peer, susp)| (now >= susp.deadline).then_some(peer))
-            .collect();
-        for peer_id in expired_suspects {
-            self.suspicions.remove(&peer_id);
-            self.mark_peer_dead(peer_id, now, actions);
-        }
-
-        // 4. Start next SWIM probe round if due.
+    /// Starts the next SWIM probe round when it is due.
+    fn start_probe_if_due(&mut self, now: SimInstant, actions: &mut Vec<EngineAction>) {
         if self.pending_probe.is_none()
             && now >= self.next_probe_at
             && let Some(target) = self.next_probe_target()
@@ -499,8 +477,10 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
             self.next_probe_at =
                 now.saturating_add_ms(self.lha.scale_ms(self.config.probe_interval_ms));
         }
+    }
 
-        // 5. Periodic Push/Pull anti-entropy sync (alive peer + one dead peer for partition healing).
+    /// Periodic Push/Pull anti-entropy: an alive peer, and a dead one to heal partitions.
+    fn sync_if_due(&mut self, now: SimInstant, actions: &mut Vec<EngineAction>) {
         if now >= self.next_sync_at {
             let local_snapshot = self.table.snapshot();
             if let Some(target) = self.pick_random_alive_peer(None) {
@@ -517,8 +497,42 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
             }
             self.next_sync_at = now.saturating_add_ms(self.config.anti_entropy_interval_ms);
         }
+    }
 
-        // 6. Periodic tombstone reaping.
+    fn handle_tick(&mut self, now: SimInstant, actions: &mut Vec<EngineAction>) {
+        // Detect local CPU/event-loop starvation when a tick arrives significantly late.
+        let stall_threshold = self
+            .next_probe_at
+            .saturating_add_ms(self.lha.scale_ms(self.config.probe_timeout_ms));
+        if now > stall_threshold {
+            self.lha.increment();
+            self.next_probe_at =
+                now.saturating_add_ms(self.lha.scale_ms(self.config.probe_interval_ms));
+            // Extend active suspicions proportionally to avoid false evictions right after stall.
+            for susp in self.suspicions.values_mut() {
+                let extra_ms = self.config.probe_interval_ms.saturating_mul(2);
+                susp.deadline = susp.deadline.max(now.saturating_add_ms(extra_ms));
+            }
+        }
+
+        self.expire_relays(now, actions);
+        self.progress_probe(now, actions);
+
+        // Expire suspicions whose Lifeguard deadline elapsed -> mark Dead.
+        let expired_suspects: Vec<PeerId> = self
+            .suspicions
+            .iter()
+            .filter_map(|(&peer, susp)| (now >= susp.deadline).then_some(peer))
+            .collect();
+        for peer_id in expired_suspects {
+            self.suspicions.remove(&peer_id);
+            self.mark_peer_dead(peer_id, now, actions);
+        }
+
+        self.start_probe_if_due(now, actions);
+        self.sync_if_due(now, actions);
+
+        // Periodic tombstone reaping.
         if now >= self.next_reap_at {
             let _ = self.table.reap_expired(
                 now,
@@ -940,7 +954,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
     fn shuffle_peers(&mut self, peers: &mut [PeerId]) {
         let len = peers.len();
         for i in (1..len).rev() {
-            let j = self.next_rand_idx(i + 1);
+            let j = self.next_rand_idx(i.saturating_add(1));
             peers.swap(i, j);
         }
     }
@@ -950,10 +964,10 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
             return 0;
         }
         let bound = u64::try_from(upper_exclusive).unwrap_or(u64::MAX);
-        usize::try_from(self.next_rand() % bound).unwrap_or(0)
+        usize::try_from(self.next_rand().checked_rem(bound).unwrap_or(0)).unwrap_or(0)
     }
 
-    fn next_rand(&mut self) -> u64 {
+    const fn next_rand(&mut self) -> u64 {
         self.rng_state = self.rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.rng_state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -962,7 +976,7 @@ impl<S: ClaimSigner, V: ClaimVerifier> Engine<S, V> {
     }
 }
 
-fn seed_from(peer: PeerId, session: SessionId) -> u64 {
+const fn seed_from(peer: PeerId, session: SessionId) -> u64 {
     let b = peer.as_bytes();
     let head = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
     head ^ session.0.rotate_left(17)

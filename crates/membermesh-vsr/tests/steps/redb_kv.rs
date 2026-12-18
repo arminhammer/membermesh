@@ -1,11 +1,3 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    clippy::needless_pass_by_value
-)]
-
 use std::{
     collections::BTreeMap,
     fs,
@@ -21,7 +13,7 @@ use membermesh_testkit::cluster::{LocalIrohCluster, PartitionedHandler};
 use membermesh_vsr::{
     CasCondition, ClientId, DEFAULT_MAX_VSR_FRAME_BYTES, FileWalStorage, GroupId, KvMutation,
     KvResponse, OpNumber, RedbKvStateMachine, ReplicaConfig, StateMachine as _, VSR_ALPN,
-    VsrConfig, VsrEngine, VsrKvStore, VsrRuntime, VsrRuntimeConfig, WalLoadMode,
+    VsrEngine, VsrKvStore, VsrRuntime, VsrRuntimeConfig, WalLoadMode,
 };
 
 use super::VsrWorld;
@@ -29,7 +21,7 @@ use super::VsrWorld;
 static REDB_BDD_SEQ: AtomicU64 = AtomicU64::new(1);
 const LIVE_KV_TIMEOUT: Duration = Duration::from_secs(25);
 
-pub struct KvNodeTempDir {
+pub(crate) struct KvNodeTempDir {
     path: PathBuf,
 }
 
@@ -38,7 +30,8 @@ impl KvNodeTempDir {
         let seq = REDB_BDD_SEQ.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("vsr-redb-bdd-{name}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
+        // Absent before the first run, so failing to remove it is fine.
+        drop(fs::remove_dir_all(&path));
         fs::create_dir_all(&path).expect("create redb bdd dir");
         Self { path }
     }
@@ -46,7 +39,8 @@ impl KvNodeTempDir {
 
 impl Drop for KvNodeTempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        // Absent before the first run, so failing to remove it is fine.
+        drop(fs::remove_dir_all(&self.path));
     }
 }
 
@@ -89,7 +83,7 @@ async fn spawn_live_redb_cluster(
             group_id,
             peer_id_from_endpoint(ep.id()),
             replica_cfg.clone(),
-            VsrConfig::wan(),
+            super::stable_primary_config(),
             sm,
             SimInstant(0),
         )
@@ -109,7 +103,7 @@ async fn spawn_live_redb_cluster(
             .spawn();
         cluster.insert_node(&name, sk, ep, Some(router));
         let runtime = prepared.start();
-        let client_id = ClientId(u64::try_from(idx + 1).unwrap());
+        let client_id = ClientId(u64::try_from(idx.saturating_add(1)).unwrap());
         let store = VsrKvStore::new(runtime.clone(), reader, client_id);
         runtimes.insert(name.clone(), runtime);
         stores.insert(name.clone(), store);
@@ -142,6 +136,64 @@ async fn given_live_redb_cluster(world: &mut VsrWorld, count: usize, csv: String
     world.kv_stores = stores;
     world.kv_dirs = dirs;
     world.live_order = names;
+}
+
+/// Linearizable and leased reads, historical MVCC and both scans.
+async fn assert_kv_reads(r0: &VsrKvStore) {
+    // 4. Linearizable & leased reads + historical MVCC + prefix/range scans.
+    let (_, alice_cur) = r0
+        .get_linearizable(b"user/alice")
+        .await
+        .expect("linearizable get");
+    assert_eq!(alice_cur.expect("alice").value, b"v3");
+
+    let (_, alice_rev1) = r0
+        .get_at_linearizable(b"user/alice", 1)
+        .await
+        .expect("get_at rev 1");
+    assert_eq!(alice_rev1.expect("alice rev 1").value, b"v1");
+
+    // Retry briefly for lease establishment after initial heartbeats.
+    let lease_deadline = Instant::now()
+        .checked_add(Duration::from_secs(3))
+        .expect("deadline");
+    loop {
+        match r0.get_leased(b"user/bob").await {
+            Ok((_, Some(entry))) => {
+                assert_eq!(entry.value, b"b1");
+                break;
+            }
+            Ok((_, None)) => panic!("expected user/bob entry"),
+            Err(_) if Instant::now() < lease_deadline => {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            Err(err) => panic!("get_leased failed: {err}"),
+        }
+    }
+
+    let (_, users) = r0
+        .scan_prefix_linearizable(b"user/")
+        .await
+        .expect("scan_prefix");
+    let user_keys: Vec<_> = users.into_iter().map(|e| e.key).collect();
+    assert_eq!(
+        user_keys,
+        vec![
+            b"user/alice".to_vec(),
+            b"user/bob".to_vec(),
+            b"user/carol".to_vec(),
+        ]
+    );
+
+    let (_, range_entries) = r0
+        .scan_range_linearizable(b"user/bob", b"user/dave")
+        .await
+        .expect("scan_range");
+    let range_keys: Vec<_> = range_entries.into_iter().map(|e| e.key).collect();
+    assert_eq!(
+        range_keys,
+        vec![b"user/bob".to_vec(), b"user/carol".to_vec()]
+    );
 }
 
 #[when(
@@ -227,65 +279,16 @@ async fn execute_live_kv_ops(world: &mut VsrWorld, csv: String) {
         .expect("forwarded put via backup r1");
     assert!(fwd_tok.commit_op >= OpNumber(6));
 
-    // 4. Linearizable & leased reads + historical MVCC + prefix/range scans.
-    let (_, alice_cur) = r0
-        .get_linearizable(b"user/alice")
-        .await
-        .expect("linearizable get");
-    assert_eq!(alice_cur.expect("alice").value, b"v3");
-
-    let (_, alice_rev1) = r0
-        .get_at_linearizable(b"user/alice", 1)
-        .await
-        .expect("get_at rev 1");
-    assert_eq!(alice_rev1.expect("alice rev 1").value, b"v1");
-
-    // Retry briefly for lease establishment after initial heartbeats.
-    let lease_deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match r0.get_leased(b"user/bob").await {
-            Ok((_, Some(entry))) => {
-                assert_eq!(entry.value, b"b1");
-                break;
-            }
-            Ok((_, None)) => panic!("expected user/bob entry"),
-            Err(_) if Instant::now() < lease_deadline => {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-            Err(err) => panic!("get_leased failed: {err}"),
-        }
-    }
-
-    let (_, users) = r0
-        .scan_prefix_linearizable(b"user/")
-        .await
-        .expect("scan_prefix");
-    let user_keys: Vec<_> = users.into_iter().map(|e| e.key).collect();
-    assert_eq!(
-        user_keys,
-        vec![
-            b"user/alice".to_vec(),
-            b"user/bob".to_vec(),
-            b"user/carol".to_vec(),
-        ]
-    );
-
-    let (_, range_entries) = r0
-        .scan_range_linearizable(b"user/bob", b"user/dave")
-        .await
-        .expect("scan_range");
-    let range_keys: Vec<_> = range_entries.into_iter().map(|e| e.key).collect();
-    assert_eq!(
-        range_keys,
-        vec![b"user/bob".to_vec(), b"user/carol".to_vec()]
-    );
+    assert_kv_reads(r0).await;
 }
 
 #[then(
     "all 3 live RedbKv nodes converge with identical snapshots, MVCC history, and durable disk reopen"
 )]
 async fn assert_live_kv_converged_and_reopen(world: &mut VsrWorld) {
-    let deadline = Instant::now() + LIVE_KV_TIMEOUT;
+    let deadline = Instant::now()
+        .checked_add(LIVE_KV_TIMEOUT)
+        .expect("deadline");
     loop {
         let mut ready = true;
         for name in &world.live_order {
@@ -332,7 +335,7 @@ async fn assert_live_kv_converged_and_reopen(world: &mut VsrWorld) {
     // Reopen each node's on-disk redb database independently and verify durable state.
     for path in db_paths {
         let reopened = RedbKvStateMachine::open(&path).expect("reopen disk redb");
-        assert_eq!(reopened.snapshot(), ref_snap);
+        assert_eq!(reopened.snapshot().expect("snapshot"), ref_snap);
         let reader = reopened.reader();
         assert_eq!(reader.get(b"user/alice").unwrap().unwrap().value, b"v3");
         assert_eq!(
@@ -358,7 +361,7 @@ async fn live_kv_partition_600k_stream(world: &mut VsrWorld) {
 
     let s0 = &world.kv_stores["r0"];
     for seq in 1..=4_u64 {
-        let fill = u8::try_from(seq * 23).unwrap();
+        let fill = u8::try_from(seq.saturating_mul(23)).unwrap();
         let (_, resp) = s0
             .put(
                 format!("blob/{seq:02}").into_bytes(),
@@ -369,7 +372,9 @@ async fn live_kv_partition_600k_stream(world: &mut VsrWorld) {
         assert!(matches!(resp, KvResponse::Put { revision, .. } if revision == seq));
     }
 
-    let r1_wait = Instant::now() + LIVE_KV_TIMEOUT;
+    let r1_wait = Instant::now()
+        .checked_add(LIVE_KV_TIMEOUT)
+        .expect("deadline");
     loop {
         let st1 = world.kv_runtimes["r1"].status().await.expect("r1 status");
         if st1.commit_op >= OpNumber(4) && st1.applied_op >= OpNumber(4) {
@@ -405,7 +410,9 @@ async fn live_kv_partition_600k_stream(world: &mut VsrWorld) {
 
     // Heal r2 and commit CAS tail write cleanly even if r2 bumped the cluster view while partitioned.
     matrix.heal_all();
-    let cas_deadline = Instant::now() + LIVE_KV_TIMEOUT;
+    let cas_deadline = Instant::now()
+        .checked_add(LIVE_KV_TIMEOUT)
+        .expect("deadline");
     loop {
         match s0
             .compare_and_swap_or_forward(
@@ -429,7 +436,9 @@ async fn live_kv_partition_600k_stream(world: &mut VsrWorld) {
     "live RedbKv node \"r2\" restores the streamed redb snapshot atomically and matches primary MVCC state on disk"
 )]
 async fn assert_live_kv_streamed_restore_on_disk(world: &mut VsrWorld) {
-    let deadline = Instant::now() + LIVE_KV_TIMEOUT;
+    let deadline = Instant::now()
+        .checked_add(LIVE_KV_TIMEOUT)
+        .expect("deadline");
     let expected_snap = loop {
         let st0 = world.kv_runtimes["r0"].status().await.expect("r0 status");
         let st1 = world.kv_runtimes["r1"].status().await.expect("r1 status");
@@ -466,7 +475,7 @@ async fn assert_live_kv_streamed_restore_on_disk(world: &mut VsrWorld) {
     shutdown_kv_cluster(world).await;
 
     let reopened = RedbKvStateMachine::open(&r2_db_path).expect("reopen r2 disk redb");
-    assert_eq!(reopened.snapshot(), expected_snap);
+    assert_eq!(reopened.snapshot().expect("snapshot"), expected_snap);
     let reader = reopened.reader();
     assert_eq!(
         reader.get(b"tail/cas").unwrap().unwrap().value,
@@ -482,6 +491,7 @@ async fn assert_live_kv_streamed_restore_on_disk(world: &mut VsrWorld) {
         .expect("load wal")
         .expect("persisted wal");
     assert!(wal_state.snapshot_op >= OpNumber(4));
-    assert_eq!(wal_state.commit_op, OpNumber(5));
+    // A retried tail write whose first attempt did commit takes another op.
+    assert!(wal_state.commit_op >= OpNumber(5));
     world.kv_dirs.clear();
 }

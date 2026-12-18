@@ -7,10 +7,7 @@ use iroh::{
 };
 use iroh_gossip::TopicId;
 
-use crate::{
-    AdmissionPolicy, DiscoveryConfig, MemberMesh, MemberMeshError, OpenAdmission,
-    error::ExternalError,
-};
+use crate::{AdmissionPolicy, DiscoveryConfig, MemberMesh, OpenAdmission, StartError};
 
 /// Builder for spawning a standalone [`MemberMesh`] with its own `iroh` [`Endpoint`] and `Router`.
 #[derive(Debug)]
@@ -87,7 +84,7 @@ impl MemberMeshBuilder {
 
     /// Configures optional UDP multicast LAN peer auto-discovery using `config`.
     #[must_use]
-    pub fn discovery(mut self, config: DiscoveryConfig) -> Self {
+    pub const fn discovery(mut self, config: DiscoveryConfig) -> Self {
         self.discovery = Some(config);
         self
     }
@@ -112,8 +109,8 @@ impl MemberMeshBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if endpoint binding or mesh startup fails.
-    pub async fn spawn(self) -> Result<MemberMesh, MemberMeshError> {
+    /// Returns [`StartError`] if endpoint binding or mesh startup fails.
+    pub async fn spawn(self) -> Result<MemberMesh, StartError> {
         let mut builder = if matches!(self.relay_mode, RelayMode::Disabled) {
             Endpoint::builder(Minimal)
         } else {
@@ -123,10 +120,7 @@ impl MemberMeshBuilder {
         if let Some(secret_key) = self.secret_key {
             builder = builder.secret_key(secret_key);
         }
-        let endpoint = builder
-            .bind()
-            .await
-            .map_err(|err| MemberMeshError::EndpointBind(ExternalError::from_display(err)))?;
+        let endpoint = builder.bind().await.map_err(StartError::bind)?;
 
         MemberMesh::spawn_on_endpoint_with_admission_owned(
             endpoint,

@@ -48,7 +48,7 @@ use std::sync::Arc;
 use iroh_gossip::TopicId;
 use membermesh::{MemberMesh, SharedSecretAdmission};
 
-# async fn run() -> Result<(), membermesh::MemberMeshError> {
+# async fn run() -> Result<(), membermesh::StartError> {
 let topic = TopicId::from_bytes(*blake3::hash(b"my-cluster").as_bytes());
 let admission = Arc::new(SharedSecretAdmission::from_passphrase("cluster-secret"));
 
@@ -76,7 +76,7 @@ Apps managing their own `iroh::Endpoint` and `Router` can multiplex `iroh_gossip
 # use iroh::{Endpoint, protocol::Router};
 # use iroh_gossip::{Gossip, TopicId};
 # use membermesh::{MemberMesh, MemberMetadata, ProtocolConfig, SYNC_ALPN};
-# async fn attach_example(endpoint: Endpoint, topic: TopicId) -> Result<(), membermesh::MemberMeshError> {
+# async fn attach_example(endpoint: Endpoint, topic: TopicId) -> Result<(), membermesh::StartError> {
 let gossip = Gossip::builder().spawn(endpoint.clone());
 let (prepared, control) = MemberMesh::prepare_attach(
     endpoint.clone(),

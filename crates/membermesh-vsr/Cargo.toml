@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "../../README.md"
+keywords = ["consensus", "replication", "vsr", "iroh"]
+categories = ["network-programming"]
 description = "Viewstamped Replication Revisited (VSR) strong consensus and fencing layer for membermesh"
 include = ["/src/**/*", "/Cargo.toml"]
 
@@ -21,7 +24,6 @@ postcard.workspace = true
 rand.workspace = true
 redb.workspace = true
 serde.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

@@ -1,10 +1,10 @@
+use crate::WireError;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use membermesh::core::{ClaimSigner, ClaimVerifier, CoreError, PeerId};
+use membermesh::core::{ClaimError, ClaimSigner, ClaimVerifier, PeerId};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     EpochNumber, GroupId, LogEntry, OpNumber, ReplicaConfig, SnapshotDescriptor, ViewNumber,
-    VsrError,
 };
 
 /// Wire format version for VSR protocol frames and announcements.
@@ -61,6 +61,10 @@ impl ClaimSigner for Ed25519Signer {
 
 /// [`ClaimVerifier`] validating Ed25519 signatures against 32-byte [`PeerId`] public keys.
 #[derive(Clone, Copy, Default, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a stateless marker that callers construct by name"
+)]
 pub struct Ed25519Verifier;
 
 impl ClaimVerifier for Ed25519Verifier {
@@ -69,22 +73,21 @@ impl ClaimVerifier for Ed25519Verifier {
         peer_id: PeerId,
         payload: &[u8],
         signature: &[u8; 64],
-    ) -> Result<(), CoreError> {
-        let key = VerifyingKey::from_bytes(peer_id.as_bytes()).map_err(|_| {
-            CoreError::InvalidSignature {
-                peer_short: peer_id.fmt_short(),
-            }
-        })?;
+    ) -> Result<(), ClaimError> {
+        let key = VerifyingKey::from_bytes(peer_id.as_bytes())
+            .map_err(|err| ClaimError::invalid_signature(peer_id).because(err))?;
         let sig = Signature::from_bytes(signature);
         key.verify_strict(payload, &sig)
-            .map_err(|_| CoreError::InvalidSignature {
-                peer_short: peer_id.fmt_short(),
-            })
+            .map_err(|err| ClaimError::invalid_signature(peer_id).because(err))
     }
 }
 
 /// Payload for [`VsrMessage::Prepare`].
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct PrepareMsg {
     /// Active configuration epoch.
     pub epoch: EpochNumber,
@@ -100,6 +103,10 @@ pub struct PrepareMsg {
 
 /// Payload for [`VsrMessage::DoViewChange`].
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct DoViewChangeMsg {
     /// Active configuration epoch.
     pub epoch: EpochNumber,
@@ -125,6 +132,10 @@ pub struct DoViewChangeMsg {
 
 /// Payload for [`VsrMessage::StartView`].
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct StartViewMsg {
     /// Active configuration epoch.
     pub epoch: EpochNumber,
@@ -146,6 +157,10 @@ pub struct StartViewMsg {
 
 /// Payload for [`VsrMessage::NewState`] carrying missing log entries or a snapshot during catch-up.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct NewStateMsg {
     /// Active configuration epoch.
     pub epoch: EpochNumber,
@@ -165,6 +180,10 @@ pub struct NewStateMsg {
 
 /// Authoritative state snapshot + tail log returned by the active primary inside [`RecoveryResponseMsg`].
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct RecoveryPrimaryState {
     /// Active validated voter committee for the response's epoch.
     pub config: ReplicaConfig,
@@ -184,6 +203,10 @@ pub struct RecoveryPrimaryState {
 
 /// Payload for [`VsrMessage::RecoveryResponse`] sent by `Normal` replicas to a recovering peer.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct RecoveryResponseMsg {
     /// Responder's active configuration epoch.
     pub epoch: EpochNumber,
@@ -199,6 +222,10 @@ pub struct RecoveryResponseMsg {
 
 /// Payload for [`VsrMessage::EpochTransition`] advancing a replica or newly joined voter cleanly.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct EpochTransitionMsg {
     /// New epoch activated by the committed reconfiguration.
     pub new_epoch: EpochNumber,
@@ -216,6 +243,10 @@ pub struct EpochTransitionMsg {
 
 /// Request for a single indexed chunk of a content-addressed snapshot.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct GetSnapshotChunkMsg {
     /// Responder's configuration epoch.
     pub epoch: EpochNumber,
@@ -231,6 +262,10 @@ pub struct GetSnapshotChunkMsg {
 
 /// Response carrying one verified chunk of a content-addressed snapshot.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct SnapshotChunkMsg {
     /// Sender's configuration epoch.
     pub epoch: EpochNumber,
@@ -347,6 +382,10 @@ struct EnvelopeSignable<'a> {
 
 /// Ed25519-signed VSR protocol envelope routed to a specific [`GroupId`].
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct SignedVsrEnvelope {
     /// Wire version byte (`VSR_WIRE_VERSION`).
     pub version: u8,
@@ -366,12 +405,12 @@ impl SignedVsrEnvelope {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Encode`] if canonical serialization fails.
+    /// Returns [`WireError`] if canonical serialization fails.
     pub fn sign(
         group_id: GroupId,
         message: VsrMessage,
         signer: &impl ClaimSigner,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, WireError> {
         let sender = signer.peer_id();
         let signable = canonical_signable(
             VSR_MSG_SIGNING_DOMAIN,
@@ -396,13 +435,13 @@ impl SignedVsrEnvelope {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::UnsupportedVersion`] or [`VsrError::InvalidSignature`].
-    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), VsrError> {
+    /// Returns [`WireError`] or [`WireError`].
+    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), WireError> {
         if self.version != VSR_WIRE_VERSION {
-            return Err(VsrError::UnsupportedVersion {
-                got: self.version,
-                expected: VSR_WIRE_VERSION,
-            });
+            return Err(WireError::unsupported_version(
+                self.version,
+                VSR_WIRE_VERSION,
+            ));
         }
         let signable = canonical_signable(
             VSR_MSG_SIGNING_DOMAIN,
@@ -415,23 +454,18 @@ impl SignedVsrEnvelope {
         )?;
         verifier
             .verify(self.sender, &signable, &self.signature)
-            .map_err(|_| VsrError::InvalidSignature {
-                sender_short: self.sender.fmt_short(),
-            })
+            .map_err(|err| WireError::invalid_signature(self.sender.fmt_short()).because(err))
     }
 
     /// Encodes the signed envelope into bytes bounded by `max_bytes`.
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Encode`] or [`VsrError::FrameTooLarge`].
-    pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>, VsrError> {
-        let bytes = postcard::to_allocvec(self).map_err(|err| VsrError::Encode(err.to_string()))?;
+    /// Returns [`WireError`] or [`WireError`].
+    pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>, WireError> {
+        let bytes = postcard::to_allocvec(self).map_err(WireError::encode)?;
         if bytes.len() > max_bytes {
-            return Err(VsrError::FrameTooLarge {
-                len: bytes.len(),
-                max: max_bytes,
-            });
+            return Err(WireError::frame_too_large(bytes.len(), max_bytes));
         }
         Ok(bytes)
     }
@@ -440,21 +474,17 @@ impl SignedVsrEnvelope {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::FrameTooLarge`], [`VsrError::Decode`],
-    /// [`VsrError::UnsupportedVersion`], or [`VsrError::InvalidSignature`].
+    /// Returns [`WireError`], [`WireError`],
+    /// [`WireError`], or [`WireError`].
     pub fn decode_and_verify(
         bytes: &[u8],
         max_bytes: usize,
         verifier: &impl ClaimVerifier,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, WireError> {
         if bytes.len() > max_bytes {
-            return Err(VsrError::FrameTooLarge {
-                len: bytes.len(),
-                max: max_bytes,
-            });
+            return Err(WireError::frame_too_large(bytes.len(), max_bytes));
         }
-        let envelope: Self =
-            postcard::from_bytes(bytes).map_err(|err| VsrError::Decode(err.to_string()))?;
+        let envelope: Self = postcard::from_bytes(bytes).map_err(WireError::decode)?;
         envelope.verify(verifier)?;
         Ok(envelope)
     }
@@ -462,6 +492,10 @@ impl SignedVsrEnvelope {
 
 /// Metadata broadcast to non-voter peers indicating the active quorum-elected VSR leader.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct LeaderAnnouncement {
     /// Target consensus group.
     pub group_id: GroupId,
@@ -479,6 +513,10 @@ pub struct LeaderAnnouncement {
 
 /// Signed [`LeaderAnnouncement`] verifiable by non-voter mesh peers over gossip or RPC.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct SignedLeaderAnnouncement {
     /// Wire version byte.
     pub version: u8,
@@ -494,15 +532,15 @@ impl SignedLeaderAnnouncement {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::SenderMismatch`] if `payload.primary != signer.peer_id()`,
-    /// or [`VsrError::Encode`] if serialization fails.
-    pub fn sign(payload: LeaderAnnouncement, signer: &impl ClaimSigner) -> Result<Self, VsrError> {
+    /// Returns [`WireError`] if `payload.primary != signer.peer_id()`,
+    /// or [`WireError`] if serialization fails.
+    pub fn sign(payload: LeaderAnnouncement, signer: &impl ClaimSigner) -> Result<Self, WireError> {
         let signer_id = signer.peer_id();
         if payload.primary != signer_id {
-            return Err(VsrError::SenderMismatch {
-                claimed_short: payload.primary.fmt_short(),
-                signer_short: signer_id.fmt_short(),
-            });
+            return Err(WireError::sender_mismatch(
+                payload.primary.fmt_short(),
+                signer_id.fmt_short(),
+            ));
         }
         let signable = canonical_signable(VSR_ANNOUNCE_SIGNING_DOMAIN, &payload)?;
         let signature = signer.sign(&signable);
@@ -517,19 +555,19 @@ impl SignedLeaderAnnouncement {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::UnsupportedVersion`] or [`VsrError::InvalidSignature`].
-    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), VsrError> {
+    /// Returns [`WireError`] or [`WireError`].
+    pub fn verify(&self, verifier: &impl ClaimVerifier) -> Result<(), WireError> {
         if self.version != VSR_WIRE_VERSION {
-            return Err(VsrError::UnsupportedVersion {
-                got: self.version,
-                expected: VSR_WIRE_VERSION,
-            });
+            return Err(WireError::unsupported_version(
+                self.version,
+                VSR_WIRE_VERSION,
+            ));
         }
         let signable = canonical_signable(VSR_ANNOUNCE_SIGNING_DOMAIN, &self.payload)?;
         verifier
             .verify(self.payload.primary, &signable, &self.signature)
-            .map_err(|_| VsrError::InvalidSignature {
-                sender_short: self.payload.primary.fmt_short(),
+            .map_err(|err| {
+                WireError::invalid_signature(self.payload.primary.fmt_short()).because(err)
             })
     }
 
@@ -537,14 +575,11 @@ impl SignedLeaderAnnouncement {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::Encode`] or [`VsrError::FrameTooLarge`].
-    pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>, VsrError> {
-        let bytes = postcard::to_allocvec(self).map_err(|err| VsrError::Encode(err.to_string()))?;
+    /// Returns [`WireError`] or [`WireError`].
+    pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>, WireError> {
+        let bytes = postcard::to_allocvec(self).map_err(WireError::encode)?;
         if bytes.len() > max_bytes {
-            return Err(VsrError::FrameTooLarge {
-                len: bytes.len(),
-                max: max_bytes,
-            });
+            return Err(WireError::frame_too_large(bytes.len(), max_bytes));
         }
         Ok(bytes)
     }
@@ -553,29 +588,25 @@ impl SignedLeaderAnnouncement {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::FrameTooLarge`], [`VsrError::Decode`],
-    /// [`VsrError::UnsupportedVersion`], or [`VsrError::InvalidSignature`].
+    /// Returns [`WireError`], [`WireError`],
+    /// [`WireError`], or [`WireError`].
     pub fn decode_and_verify(
         bytes: &[u8],
         max_bytes: usize,
         verifier: &impl ClaimVerifier,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, WireError> {
         if bytes.len() > max_bytes {
-            return Err(VsrError::FrameTooLarge {
-                len: bytes.len(),
-                max: max_bytes,
-            });
+            return Err(WireError::frame_too_large(bytes.len(), max_bytes));
         }
-        let ann: Self =
-            postcard::from_bytes(bytes).map_err(|err| VsrError::Decode(err.to_string()))?;
+        let ann: Self = postcard::from_bytes(bytes).map_err(WireError::decode)?;
         ann.verify(verifier)?;
         Ok(ann)
     }
 }
 
-fn canonical_signable<T: Serialize>(domain: &[u8], value: &T) -> Result<Vec<u8>, VsrError> {
-    let encoded = postcard::to_allocvec(value).map_err(|err| VsrError::Encode(err.to_string()))?;
-    let mut out = Vec::with_capacity(domain.len() + encoded.len());
+fn canonical_signable<T: Serialize>(domain: &[u8], value: &T) -> Result<Vec<u8>, WireError> {
+    let encoded = postcard::to_allocvec(value).map_err(WireError::encode)?;
+    let mut out = Vec::with_capacity(domain.len().saturating_add(encoded.len()));
     out.extend_from_slice(domain);
     out.extend_from_slice(&encoded);
     Ok(out)
@@ -584,14 +615,14 @@ fn canonical_signable<T: Serialize>(domain: &[u8], value: &T) -> Result<Vec<u8>,
 mod sig_bytes {
     use serde::{Deserializer, Serializer};
 
-    pub fn serialize<S>(sig: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(sig: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         serializer.serialize_bytes(sig)
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -608,8 +639,9 @@ mod sig_bytes {
             where
                 E: serde::de::Error,
             {
-                v.try_into()
-                    .map_err(|_| E::invalid_length(v.len(), &"64 bytes"))
+                v.try_into().map_err(|err| {
+                    E::custom(format_args!("expected 64 bytes, got {}: {err}", v.len()))
+                })
             }
         }
 
@@ -618,7 +650,6 @@ mod sig_bytes {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use proptest::prelude::*;
 
@@ -649,21 +680,21 @@ mod tests {
         tampered_sender.sender = mallory.peer_id();
         assert!(matches!(
             tampered_sender.verify(&verifier),
-            Err(VsrError::InvalidSignature { .. })
+            Err(ref e) if e.is_invalid_signature()
         ));
 
         let mut tampered_sig = env.clone();
         tampered_sig.signature[0] ^= 0xff;
         assert!(matches!(
             tampered_sig.verify(&verifier),
-            Err(VsrError::InvalidSignature { .. })
+            Err(ref e) if e.is_invalid_signature()
         ));
 
         let mut bad_ver = env;
         bad_ver.version = VSR_WIRE_VERSION + 1;
         assert!(matches!(
             bad_ver.verify(&verifier),
-            Err(VsrError::UnsupportedVersion { .. })
+            Err(ref e) if e.is_unsupported_version()
         ));
     }
 
@@ -696,11 +727,11 @@ mod tests {
         .expect("sign oversized");
         assert!(matches!(
             oversized.encode(512),
-            Err(VsrError::FrameTooLarge { .. })
+            Err(ref e) if e.is_frame_too_large()
         ));
         assert!(matches!(
             SignedVsrEnvelope::decode_and_verify(&[0xFF; 513], 512, &verifier),
-            Err(VsrError::FrameTooLarge { .. })
+            Err(ref e) if e.is_frame_too_large()
         ));
     }
 
@@ -748,8 +779,10 @@ mod tests {
             let ann_round = SignedLeaderAnnouncement::decode_and_verify(&ann_bytes, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier).expect("verify ann");
             prop_assert_eq!(ann_round, ann);
 
-            let _ = SignedVsrEnvelope::decode_and_verify(&garbage, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier);
-            let _ = SignedLeaderAnnouncement::decode_and_verify(&garbage, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier);
+            // Only a panic would fail this: any result is acceptable.
+            drop(std::hint::black_box(SignedVsrEnvelope::decode_and_verify(&garbage, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier)));
+            // Only a panic would fail this: any result is acceptable.
+            drop(std::hint::black_box(SignedLeaderAnnouncement::decode_and_verify(&garbage, DEFAULT_MAX_VSR_FRAME_BYTES, &verifier)));
         }
     }
 

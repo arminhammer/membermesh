@@ -23,7 +23,7 @@ fn topic_from_name(name: &str) -> TopicId {
     TopicId::from_bytes(*blake3::hash(name.as_bytes()).as_bytes())
 }
 
-#[given(regex = r"^a loopback auto-discovery port for the scenario$")]
+#[given("a loopback auto-discovery port for the scenario")]
 fn allocate_discovery_port(world: &mut MeshWorld) {
     world.discovery_port = NEXT_DISCOVERY_PORT.fetch_add(1, Ordering::Relaxed);
 }
@@ -124,7 +124,9 @@ async fn nodes_converge_shared_leader(world: &mut MeshWorld, csv: String, count:
         .map(|n| peer_id_from_endpoint(world.meshes.get(*n).expect("mesh").id()))
         .collect();
 
-    let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+    let deadline = Instant::now()
+        .checked_add(DISCOVERY_TIMEOUT)
+        .expect("deadline");
     loop {
         let mut leaders = BTreeSet::new();
         let mut all_match = true;
@@ -177,7 +179,9 @@ async fn discovery_nodes_converge_excluding(
     let excluded_id =
         peer_id_from_endpoint(world.meshes.get(&excluded).expect("excluded mesh").id());
 
-    let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+    let deadline = Instant::now()
+        .checked_add(DISCOVERY_TIMEOUT)
+        .expect("deadline");
     loop {
         let mut leaders = BTreeSet::new();
         let mut all_match = true;

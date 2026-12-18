@@ -8,36 +8,65 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/arminhammer/membermesh"
 
 [workspace.lints.rust]
-future_incompatible = { level = "warn", priority = -1 }
+future_incompatible = { level = "deny", priority = -1 }
 nonstandard_style = { level = "deny", priority = -1 }
-missing_docs = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+rust_2018_idioms = { level = "deny", priority = -1 }
+missing_docs = "deny"
+missing_debug_implementations = "deny"
+unreachable_pub = "deny"
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+# Duplicate transitive dependencies are usually outside this workspace's control.
+multiple_crate_versions = "allow"
+# Contradicts `unreachable_pub`, which is denied above.
+redundant_pub_crate = "allow"
 
-# Panic & safety prevention (exempt test modules/harnesses explicitly)
+# Panic prevention
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+panic_in_result_fn = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
 indexing_slicing = "deny"
-fallible_impl_from = "deny"
+string_slice = "deny"
+get_unwrap = "deny"
 
-# Match & API ergonomics
+# Types
+as_conversions = "deny"
+arithmetic_side_effects = "deny"
+exhaustive_enums = "deny"
+exhaustive_structs = "deny"
 wildcard_enum_match_arm = "deny"
 unneeded_field_pattern = "deny"
 fn_params_excessive_bools = "deny"
-must_use_candidate = "deny"
 
-# Performance & redundancy
+# Errors must not be dropped or flattened
+map_err_ignore = "deny"
+let_underscore_must_use = "deny"
+unused_result_ok = "deny"
+
+# Overrides must be `#[expect]` with a reason
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+# Stricter than the groups above.
+fallible_impl_from = "deny"
+must_use_candidate = "deny"
 redundant_clone = "deny"
 needless_collect = "deny"
 large_enum_variant = "deny"
@@ -51,21 +80,25 @@ cucumber = "0.23"
 ed25519-dalek = "3.0"
 iroh = "1.5"
 iroh-gossip = "0.103"
-membermesh = { path = "crates/membermesh", version = "0.1.0" }
-membermesh-testkit = { path = "crates/membermesh-testkit", version = "0.1.0" }
-membermesh-vsr = { path = "crates/membermesh-vsr", version = "0.1.0" }
+membermesh = { path = "crates/membermesh", version = "0.2.0" }
+membermesh-testkit = { path = "crates/membermesh-testkit", version = "0.2.0" }
+membermesh-vsr = { path = "crates/membermesh-vsr", version = "0.2.0" }
 n0-future = "0.3"
 opentelemetry = { version = "0.33", default-features = false, features = ["metrics", "trace"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing", "metrics", "trace"] }
-postcard = { version = "1.1", features = ["alloc", "use-std"] }
+postcard = { version = "1.1", default-features = false, features = ["alloc", "use-std"] }
 proptest = "1.12"
 rand = { version = "0.10", features = ["chacha"] }
 redb = "5"
 serde = { version = "1.0", features = ["derive"] }
 socket2 = "0.6"
 stateright = "0.31"
-thiserror = "2.0"
 tokio = { version = "1.45", features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util", "signal"] }
 tracing = "0.1"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Dependencies are optimised in dev and test builds: unoptimised TLS and signature
+# code makes each QUIC handshake slow enough to trip the RPC timeouts in live tests.
+[profile.dev.package."*"]
+opt-level = 2

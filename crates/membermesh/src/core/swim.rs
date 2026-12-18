@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use super::{
-    CoreError, DEFAULT_MAX_GOSSIP_BYTES, GossipEnvelope, GossipItem, GossipMessage, PeerId,
+    ConfigError, DEFAULT_MAX_GOSSIP_BYTES, GossipEnvelope, GossipItem, GossipMessage, PeerId,
     SimInstant,
 };
 
@@ -101,32 +101,32 @@ impl ProtocolConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidConfig`] if intervals, multipliers, or frame limits are invalid.
-    pub fn validate(&self) -> Result<(), CoreError> {
+    /// Returns [`ConfigError`] if intervals, multipliers, or frame limits are invalid.
+    pub fn validate(&self) -> Result<(), ConfigError> {
         if self.probe_interval_ms == 0 || self.probe_timeout_ms == 0 {
-            return Err(CoreError::InvalidConfig {
-                reason: "probe_interval_ms and probe_timeout_ms must be positive".to_owned(),
-            });
+            return Err(ConfigError::new(
+                "probe_interval_ms and probe_timeout_ms must be positive",
+            ));
         }
         if self.probe_timeout_ms.saturating_mul(2) > self.probe_interval_ms {
-            return Err(CoreError::InvalidConfig {
-                reason: "probe_timeout_ms * 2 must not exceed probe_interval_ms".to_owned(),
-            });
+            return Err(ConfigError::new(
+                "probe_timeout_ms * 2 must not exceed probe_interval_ms",
+            ));
         }
         if self.suspicion_min_mult == 0 || self.suspicion_max_mult < self.suspicion_min_mult {
-            return Err(CoreError::InvalidConfig {
-                reason: "suspicion_max_mult must be >= suspicion_min_mult > 0".to_owned(),
-            });
+            return Err(ConfigError::new(
+                "suspicion_max_mult must be >= suspicion_min_mult > 0",
+            ));
         }
         if self.anti_entropy_interval_ms == 0 || self.retransmit_mult == 0 {
-            return Err(CoreError::InvalidConfig {
-                reason: "anti_entropy_interval_ms and retransmit_mult must be positive".to_owned(),
-            });
+            return Err(ConfigError::new(
+                "anti_entropy_interval_ms and retransmit_mult must be positive",
+            ));
         }
         if self.max_gossip_bytes < 256 {
-            return Err(CoreError::InvalidConfig {
-                reason: "max_gossip_bytes must be at least 256 bytes".to_owned(),
-            });
+            return Err(ConfigError::new(
+                "max_gossip_bytes must be at least 256 bytes",
+            ));
         }
         Ok(())
     }
@@ -169,13 +169,13 @@ impl LhaState {
 
     /// Returns the interval multiplier `score + 1` (`1..=9`).
     #[must_use]
-    pub const fn multiplier(self) -> u64 {
-        (self.score as u64).saturating_add(1)
+    pub fn multiplier(self) -> u64 {
+        u64::from(self.score).saturating_add(1)
     }
 
     /// Scales a base interval by `(score + 1)`.
     #[must_use]
-    pub const fn scale_ms(self, base_ms: u64) -> u64 {
+    pub fn scale_ms(self, base_ms: u64) -> u64 {
         base_ms.saturating_mul(self.multiplier())
     }
 }
@@ -218,8 +218,17 @@ pub fn compute_suspicion_timeout_ms(
     let base_timeout = if span == 0 || confirmations == 0 || config.suspicion_confirmations == 0 {
         max_ms
     } else {
-        let num = log2_fp1024((confirmations as u64).saturating_add(1));
-        let den = log2_fp1024((config.suspicion_confirmations as u64).saturating_add(1)).max(1);
+        let num = log2_fp1024(
+            u64::try_from(confirmations)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        );
+        let den = log2_fp1024(
+            u64::try_from(config.suspicion_confirmations)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        )
+        .max(1);
         let ratio_fp = num.min(den);
         let reduction = span.saturating_mul(ratio_fp).checked_div(den).unwrap_or(0);
         max_ms.saturating_sub(reduction).max(min_ms)
@@ -236,6 +245,7 @@ pub fn compute_suspicion_timeout_ms(
 
 /// Active Lifeguard suspicion timer state for a suspected peer.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ActiveSuspicion {
     /// Target peer being suspected.
     pub peer_id: PeerId,
@@ -445,12 +455,6 @@ impl TransmitLimitedQueue {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 mod tests {
     use super::*;
 

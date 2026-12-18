@@ -1,31 +1,27 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    clippy::needless_pass_by_value
-)]
-
 use std::{
     fs::{self, OpenOptions},
     io::{Seek as _, SeekFrom, Write as _},
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::Arc,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use cucumber::{given, then, when};
-use membermesh::core::ClaimSigner as _;
+use membermesh::core::{ClaimSigner as _, SimInstant};
+use membermesh::peer_id_from_endpoint;
+use membermesh_testkit::cluster::LocalIrohCluster;
 use membermesh_vsr::{
     ClientId, Ed25519Signer, FileWalStorage, GroupId, LeaderOnlyStateMachine, LogEntry,
-    LogOperation, OpNumber, PersistId, PersistRequest, ReplicaConfig, ReplicaStatus, RequestId,
-    SnapshotRecord, ViewNumber, VsrError, VsrStorage as _, WalLoadMode,
+    LogOperation, MemoryStorage, OpNumber, PersistId, PersistRequest, PersistedState,
+    ReplicaConfig, ReplicaStatus, RequestId, SnapshotRecord, StorageError, ViewNumber, VsrConfig,
+    VsrEngine, VsrRuntime, VsrRuntimeConfig, VsrStorage, WalLoadMode,
 };
 
 use super::{VsrWorld, submit_csv};
 
 static BDD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub struct BddTempDir {
+pub(crate) struct BddTempDir {
     path: PathBuf,
 }
 
@@ -33,7 +29,8 @@ impl BddTempDir {
     fn new(prefix: &str) -> Self {
         let seq = BDD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
+        // Absent before the first run, so failing to remove it is fine.
+        drop(fs::remove_dir_all(&path));
         fs::create_dir_all(&path).expect("create bdd temp dir");
         Self { path }
     }
@@ -41,7 +38,8 @@ impl BddTempDir {
 
 impl Drop for BddTempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        // Absent before the first run, so failing to remove it is fine.
+        drop(fs::remove_dir_all(&self.path));
     }
 }
 
@@ -186,7 +184,8 @@ fn assert_strict_rejects_torn_tail(world: &mut VsrWorld) {
     let dir = world.wal_dir.as_ref().expect("wal_dir");
     let res = FileWalStorage::open(&dir.path, WalLoadMode::Strict);
     assert!(
-        matches!(res, Err(VsrError::CorruptStorage(_))),
+        res.as_ref()
+            .is_err_and(membermesh_vsr::StorageError::is_corrupt),
         "expected CorruptStorage from Strict open, got {res:?}"
     );
 }
@@ -223,7 +222,8 @@ fn assert_recover_rejects_bitflip(world: &mut VsrWorld) {
     let dir = world.wal_dir.as_ref().expect("wal_dir");
     let res = FileWalStorage::open(&dir.path, WalLoadMode::RecoverTornTail);
     assert!(
-        matches!(res, Err(VsrError::CorruptStorage(_))),
+        res.as_ref()
+            .is_err_and(membermesh_vsr::StorageError::is_corrupt),
         "expected CorruptStorage on bitflip, got {res:?}"
     );
 }
@@ -315,4 +315,92 @@ fn assert_replica_restored_snap_and_committed(
     assert_eq!(eng.snapshot_op(), OpNumber(expected_snap_op));
     assert_eq!(eng.commit_op(), OpNumber(expected_commit_op));
     cluster.check_invariants().expect("invariants hold");
+}
+
+/// In-memory storage whose WAL writes fail once `fail` is set.
+struct FaultyStorage {
+    inner: MemoryStorage,
+    fail: Arc<AtomicBool>,
+}
+
+impl VsrStorage for FaultyStorage {
+    fn load(&self) -> Result<Option<PersistedState>, StorageError> {
+        self.inner.load()
+    }
+
+    fn persist(&mut self, req: &PersistRequest) -> Result<(), StorageError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(StorageError::failed("disk full"));
+        }
+        self.inner.persist(req)
+    }
+
+    fn save_snapshot(&mut self, snap: &SnapshotRecord) -> Result<(), StorageError> {
+        self.inner.save_snapshot(snap)
+    }
+}
+
+#[given("a live single-voter VSR replica whose WAL writes can be made to fail")]
+async fn given_faulty_replica(world: &mut VsrWorld) {
+    let cluster = LocalIrohCluster::new();
+    let (_, endpoint) = cluster.bind_endpoint("solo").await.expect("bind");
+    let peer = peer_id_from_endpoint(endpoint.id());
+    let group = GroupId::from_label(b"bdd-faulty-wal");
+    let engine = VsrEngine::new(
+        group,
+        peer,
+        ReplicaConfig::new(vec![peer]).expect("replica config"),
+        VsrConfig::wan(),
+        LeaderOnlyStateMachine,
+        SimInstant(0),
+    )
+    .expect("engine");
+    let fail = Arc::new(AtomicBool::new(false));
+    let storage = FaultyStorage {
+        inner: MemoryStorage::default(),
+        fail: Arc::clone(&fail),
+    };
+    let (prepared, _) = VsrRuntime::prepare(
+        endpoint,
+        engine,
+        Box::new(storage),
+        VsrRuntimeConfig::new(group),
+    )
+    .expect("prepare");
+
+    world
+        .vsr_runtimes
+        .insert("solo".to_owned(), prepared.start());
+    world.live_cluster = Some(cluster);
+    world.wal_fault = Some(fail);
+}
+
+async fn propose_expecting_failure(world: &mut VsrWorld, request: u64, payload: &str) {
+    let err = world.vsr_runtimes["solo"]
+        .propose(ClientId(1), RequestId(request), payload.as_bytes().to_vec())
+        .await
+        .expect_err("proposal must fail");
+    world.proposal_errors.push(err);
+}
+
+#[when(regex = r#"^the WAL starts failing and a client proposes "([^"]+)"$"#)]
+async fn when_wal_fails(world: &mut VsrWorld, payload: String) {
+    world
+        .wal_fault
+        .as_ref()
+        .expect("fault switch")
+        .store(true, Ordering::SeqCst);
+    propose_expecting_failure(world, 1, &payload).await;
+}
+
+#[then("the proposal fails with a storage error instead of timing out")]
+fn then_storage_error(world: &mut VsrWorld) {
+    let err = world.proposal_errors.last().expect("an error");
+    assert!(err.is_storage(), "got {err:?}");
+}
+
+#[then("a later proposal is also refused with a storage error")]
+async fn then_later_refused(world: &mut VsrWorld) {
+    propose_expecting_failure(world, 2, "later=2").await;
+    then_storage_error(world);
 }

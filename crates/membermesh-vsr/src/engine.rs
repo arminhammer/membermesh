@@ -1,3 +1,6 @@
+use crate::{
+    ConfigError, EngineError, ProposeError, ReadError, ReconfigureError, StateMachineError,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -12,7 +15,7 @@ use crate::{
     PersistedState, PrepareMsg, RecoveryPrimaryState, RecoveryResponseMsg, ReplicaConfig,
     ReplicaStatus, RequestId, SignedLeaderAnnouncement, SignedVsrEnvelope, SnapshotChunkMsg,
     SnapshotDescriptor, SnapshotRecord, StartViewMsg, StateMachine, ViewNumber, VsrConfig,
-    VsrError, VsrMessage,
+    VsrMessage,
     snapshot::{SnapshotAssembler, SnapshotCache},
 };
 
@@ -20,6 +23,10 @@ const SNAPSHOT_PIPELINE_WINDOW: usize = 4;
 
 /// Durable state write requested by [`VsrEngine`] before emitting corresponding protocol effects.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "storage implementations are tested by building requests directly"
+)]
 pub struct PersistRequest {
     /// Correlation identifier echoed back via [`VsrInput::Persisted`].
     pub id: PersistId,
@@ -45,6 +52,7 @@ pub struct PersistRequest {
 
 /// Inputs fed into the Sans-I/O [`VsrEngine`].
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum VsrInput {
     /// Virtual or monotonic clock tick advancing timers, heartbeats, retransmits, and view changes.
     Tick,
@@ -98,6 +106,7 @@ impl VsrInput {
 
 /// Side effects emitted by [`VsrEngine::handle_input`] for the runtime or simulator to execute.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum VsrAction<O> {
     /// Send a signed VSR protocol envelope to `to`.
     Send {
@@ -133,7 +142,7 @@ pub enum VsrAction<O> {
         /// Caller-supplied read identifier.
         read_id: u64,
         /// Reason the read could not be safely served.
-        error: VsrError,
+        error: ReadError,
     },
     /// Client write proposal was rejected locally.
     ProposalRejected {
@@ -142,12 +151,12 @@ pub enum VsrAction<O> {
         /// Originating request identifier.
         request_id: RequestId,
         /// Rejection reason.
-        error: VsrError,
+        error: ProposeError,
     },
     /// Reconfiguration proposal was rejected locally.
     ReconfigurationRejected {
         /// Rejection reason.
-        error: VsrError,
+        error: ReconfigureError,
     },
     /// Local replica observed an updated primary or epoch/view leader transition.
     LeaderChanged {
@@ -333,6 +342,11 @@ pub struct VsrEngine<S: StateMachine> {
     start_view_change_votes: BTreeMap<ViewNumber, BTreeSet<PeerId>>,
     do_view_change_msgs: BTreeMap<ViewNumber, BTreeMap<PeerId, DoViewChangeMsg>>,
     pending_reconfig: Option<OpNumber>,
+    /// The last epoch transition built here, resent as-is so that a snapshot download it started
+    /// can carry on.
+    transition: Option<EpochTransitionMsg>,
+    /// The newest epoch each peer has sent a message in.
+    peer_epochs: BTreeMap<PeerId, EpochNumber>,
     next_read_seq: u64,
     pending_reads: BTreeMap<u64, PendingRead>,
     lease_probes: BTreeMap<u64, LeaseProbeRound>,
@@ -346,12 +360,18 @@ pub struct VsrEngine<S: StateMachine> {
     recovery_responses: BTreeMap<(EpochNumber, ViewNumber), BTreeMap<PeerId, RecoveryResponseMsg>>,
 }
 
+impl<S: StateMachine> std::fmt::Debug for VsrEngine<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VsrEngine").finish_non_exhaustive()
+    }
+}
+
 impl<S: StateMachine> VsrEngine<S> {
     /// Creates a new VSR replica starting in epoch 0, view 0 with `ReplicaStatus::Normal`.
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::InvalidConfiguration`] if `vsr_config` is invalid or `local_id` is
+    /// Returns [`EngineError`] if `vsr_config` is invalid or `local_id` is
     /// not a member of `config`.
     pub fn new(
         group_id: GroupId,
@@ -360,12 +380,14 @@ impl<S: StateMachine> VsrEngine<S> {
         vsr_config: VsrConfig,
         state_machine: S,
         now: SimInstant,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, EngineError> {
         vsr_config.validate()?;
         if !config.contains(local_id) {
-            return Err(VsrError::NotVoter {
-                peer_short: local_id.fmt_short(),
-            });
+            return Err(ConfigError::invalid(format!(
+                "peer {} is not a voter in the active configuration",
+                local_id.fmt_short()
+            ))
+            .into());
         }
         Ok(Self {
             group_id,
@@ -395,6 +417,8 @@ impl<S: StateMachine> VsrEngine<S> {
             start_view_change_votes: BTreeMap::new(),
             do_view_change_msgs: BTreeMap::new(),
             pending_reconfig: None,
+            transition: None,
+            peer_epochs: BTreeMap::new(),
             next_read_seq: 0,
             pending_reads: BTreeMap::new(),
             lease_probes: BTreeMap::new(),
@@ -416,7 +440,7 @@ impl<S: StateMachine> VsrEngine<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::InvalidConfiguration`] if `vsr_config` is invalid.
+    /// Returns [`EngineError`] if `vsr_config` is invalid.
     pub fn new_joining(
         group_id: GroupId,
         local_id: PeerId,
@@ -424,7 +448,7 @@ impl<S: StateMachine> VsrEngine<S> {
         vsr_config: VsrConfig,
         state_machine: S,
         now: SimInstant,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, EngineError> {
         vsr_config.validate()?;
         Ok(Self {
             group_id,
@@ -454,6 +478,8 @@ impl<S: StateMachine> VsrEngine<S> {
             start_view_change_votes: BTreeMap::new(),
             do_view_change_msgs: BTreeMap::new(),
             pending_reconfig: None,
+            transition: None,
+            peer_epochs: BTreeMap::new(),
             next_read_seq: 0,
             pending_reads: BTreeMap::new(),
             lease_probes: BTreeMap::new(),
@@ -475,7 +501,7 @@ impl<S: StateMachine> VsrEngine<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::InvalidConfiguration`] if `vsr_config` is invalid.
+    /// Returns [`EngineError`] if `vsr_config` is invalid.
     pub fn new_recovering(
         group_id: GroupId,
         local_id: PeerId,
@@ -484,7 +510,7 @@ impl<S: StateMachine> VsrEngine<S> {
         state_machine: S,
         nonce: u64,
         now: SimInstant,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, EngineError> {
         let mut engine = Self::new_joining(
             group_id,
             local_id,
@@ -504,8 +530,8 @@ impl<S: StateMachine> VsrEngine<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::InvalidConfiguration`] if `vsr_config` is invalid, or
-    /// [`VsrError::StateMachine`] if restoring `persisted.snapshot` fails.
+    /// Returns [`EngineError`] if `vsr_config` is invalid, or
+    /// [`EngineError`] if restoring `persisted.snapshot` fails.
     pub fn from_persisted(
         group_id: GroupId,
         local_id: PeerId,
@@ -513,49 +539,25 @@ impl<S: StateMachine> VsrEngine<S> {
         mut state_machine: S,
         persisted: PersistedState,
         now: SimInstant,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, EngineError> {
         vsr_config.validate()?;
         if persisted.snapshot_op.0 > 0 || !persisted.snapshot.is_empty() {
             state_machine.restore(&persisted.snapshot)?;
         }
 
-        let mut applied_op = persisted.snapshot_op;
         let mut log = BTreeMap::new();
         let mut client_table = BTreeMap::new();
-        let mut pending_reconfig = None;
-
-        for entry in persisted.entries {
-            if entry.op <= persisted.snapshot_op {
-                continue;
-            }
-            if entry.op <= persisted.commit_op {
-                let token = FencingToken {
-                    epoch: entry.epoch,
-                    view: entry.view,
-                    commit_op: entry.op,
-                };
-                if let LogOperation::Command {
-                    client_id,
-                    request_id,
-                    payload,
-                } = &entry.operation
-                {
-                    let output = state_machine.apply(token, payload);
-                    client_table.insert(
-                        *client_id,
-                        ClientRecord {
-                            request_id: *request_id,
-                            op: entry.op,
-                            result: Some(output),
-                        },
-                    );
-                }
-                applied_op = entry.op;
-            } else if matches!(entry.operation, LogOperation::Reconfiguration { .. }) {
-                pending_reconfig = Some(entry.op);
-            }
-            log.insert(entry.op, entry);
-        }
+        let Replayed {
+            applied_op,
+            pending_reconfig,
+        } = replay_entries(
+            persisted.entries,
+            persisted.snapshot_op,
+            persisted.commit_op,
+            &mut state_machine,
+            &mut log,
+            &mut client_table,
+        );
 
         let op_number = log
             .keys()
@@ -613,6 +615,8 @@ impl<S: StateMachine> VsrEngine<S> {
             start_view_change_votes: BTreeMap::new(),
             do_view_change_msgs: BTreeMap::new(),
             pending_reconfig,
+            transition: None,
+            peer_epochs: BTreeMap::new(),
             next_read_seq: 0,
             pending_reads: BTreeMap::new(),
             lease_probes: BTreeMap::new(),
@@ -632,7 +636,7 @@ impl<S: StateMachine> VsrEngine<S> {
     /// When `true` (default in [`crate::VsrRuntime`]), the engine emits [`VsrAction::SnapshotNeeded`]
     /// and delays `GetSnapshotChunk` fallback until stream timeout. When `false` (default in [`crate::VsrSimCluster`]),
     /// it immediately pipelines indexed `GetSnapshotChunk` requests over protocol envelopes.
-    pub fn set_streaming_transport(&mut self, enabled: bool) {
+    pub const fn set_streaming_transport(&mut self, enabled: bool) {
         self.streaming_transport = enabled;
     }
 
@@ -649,14 +653,19 @@ impl<S: StateMachine> VsrEngine<S> {
 
     /// Compacts all applied log entries up through `applied_op` into a [`SnapshotRecord`].
     ///
-    /// Returns `None` if no new operations have been applied since `snapshot_op`.
-    #[must_use]
-    pub fn compact_now(&mut self) -> Option<SnapshotRecord> {
+    /// Returns `Ok(None)` if no new operations have been applied since `snapshot_op`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateMachineError`] if the state machine cannot produce a snapshot. The log and
+    /// the previous snapshot are left unchanged.
+    pub fn compact_now(&mut self) -> Result<Option<SnapshotRecord>, StateMachineError> {
         if self.applied_op <= self.snapshot_op {
-            return None;
+            return Ok(None);
         }
+        // Take the snapshot before changing anything, so a failure leaves the log intact.
+        let raw = self.state_machine.snapshot()?;
         self.snapshot_op = self.applied_op;
-        let raw = self.state_machine.snapshot();
         let chunk_size = u32::try_from(self.vsr_config.snapshot_chunk_bytes).unwrap_or(u32::MAX);
         let desc = SnapshotDescriptor::from_bytes(self.snapshot_op, self.epoch, &raw, chunk_size);
         let arc_bytes: Arc<[u8]> = Arc::from(raw.clone());
@@ -665,7 +674,7 @@ impl<S: StateMachine> VsrEngine<S> {
         self.snapshot_bytes = arc_bytes;
         self.snapshot_descriptor = Some(desc);
         self.log.retain(|&op, _| op > self.snapshot_op);
-        Some(SnapshotRecord {
+        Ok(Some(SnapshotRecord {
             epoch: self.epoch,
             view: self.view,
             last_normal_view: self.last_normal_view,
@@ -673,7 +682,7 @@ impl<S: StateMachine> VsrEngine<S> {
             config: self.config.clone(),
             snapshot_op: self.snapshot_op,
             snapshot: raw,
-        })
+        }))
     }
 
     fn snapshot_wire_payload(&self) -> (Option<Vec<u8>>, Option<SnapshotDescriptor>) {
@@ -699,8 +708,17 @@ impl<S: StateMachine> VsrEngine<S> {
         }
     }
 
-    fn build_epoch_transition_msg(&mut self) -> EpochTransitionMsg {
-        let raw = self.state_machine.snapshot();
+    /// Returns `None` if the state machine cannot produce a snapshot. Nothing is sent then: an
+    /// empty payload would replace the receiver's state. The primary tries again with its next
+    /// heartbeat.
+    fn build_epoch_transition_msg(&mut self) -> Option<EpochTransitionMsg> {
+        let raw = match self.state_machine.snapshot() {
+            Ok(raw) => raw,
+            Err(err) => {
+                warn!("vsr epoch transition withheld: {err}");
+                return None;
+            }
+        };
         let chunk_size = u32::try_from(self.vsr_config.snapshot_chunk_bytes).unwrap_or(u32::MAX);
         let desc = SnapshotDescriptor::from_bytes(self.commit_op, self.epoch, &raw, chunk_size);
         let arc_bytes: Arc<[u8]> = Arc::from(raw.clone());
@@ -713,13 +731,58 @@ impl<S: StateMachine> VsrEngine<S> {
         let entries =
             cap_entries_to_budget(self.log_entries(), self.vsr_config.max_frame_bytes / 2);
 
-        EpochTransitionMsg {
+        let msg = EpochTransitionMsg {
             new_epoch: self.epoch,
             new_config: self.config.clone(),
             commit_op: self.commit_op,
             snapshot,
             snapshot_descriptor: Some(desc),
             entries,
+        };
+        self.transition = Some(msg.clone());
+        Some(msg)
+    }
+
+    /// Resends the current epoch transition to voters not yet heard from in this epoch. A joining
+    /// replica cannot ask for it, so one lost message would otherwise strand it.
+    fn resend_epoch_transition(
+        &mut self,
+        actions: &mut Vec<VsrAction<S::Output>>,
+        signer: &impl ClaimSigner,
+    ) {
+        if self.epoch.0 == 0 {
+            return;
+        }
+        let missing: Vec<PeerId> = self
+            .config
+            .voters()
+            .iter()
+            .copied()
+            .filter(|&peer| {
+                peer != self.local_id && self.peer_epochs.get(&peer) != Some(&self.epoch)
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let reusable = self.transition.as_ref().filter(|msg| {
+            msg.new_epoch == self.epoch
+                && (!msg.snapshot.is_empty()
+                    || msg.snapshot_descriptor.as_ref().is_none_or(|desc| {
+                        desc.total_bytes == 0
+                            || self.snapshot_cache.get(&desc.blake3_hash).is_some()
+                    }))
+        });
+        let msg = match reusable {
+            Some(msg) => msg.clone(),
+            None => match self.build_epoch_transition_msg() {
+                Some(msg) => msg,
+                None => return,
+            },
+        };
+        let msg = VsrMessage::EpochTransition(Box::new(msg));
+        for peer in missing {
+            self.push_send(peer, msg.clone(), actions, signer);
         }
     }
 
@@ -849,7 +912,10 @@ impl<S: StateMachine> VsrEngine<S> {
     /// Returns `true` if this replica holds an active quorum-backed primary lease at `now`.
     #[must_use]
     pub fn is_lease_valid(&self, now: SimInstant) -> bool {
-        self.is_primary() && self.lease_valid_until.is_some_and(|until| now.0 < until.0)
+        // A single voter is its own quorum: no other primary can exist, however late its timer.
+        self.is_primary()
+            && (self.config.len() == 1
+                || self.lease_valid_until.is_some_and(|until| now.0 < until.0))
     }
 
     /// Returns a reference to the deterministic state machine.
@@ -941,29 +1007,24 @@ impl<S: StateMachine> VsrEngine<S> {
             ),
             ReplicaStatus::Recovering => {
                 if self.recovery_nonce.is_some() {
-                    if let Some(last) = self.last_recovery_sent {
-                        SimInstant(
-                            last.0
-                                .saturating_add(self.vsr_config.prepare_retransmit_ms)
-                                .max(now.0.saturating_add(1)),
-                        )
-                    } else {
-                        SimInstant(now.0.saturating_add(1))
-                    }
+                    let soonest = now.0.saturating_add(1);
+                    SimInstant(self.last_recovery_sent.map_or(soonest, |last| {
+                        last.0
+                            .saturating_add(self.vsr_config.prepare_retransmit_ms)
+                            .max(soonest)
+                    }))
                 } else {
                     SimInstant(now.0.saturating_add(self.vsr_config.heartbeat_interval_ms))
                 }
             }
         };
-        if let Some(ref inc) = self.incoming_snapshot {
+        self.incoming_snapshot.as_ref().map_or(base, |inc| {
             let snap_due = inc.fallback_after.map_or_else(
                 || now.0.saturating_add(self.vsr_config.prepare_retransmit_ms),
                 |at| at.0.max(now.0.saturating_add(1)),
             );
             SimInstant(base.0.min(snap_due))
-        } else {
-            base
-        }
+        })
     }
 
     fn handle_tick(
@@ -1045,7 +1106,7 @@ impl<S: StateMachine> VsrEngine<S> {
             if let Some(pr) = self.pending_reads.remove(&seq) {
                 actions.push(VsrAction::ReadFailed {
                     read_id: pr.read_id,
-                    error: VsrError::LeaseExpired,
+                    error: ReadError::lease_expired(),
                 });
             }
         }
@@ -1115,7 +1176,21 @@ impl<S: StateMachine> VsrEngine<S> {
                 read_seq: seq,
             };
             self.broadcast_to_backups(&hb, actions, signer);
+            self.resend_epoch_transition(actions, signer);
         }
+    }
+
+    /// Why this replica cannot take a new proposal at all, if it cannot.
+    fn proposal_refusal(&self) -> Option<ProposeError> {
+        if self.status != ReplicaStatus::Normal {
+            return Some(ProposeError::not_normal(self.status));
+        }
+        if !self.is_primary() {
+            return Some(ProposeError::not_primary(self.view, self.primary()));
+        }
+        self.pending_reconfig
+            .is_some()
+            .then(ProposeError::reconfiguration_in_progress)
     }
 
     fn handle_propose(
@@ -1126,32 +1201,11 @@ impl<S: StateMachine> VsrEngine<S> {
         payload: Vec<u8>,
         actions: &mut Vec<VsrAction<S::Output>>,
     ) {
-        if self.status != ReplicaStatus::Normal {
+        if let Some(error) = self.proposal_refusal() {
             actions.push(VsrAction::ProposalRejected {
                 client_id,
                 request_id,
-                error: VsrError::NotNormal {
-                    status: self.status,
-                },
-            });
-            return;
-        }
-        if !self.is_primary() {
-            actions.push(VsrAction::ProposalRejected {
-                client_id,
-                request_id,
-                error: VsrError::NotPrimary {
-                    view: self.view,
-                    primary: self.primary(),
-                },
-            });
-            return;
-        }
-        if self.pending_reconfig.is_some() {
-            actions.push(VsrAction::ProposalRejected {
-                client_id,
-                request_id,
-                error: VsrError::ReconfigurationInProgress,
+                error,
             });
             return;
         }
@@ -1180,7 +1234,7 @@ impl<S: StateMachine> VsrEngine<S> {
             actions.push(VsrAction::ProposalRejected {
                 client_id,
                 request_id,
-                error: VsrError::InvalidConfiguration("max_inflight_prepares reached".to_owned()),
+                error: ProposeError::overloaded(),
             });
             return;
         }
@@ -1248,30 +1302,25 @@ impl<S: StateMachine> VsrEngine<S> {
     ) {
         if self.status != ReplicaStatus::Normal {
             actions.push(VsrAction::ReconfigurationRejected {
-                error: VsrError::NotNormal {
-                    status: self.status,
-                },
+                error: ReconfigureError::not_normal(self.status),
             });
             return;
         }
         if !self.is_primary() {
             actions.push(VsrAction::ReconfigurationRejected {
-                error: VsrError::NotPrimary {
-                    view: self.view,
-                    primary: self.primary(),
-                },
+                error: ReconfigureError::not_primary(self.view, self.primary()),
             });
             return;
         }
         if self.pending_reconfig.is_some() {
             actions.push(VsrAction::ReconfigurationRejected {
-                error: VsrError::ReconfigurationInProgress,
+                error: ReconfigureError::in_progress(),
             });
             return;
         }
         if new_config == self.config {
             actions.push(VsrAction::ReconfigurationRejected {
-                error: VsrError::InvalidConfiguration(
+                error: ReconfigureError::invalid(
                     "new_config is identical to active config".to_owned(),
                 ),
             });
@@ -1336,19 +1385,14 @@ impl<S: StateMachine> VsrEngine<S> {
         if self.status != ReplicaStatus::Normal {
             actions.push(VsrAction::ReadFailed {
                 read_id,
-                error: VsrError::NotNormal {
-                    status: self.status,
-                },
+                error: ReadError::not_normal(self.status),
             });
             return;
         }
         if !self.is_primary() {
             actions.push(VsrAction::ReadFailed {
                 read_id,
-                error: VsrError::NotPrimary {
-                    view: self.view,
-                    primary: self.primary(),
-                },
+                error: ReadError::not_primary(self.view, self.primary()),
             });
             return;
         }
@@ -1398,19 +1442,14 @@ impl<S: StateMachine> VsrEngine<S> {
         if self.status != ReplicaStatus::Normal {
             actions.push(VsrAction::ReadFailed {
                 read_id,
-                error: VsrError::NotNormal {
-                    status: self.status,
-                },
+                error: ReadError::not_normal(self.status),
             });
             return;
         }
         if !self.is_primary() {
             actions.push(VsrAction::ReadFailed {
                 read_id,
-                error: VsrError::NotPrimary {
-                    view: self.view,
-                    primary: self.primary(),
-                },
+                error: ReadError::not_primary(self.view, self.primary()),
             });
             return;
         }
@@ -1422,7 +1461,7 @@ impl<S: StateMachine> VsrEngine<S> {
         } else {
             actions.push(VsrAction::ReadFailed {
                 read_id,
-                error: VsrError::LeaseExpired,
+                error: ReadError::lease_expired(),
             });
         }
     }
@@ -1473,10 +1512,16 @@ impl<S: StateMachine> VsrEngine<S> {
             return;
         }
 
+        if let Some(epoch) = msg_epoch(&envelope.message) {
+            self.peer_epochs.insert(sender, epoch);
+        }
+
         // If sender is lagging in an older epoch, help it catch up cleanly.
         if msg_epoch(&envelope.message).is_some_and(|e| e < self.epoch) {
-            let sync_msg = VsrMessage::EpochTransition(Box::new(self.build_epoch_transition_msg()));
-            self.push_send(sender, sync_msg, actions, signer);
+            if let Some(msg) = self.build_epoch_transition_msg() {
+                let sync_msg = VsrMessage::EpochTransition(Box::new(msg));
+                self.push_send(sender, sync_msg, actions, signer);
+            }
             return;
         }
 
@@ -1700,15 +1745,16 @@ impl<S: StateMachine> VsrEngine<S> {
                 }
             }
             if epoch_changed {
-                let trans_msg =
-                    VsrMessage::EpochTransition(Box::new(self.build_epoch_transition_msg()));
-                for &peer in self.config.voters() {
-                    if peer != self.local_id {
-                        sends.push(DeferredSend {
-                            to: peer,
-                            message: trans_msg.clone(),
-                            require_same_epoch_view: None,
-                        });
+                if let Some(msg) = self.build_epoch_transition_msg() {
+                    let trans_msg = VsrMessage::EpochTransition(Box::new(msg));
+                    for &peer in self.config.voters() {
+                        if peer != self.local_id {
+                            sends.push(DeferredSend {
+                                to: peer,
+                                message: trans_msg.clone(),
+                                require_same_epoch_view: None,
+                            });
+                        }
                     }
                 }
                 if let Ok(ann) = SignedLeaderAnnouncement::sign(
@@ -2221,13 +2267,10 @@ impl<S: StateMachine> VsrEngine<S> {
             if dvc.commit_op > max_commit {
                 max_commit = dvc.commit_op;
             }
-            let replace = match best {
-                None => true,
-                Some(cur) => {
-                    (dvc.last_normal_view, dvc.op_number, dvc.snapshot_op)
-                        > (cur.last_normal_view, cur.op_number, cur.snapshot_op)
-                }
-            };
+            let replace = best.is_none_or(|cur| {
+                (dvc.last_normal_view, dvc.op_number, dvc.snapshot_op)
+                    > (cur.last_normal_view, cur.op_number, cur.snapshot_op)
+            });
             if replace {
                 best = Some(dvc);
             }
@@ -2343,14 +2386,16 @@ impl<S: StateMachine> VsrEngine<S> {
             .collect();
 
         if epoch_changed {
-            let trans = VsrMessage::EpochTransition(Box::new(self.build_epoch_transition_msg()));
-            for &peer in self.config.voters() {
-                if peer != self.local_id {
-                    sends.push(DeferredSend {
-                        to: peer,
-                        message: trans.clone(),
-                        require_same_epoch_view: None,
-                    });
+            if let Some(msg) = self.build_epoch_transition_msg() {
+                let trans = VsrMessage::EpochTransition(Box::new(msg));
+                for &peer in self.config.voters() {
+                    if peer != self.local_id {
+                        sends.push(DeferredSend {
+                            to: peer,
+                            message: trans.clone(),
+                            require_same_epoch_view: None,
+                        });
+                    }
                 }
             }
         } else if prev_epoch == self.epoch && self.config.len() == 1 {
@@ -2655,8 +2700,10 @@ impl<S: StateMachine> VsrEngine<S> {
             }
         }
         let mut events = Vec::new();
+        let prev_commit = self.commit_op;
         let epoch_changed = self.commit_up_to(commit_op.min(self.op_number), &mut events);
-        if restored_snap || !appended.is_empty() || epoch_changed {
+        // A commit must reach disk even when nothing was appended; its events ride on the write.
+        if restored_snap || !appended.is_empty() || self.commit_op > prev_commit {
             let persist_snap = restored_snap.then(|| self.snapshot_bytes.to_vec());
             let persist_snap_op = restored_snap.then_some(self.snapshot_op);
             self.schedule_persist(
@@ -2830,14 +2877,12 @@ impl<S: StateMachine> VsrEngine<S> {
             self.snapshot_descriptor = None;
         }
         self.commit_op = ps.commit_op;
-        self.applied_op = ps.snapshot_op;
         self.log.clear();
         self.client_table.clear();
         self.prepare_oks.clear();
         self.prepare_last_sent.clear();
         self.start_view_change_votes.clear();
         self.do_view_change_msgs.clear();
-        self.pending_reconfig = None;
         self.lease_valid_until = None;
         self.lease_probes.clear();
         self.last_primary_activity = now;
@@ -2845,38 +2890,16 @@ impl<S: StateMachine> VsrEngine<S> {
         self.last_recovery_sent = None;
         self.recovery_responses.clear();
 
-        for entry in ps.entries {
-            if entry.op <= self.snapshot_op {
-                continue;
-            }
-            if entry.op <= self.commit_op {
-                let token = FencingToken {
-                    epoch: entry.epoch,
-                    view: entry.view,
-                    commit_op: entry.op,
-                };
-                if let LogOperation::Command {
-                    client_id,
-                    request_id,
-                    payload,
-                } = &entry.operation
-                {
-                    let output = self.state_machine.apply(token, payload);
-                    self.client_table.insert(
-                        *client_id,
-                        ClientRecord {
-                            request_id: *request_id,
-                            op: entry.op,
-                            result: Some(output),
-                        },
-                    );
-                }
-                self.applied_op = entry.op;
-            } else if matches!(entry.operation, LogOperation::Reconfiguration { .. }) {
-                self.pending_reconfig = Some(entry.op);
-            }
-            self.log.insert(entry.op, entry);
-        }
+        let replayed = replay_entries(
+            ps.entries,
+            self.snapshot_op,
+            self.commit_op,
+            &mut self.state_machine,
+            &mut self.log,
+            &mut self.client_table,
+        );
+        self.applied_op = replayed.applied_op;
+        self.pending_reconfig = replayed.pending_reconfig;
         self.op_number = self
             .log
             .keys()
@@ -2936,6 +2959,11 @@ impl<S: StateMachine> VsrEngine<S> {
         signer: &impl ClaimSigner,
     ) {
         if msg.new_epoch <= self.epoch {
+            return;
+        }
+        // A replica that lost its state has to finish the recovery protocol first. A joining
+        // replica is also `Recovering`, but has no recovery nonce.
+        if self.status == ReplicaStatus::Recovering && self.recovery_nonce.is_some() {
             return;
         }
         let sender_authorized = self.config.contains(sender) || msg.new_config.contains(sender);
@@ -3467,9 +3495,12 @@ impl<S: StateMachine> VsrEngine<S> {
         if self.vsr_config.snapshot_interval_ops > 0
             && self.applied_op.0.saturating_sub(self.snapshot_op.0)
                 >= self.vsr_config.snapshot_interval_ops
-            && let Some(snap) = self.compact_now()
         {
-            actions.push(VsrAction::Compact(Box::new(snap)));
+            match self.compact_now() {
+                Ok(Some(snap)) => actions.push(VsrAction::Compact(Box::new(snap))),
+                Ok(None) => {}
+                Err(err) => warn!("vsr compaction skipped: {err}"),
+            }
         }
     }
 
@@ -3551,10 +3582,7 @@ impl<S: StateMachine> VsrEngine<S> {
         for (_, pr) in reads {
             actions.push(VsrAction::ReadFailed {
                 read_id: pr.read_id,
-                error: VsrError::NotPrimary {
-                    view: self.view,
-                    primary: self.primary(),
-                },
+                error: ReadError::not_primary(self.view, self.primary()),
             });
         }
     }
@@ -3608,6 +3636,60 @@ impl<O> PendingPersist<O> {
     }
 }
 
+/// Where replaying a log above its snapshot left the replica.
+struct Replayed {
+    applied_op: OpNumber,
+    pending_reconfig: Option<OpNumber>,
+}
+
+/// Applies the committed entries above `snapshot_op` and keeps all of them in `log`.
+fn replay_entries<S: StateMachine>(
+    entries: Vec<LogEntry>,
+    snapshot_op: OpNumber,
+    commit_op: OpNumber,
+    state_machine: &mut S,
+    log: &mut BTreeMap<OpNumber, LogEntry>,
+    client_table: &mut BTreeMap<ClientId, ClientRecord<S::Output>>,
+) -> Replayed {
+    let mut replayed = Replayed {
+        applied_op: snapshot_op,
+        pending_reconfig: None,
+    };
+    for entry in entries {
+        if entry.op <= snapshot_op {
+            continue;
+        }
+        if entry.op <= commit_op {
+            let token = FencingToken {
+                epoch: entry.epoch,
+                view: entry.view,
+                commit_op: entry.op,
+            };
+            if let LogOperation::Command {
+                client_id,
+                request_id,
+                payload,
+            } = &entry.operation
+            {
+                let output = state_machine.apply(token, payload);
+                client_table.insert(
+                    *client_id,
+                    ClientRecord {
+                        request_id: *request_id,
+                        op: entry.op,
+                        result: Some(output),
+                    },
+                );
+            }
+            replayed.applied_op = entry.op;
+        } else if matches!(entry.operation, LogOperation::Reconfiguration { .. }) {
+            replayed.pending_reconfig = Some(entry.op);
+        }
+        log.insert(entry.op, entry);
+    }
+    replayed
+}
+
 fn cap_entries_to_budget(entries: Vec<LogEntry>, max_bytes: usize) -> Vec<LogEntry> {
     let mut out = Vec::new();
     let mut used = 0usize;
@@ -3643,7 +3725,6 @@ const fn msg_epoch(msg: &VsrMessage) -> Option<EpochNumber> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::{Ed25519Signer, Ed25519Verifier, LeaderOnlyStateMachine};
@@ -3657,6 +3738,121 @@ mod tests {
         let cfg = ReplicaConfig::new(signers.iter().map(ClaimSigner::peer_id).collect())
             .expect("valid config");
         (signers, cfg)
+    }
+
+    #[test]
+    fn a_single_voter_keeps_its_lease_when_its_timer_runs_late() {
+        let signer = Ed25519Signer::from_seed([1u8; 32]);
+        let config = ReplicaConfig::new(vec![signer.peer_id()]).expect("one voter");
+        let mut only = VsrEngine::new(
+            GroupId::from_label(b"unit-group"),
+            signer.peer_id(),
+            config,
+            VsrConfig::lan(),
+            LeaderOnlyStateMachine,
+            SimInstant(0),
+        )
+        .expect("init");
+
+        let actions = only.handle_input(
+            SimInstant(60_000),
+            VsrInput::RequestLeasedRead { read_id: 7 },
+            &signer,
+            &Ed25519Verifier,
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, VsrAction::LinearizableReadReady { read_id: 7, .. })),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn a_state_transfer_that_only_advances_the_commit_is_persisted() {
+        let (signers, cfg) = make_replicas();
+        let group = GroupId::from_label(b"unit-group");
+        let verifier = Ed25519Verifier;
+        let [mut primary, mut backup] = [&signers[0], &signers[1]].map(|signer| {
+            VsrEngine::new(
+                group,
+                signer.peer_id(),
+                cfg.clone(),
+                VsrConfig::lan(),
+                LeaderOnlyStateMachine,
+                SimInstant(0),
+            )
+            .expect("init")
+        });
+        let proposed = primary.handle_input(
+            SimInstant(1),
+            VsrInput::Propose {
+                client_id: ClientId(1),
+                request_id: RequestId(1),
+                payload: b"a".to_vec(),
+            },
+            &signers[0],
+            &verifier,
+        );
+        let persist = proposed.iter().find_map(|a| {
+            let VsrAction::Persist(req) = a else {
+                return None;
+            };
+            Some(req.id)
+        });
+        let sent = primary.handle_input(
+            SimInstant(2),
+            VsrInput::Persisted {
+                id: persist.expect("primary persists"),
+            },
+            &signers[0],
+            &verifier,
+        );
+        let prepare = sent
+            .iter()
+            .find_map(|a| {
+                let VsrAction::Send { to, envelope } = a else {
+                    return None;
+                };
+                (*to == signers[1].peer_id()).then(|| envelope.clone())
+            })
+            .expect("prepare for the backup");
+        backup.handle_input(
+            SimInstant(3),
+            VsrInput::Envelope(prepare),
+            &signers[1],
+            &verifier,
+        );
+        assert_eq!(backup.commit_op(), OpNumber(0));
+
+        let new_state = SignedVsrEnvelope::sign(
+            group,
+            VsrMessage::NewState(Box::new(NewStateMsg {
+                epoch: EpochNumber(0),
+                view: ViewNumber(0),
+                commit_op: OpNumber(1),
+                snapshot_op: OpNumber(0),
+                snapshot: None,
+                snapshot_descriptor: None,
+                entries: Vec::new(),
+            })),
+            &signers[0],
+        )
+        .expect("sign");
+        let actions = backup.handle_input(
+            SimInstant(4),
+            VsrInput::envelope(new_state),
+            &signers[1],
+            &verifier,
+        );
+
+        assert_eq!(backup.commit_op(), OpNumber(1));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, VsrAction::Persist(req) if req.commit_op == OpNumber(1))),
+            "{actions:?}"
+        );
     }
 
     #[test]
@@ -3687,9 +3883,9 @@ mod tests {
         assert!(acts.iter().any(|a| matches!(
             a,
             VsrAction::ProposalRejected {
-                error: VsrError::NotPrimary { .. },
+                error,
                 ..
-            }
+            } if error.is_not_primary()
         )));
 
         let read_acts = r1.handle_input(
@@ -3702,8 +3898,8 @@ mod tests {
             a,
             VsrAction::ReadFailed {
                 read_id: 99,
-                error: VsrError::NotPrimary { .. }
-            }
+                error
+            } if error.is_not_primary()
         )));
     }
 }

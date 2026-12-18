@@ -1,16 +1,15 @@
 //! Stateright exhaustive model checker for `MembershipTable` CRDT invariants.
 
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "test harness helpers: a failed expectation should fail the test"
 )]
 
 use std::collections::BTreeSet;
 
 use membermesh::core::{
-    ClaimSigner, ClaimVerifier, CoreError, Incarnation, IndirectAlertPayload, IndirectKind,
+    ClaimError, ClaimSigner, ClaimVerifier, Incarnation, IndirectAlertPayload, IndirectKind,
     LocalNodeInit, MemberMetadata, MembershipTable, PeerId, SessionId, SignedClaim,
     SignedIndirectAlert, SimInstant, SyncSnapshot,
 };
@@ -23,8 +22,8 @@ use stateright::{Checker as _, Model, Property};
 struct ModelSigner(PeerId);
 
 impl ModelSigner {
-    fn from_index(idx: u8) -> Self {
-        Self(PeerId::from_bytes([idx + 1; 32]))
+    const fn from_index(idx: u8) -> Self {
+        Self(PeerId::from_bytes([idx.saturating_add(1); 32]))
     }
 }
 
@@ -51,15 +50,13 @@ impl ClaimVerifier for ModelVerifier {
         peer_id: PeerId,
         payload: &[u8],
         signature: &[u8; 64],
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), ClaimError> {
         let expected_hash = blake3::hash(payload);
         if &signature[..32] == peer_id.as_bytes() && &signature[32..64] == expected_hash.as_bytes()
         {
             Ok(())
         } else {
-            Err(CoreError::InvalidSignature {
-                peer_short: peer_id.fmt_short(),
-            })
+            Err(ClaimError::invalid_signature(peer_id))
         }
     }
 }
@@ -91,7 +88,7 @@ struct MembershipClusterModel {
 }
 
 impl MembershipClusterModel {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             signers: [
                 ModelSigner::from_index(0),
@@ -104,7 +101,7 @@ impl MembershipClusterModel {
     fn decode_table(&self, idx: usize, snap_bytes: &[u8]) -> MembershipTable {
         let snap: SyncSnapshot = postcard::from_bytes(snap_bytes).expect("decode snap");
         let signer = &self.signers[idx];
-        let join_seq = (idx as u64) + 1;
+        let join_seq = u64::try_from(idx).expect("index").saturating_add(1);
         let init = LocalNodeInit {
             session_id: SessionId(join_seq),
             joined_at_unix_ms: 1_700_000_000_000,
@@ -132,7 +129,7 @@ impl MembershipClusterModel {
                 init,
                 Some(&SyncSnapshot {
                     sender: signer.peer_id(),
-                    lamport_clock: idx as u64,
+                    lamport_clock: u64::try_from(idx).expect("index"),
                     claims: vec![signed_claim],
                     indirect_alerts: vec![],
                 }),
@@ -328,8 +325,8 @@ impl Model for MembershipClusterModel {
                     model.decode_table(1, &state.node_snaps[1]),
                     model.decode_table(2, &state.node_snaps[2]),
                 ];
-                for i in 0..3 {
-                    for j in (i + 1)..3 {
+                for i in 0_usize..3 {
+                    for j in i.saturating_add(1)..3 {
                         let oi: Vec<PeerId> = tables[i]
                             .members_ordered()
                             .into_iter()
@@ -363,7 +360,7 @@ impl Model for MembershipClusterModel {
                     if t.leader_with_quorum(2)
                         .is_some_and(|l| l.peer_id == model.signers[idx].peer_id())
                     {
-                        quorum_self_leaders += 1;
+                        quorum_self_leaders = quorum_self_leaders.saturating_add(1);
                     }
                 }
                 quorum_self_leaders <= 1

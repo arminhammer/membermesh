@@ -43,77 +43,13 @@ impl TempClusterDir {
 
 impl Drop for TempClusterDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if let Err(err) = fs::remove_dir_all(&self.path) {
+            eprintln!("could not remove {}: {err}", self.path.display());
+        }
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let temp_dir = TempClusterDir::create()?;
-    let lookup = MemoryLookup::new();
-    let group_id = GroupId::from_label(b"example-vsr-redb-kv");
-
-    let mut endpoints = Vec::with_capacity(3);
-    for _ in 0..3 {
-        let ep = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Disabled)
-            .bind()
-            .await?;
-        if let Ok(addr_lookup) = ep.address_lookup() {
-            addr_lookup.add(lookup.clone());
-        }
-        lookup.set_endpoint_info(ep.addr());
-        endpoints.push(ep);
-    }
-
-    let voters: Vec<_> = endpoints
-        .iter()
-        .map(|ep| peer_id_from_endpoint(ep.id()))
-        .collect();
-    let replica_cfg = ReplicaConfig::new(voters)?;
-
-    let mut routers = Vec::with_capacity(3);
-    let mut runtimes = Vec::with_capacity(3);
-    let mut stores = Vec::with_capacity(3);
-
-    for (idx, ep) in endpoints.iter().enumerate() {
-        let node_dir = temp_dir.path.join(format!("r{idx}"));
-        let wal_dir = node_dir.join("wal");
-        let db_path = node_dir.join("state.redb");
-
-        let storage = FileWalStorage::open(&wal_dir, WalLoadMode::Strict)?;
-        let sm = RedbKvStateMachine::open(&db_path)?;
-        let reader = sm.reader();
-        let engine = VsrEngine::new(
-            group_id,
-            peer_id_from_endpoint(ep.id()),
-            replica_cfg.clone(),
-            VsrConfig::lan(),
-            sm,
-            SimInstant(0),
-        )?;
-        let (prepared, proto) = VsrRuntime::prepare(
-            ep.clone(),
-            engine,
-            Box::new(storage),
-            VsrRuntimeConfig::new(group_id).with_rpc_timeout(Duration::from_secs(10)),
-        )?;
-        let router = Router::builder(ep.clone()).accept(VSR_ALPN, proto).spawn();
-        let runtime = prepared.start();
-        let client_id = ClientId(u64::try_from(idx + 1)?);
-        let store = VsrKvStore::new(runtime.clone(), reader, client_id);
-
-        routers.push(router);
-        runtimes.push(runtime);
-        stores.push(store);
-    }
-
-    let primary = stores
-        .first()
-        .ok_or("missing primary store handle")?
-        .clone();
-    let backup = stores.get(1).ok_or("missing backup store handle")?.clone();
-
+async fn run_demo(primary: &VsrKvStore, backup: &VsrKvStore) -> Result<(), Box<dyn Error>> {
     println!("=== 3-node VSR + redb MVCC KV cluster started ===");
 
     let (tok1, resp1) = primary
@@ -177,6 +113,77 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let (compact_tok, compact_resp) = primary.compact_revisions(2).await?;
     println!("7. Compact MVCC history up to rev 2 -> token={compact_tok:?}, resp={compact_resp:?}");
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let temp_dir = TempClusterDir::create()?;
+    let lookup = MemoryLookup::new();
+    let group_id = GroupId::from_label(b"example-vsr-redb-kv");
+
+    let mut endpoints = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        if let Ok(addr_lookup) = ep.address_lookup() {
+            addr_lookup.add(lookup.clone());
+        }
+        lookup.set_endpoint_info(ep.addr());
+        endpoints.push(ep);
+    }
+
+    let voters: Vec<_> = endpoints
+        .iter()
+        .map(|ep| peer_id_from_endpoint(ep.id()))
+        .collect();
+    let replica_cfg = ReplicaConfig::new(voters)?;
+
+    let mut routers = Vec::with_capacity(3);
+    let mut runtimes = Vec::with_capacity(3);
+    let mut stores = Vec::with_capacity(3);
+
+    for (idx, ep) in endpoints.iter().enumerate() {
+        let node_dir = temp_dir.path.join(format!("r{idx}"));
+        let wal_dir = node_dir.join("wal");
+        let db_path = node_dir.join("state.redb");
+
+        let storage = FileWalStorage::open(&wal_dir, WalLoadMode::Strict)?;
+        let sm = RedbKvStateMachine::open(&db_path)?;
+        let reader = sm.reader();
+        let engine = VsrEngine::new(
+            group_id,
+            peer_id_from_endpoint(ep.id()),
+            replica_cfg.clone(),
+            VsrConfig::lan(),
+            sm,
+            SimInstant(0),
+        )?;
+        let (prepared, proto) = VsrRuntime::prepare(
+            ep.clone(),
+            engine,
+            Box::new(storage),
+            VsrRuntimeConfig::new(group_id).with_rpc_timeout(Duration::from_secs(10)),
+        )?;
+        let router = Router::builder(ep.clone()).accept(VSR_ALPN, proto).spawn();
+        let runtime = prepared.start();
+        let client_id = ClientId(u64::try_from(idx.saturating_add(1))?);
+        let store = VsrKvStore::new(runtime.clone(), reader, client_id);
+
+        routers.push(router);
+        runtimes.push(runtime);
+        stores.push(store);
+    }
+
+    let primary = stores
+        .first()
+        .ok_or("missing primary store handle")?
+        .clone();
+    let backup = stores.get(1).ok_or("missing backup store handle")?.clone();
+
+    run_demo(&primary, &backup).await?;
 
     drop(primary);
     drop(backup);
@@ -185,7 +192,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         runtime.shutdown().await;
     }
     for router in routers {
-        let _ = router.shutdown().await;
+        router.shutdown().await?;
     }
     for ep in endpoints {
         ep.close().await;

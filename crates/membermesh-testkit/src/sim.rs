@@ -92,17 +92,23 @@ pub struct SimCluster {
     session_counter: u64,
 }
 
+impl std::fmt::Debug for SimCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimCluster").finish_non_exhaustive()
+    }
+}
+
 impl SimCluster {
     /// Creates a cluster with `names` joining sequentially at `t = 0`.
     ///
     /// # Errors
     ///
-    /// Returns [`membermesh::core::CoreError`] if engine initialization fails.
+    /// Returns [`membermesh::core::FoundingError`] if engine initialization fails.
     pub fn new(
         names: &[&str],
         config: ProtocolConfig,
         seed: u64,
-    ) -> Result<Self, membermesh::core::CoreError> {
+    ) -> Result<Self, membermesh::core::FoundingError> {
         let mut cluster = Self {
             now: SimInstant(0),
             seq: 0,
@@ -126,8 +132,8 @@ impl SimCluster {
     ///
     /// # Errors
     ///
-    /// Returns [`membermesh::core::CoreError`] if engine creation fails.
-    pub fn join_node(&mut self, name: &str) -> Result<PeerId, membermesh::core::CoreError> {
+    /// Returns [`membermesh::core::FoundingError`] if engine creation fails.
+    pub fn join_node(&mut self, name: &str) -> Result<PeerId, membermesh::core::FoundingError> {
         self.session_counter = self.session_counter.saturating_add(1);
         let session_id = SessionId(self.session_counter);
         let signer = TestSigner::from_name(name);
@@ -349,6 +355,55 @@ impl SimCluster {
         self.nodes.get(name).map(|n| n.peer_id)
     }
 
+    fn deliver_sync(
+        &mut self,
+        to: String,
+        from: String,
+        from_id: PeerId,
+        snapshot: SyncSnapshot,
+        is_reply: bool,
+    ) {
+        let (actions, reply_snap) = {
+            let Some(n) = self.nodes.get_mut(&to) else {
+                return;
+            };
+            if n.crashed {
+                return;
+            }
+            if let Some(until) = n.stalled_until
+                && self.now < until
+            {
+                return;
+            }
+            let actions = n.engine.handle_input(
+                self.now,
+                EngineInput::ControlReceived {
+                    from: from_id,
+                    msg: ControlMessage::PushPullSync(Box::new(snapshot)),
+                },
+            );
+            let reply = (!is_reply).then(|| n.engine.table().snapshot());
+            (actions, reply)
+        };
+        self.dispatch_actions(&to, actions);
+        if let Some(reply_snapshot) = reply_snap
+            && !self.is_blocked(&to, &from)
+            && let Some(to_id) = self.peer_id(&to)
+        {
+            let at = self.delivery_time();
+            self.push_event(
+                at,
+                ScheduledEvent::DeliverSync {
+                    to: from,
+                    from: to,
+                    from_id: to_id,
+                    snapshot: reply_snapshot,
+                    is_reply: true,
+                },
+            );
+        }
+    }
+
     fn process_event(&mut self, event: ScheduledEvent) {
         match event {
             ScheduledEvent::EngineWakeup { node, at } => {
@@ -421,47 +476,7 @@ impl SimCluster {
                 from_id,
                 snapshot,
                 is_reply,
-            } => {
-                let (actions, reply_snap) = {
-                    let Some(n) = self.nodes.get_mut(&to) else {
-                        return;
-                    };
-                    if n.crashed {
-                        return;
-                    }
-                    if let Some(until) = n.stalled_until
-                        && self.now < until
-                    {
-                        return;
-                    }
-                    let actions = n.engine.handle_input(
-                        self.now,
-                        EngineInput::ControlReceived {
-                            from: from_id,
-                            msg: ControlMessage::PushPullSync(Box::new(snapshot)),
-                        },
-                    );
-                    let reply = (!is_reply).then(|| n.engine.table().snapshot());
-                    (actions, reply)
-                };
-                self.dispatch_actions(&to, actions);
-                if let Some(reply_snapshot) = reply_snap
-                    && !self.is_blocked(&to, &from)
-                    && let Some(to_id) = self.peer_id(&to)
-                {
-                    let at = self.delivery_time();
-                    self.push_event(
-                        at,
-                        ScheduledEvent::DeliverSync {
-                            to: from,
-                            from: to,
-                            from_id: to_id,
-                            snapshot: reply_snapshot,
-                            is_reply: true,
-                        },
-                    );
-                }
-            }
+            } => self.deliver_sync(to, from, from_id, snapshot, is_reply),
         }
     }
 

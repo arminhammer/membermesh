@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "../../README.md"
+keywords = ["testing", "simulation", "iroh"]
+categories = ["development-tools::testing"]
 description = "Test-only simulators, watchdogs, and offline iroh harnesses for membermesh"
 
 [lints]

@@ -1,10 +1,9 @@
-name: CI
-
+# `mise run check`, step by step, except `mutants`, which has its own job. Require the `gate` and `msrv` jobs in branch protection.
+name: ci
 on:
-  push:
-    branches:
-      - main
   pull_request:
+  push:
+    branches: [main]
   schedule:
     - cron: '0 4 * * 1'
   workflow_dispatch:
@@ -19,48 +18,39 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-
 jobs:
-  fmt:
-    name: Format
+  gate:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt, llvm-tools-preview
+      # Installs the tools pinned in mise.toml.
+      - uses: jdx/mise-action@v5
+      - run: |
+          for task in fmt lint hack test doc coverage deny audit; do
+            mise run "$task"
+          done
+      - run: mise run semver "$BASE"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
+
+  # A full run takes days, so it cannot gate a PR or fit a hosted job; it runs weekly or on demand.
+  mutants:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-
-  test:
-    name: Test & BDD
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
-
-  doc:
-    name: Docs
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
-      - env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps --locked
+          components: clippy, rustfmt, llvm-tools-preview
+      - uses: jdx/mise-action@v5
+      - run: mise run mutants
 
   msrv:
     name: MSRV 1.91
@@ -74,34 +64,3 @@ jobs:
       - env:
           RUSTUP_TOOLCHAIN: 1.91.0
         run: cargo check --workspace --all-features --locked
-
-  deny:
-    name: Cargo Deny
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check licenses bans sources
-          arguments: --all-features --locked
-
-  audit:
-    name: Cargo Audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-  soak:
-    name: Soak & Scale BDD
-    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
-      - env:
-          BDD_SLOW: "1"
-        run: cargo test --workspace --locked

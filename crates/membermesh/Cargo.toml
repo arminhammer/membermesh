@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "../../README.md"
+keywords = ["p2p", "membership", "gossip", "swim", "iroh"]
+categories = ["network-programming"]
 description = "HashiCorp memberlist-inspired p2p cluster membership over iroh and iroh-gossip"
 include = ["/src/**/*", "/Cargo.toml"]
 
@@ -21,7 +24,6 @@ opentelemetry.workspace = true
 postcard.workspace = true
 serde.workspace = true
 socket2.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

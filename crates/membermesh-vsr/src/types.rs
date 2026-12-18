@@ -1,9 +1,8 @@
+use crate::ConfigError;
 use std::{collections::BTreeSet, fmt};
 
 use membermesh::core::PeerId;
 use serde::{Deserialize, Serialize};
-
-use crate::VsrError;
 
 /// Default maximum encoded VSR frame size in bytes (256 KiB).
 pub const DEFAULT_MAX_VSR_FRAME_BYTES: usize = 256 * 1024;
@@ -67,7 +66,7 @@ impl fmt::Display for GroupId {
 
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &byte in bytes {
         let hi = usize::from(byte >> 4);
         let lo = usize::from(byte & 0x0f);
@@ -82,6 +81,10 @@ fn encode_hex(bytes: &[u8]) -> String {
 /// Monotonic configuration epoch incremented on each committed voter reconfiguration.
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
 )]
 pub struct EpochNumber(pub u64);
 
@@ -103,6 +106,10 @@ impl fmt::Display for EpochNumber {
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
 )]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct ViewNumber(pub u64);
 
 impl ViewNumber {
@@ -123,6 +130,10 @@ impl fmt::Display for ViewNumber {
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
 )]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct OpNumber(pub u64);
 
 impl OpNumber {
@@ -141,6 +152,10 @@ impl fmt::Display for OpNumber {
 
 /// Client session identifier used for request deduplication.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct ClientId(pub u64);
 
 impl fmt::Display for ClientId {
@@ -151,6 +166,10 @@ impl fmt::Display for ClientId {
 
 /// Per-client monotonic request identifier used for exactly-once client deduplication.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct RequestId(pub u64);
 
 impl RequestId {
@@ -169,6 +188,10 @@ impl fmt::Display for RequestId {
 
 /// Opaque correlation identifier matching [`crate::VsrAction::Persist`] and [`crate::VsrInput::Persisted`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct PersistId(pub u64);
 
 impl PersistId {
@@ -191,6 +214,10 @@ impl fmt::Display for PersistId {
 /// carrying any smaller token from a stale leader.
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
+)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
 )]
 pub struct FencingToken {
     /// Active configuration epoch.
@@ -215,17 +242,17 @@ impl ReplicaConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::InvalidConfiguration`] if `voters` is empty or contains duplicates.
-    pub fn new(voters: Vec<PeerId>) -> Result<Self, VsrError> {
+    /// Returns [`ConfigError`] if `voters` is empty or contains duplicates.
+    pub fn new(voters: Vec<PeerId>) -> Result<Self, ConfigError> {
         if voters.is_empty() {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "voter set must contain at least one replica".to_owned(),
             ));
         }
         let mut seen = BTreeSet::new();
         for peer in &voters {
             if !seen.insert(*peer) {
-                return Err(VsrError::InvalidConfiguration(format!(
+                return Err(ConfigError::invalid(format!(
                     "duplicate voter {} in replica configuration",
                     peer.fmt_short()
                 )));
@@ -242,20 +269,20 @@ impl ReplicaConfig {
 
     /// Returns the number of voting replicas.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.voters.len()
     }
 
     /// Returns `true` if the voter set is empty (never true for validated instances).
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.voters.is_empty()
     }
 
     /// Returns the majority quorum threshold (`voters.len() / 2 + 1`).
     #[must_use]
-    pub fn quorum(&self) -> usize {
-        self.voters.len() / 2 + 1
+    pub const fn quorum(&self) -> usize {
+        (self.voters.len() / 2).saturating_add(1)
     }
 
     /// Returns the deterministic primary for `view` (`voters[view % voters.len()]`).
@@ -293,6 +320,7 @@ impl ReplicaConfig {
 
 /// Operating mode of a VSR replica.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ReplicaStatus {
     /// Processing normal-case replication, commits, and reads.
     Normal,
@@ -304,6 +332,7 @@ pub enum ReplicaStatus {
 
 /// Replicated operation stored inside a VSR log entry.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum LogOperation {
     /// Client state-machine mutation identified by `(client_id, request_id)`.
     Command {
@@ -327,6 +356,10 @@ pub enum LogOperation {
 
 /// Single entry in the replicated VSR write-ahead log.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct LogEntry {
     /// Epoch in which this entry was proposed.
     pub epoch: EpochNumber,
@@ -340,6 +373,10 @@ pub struct LogEntry {
 
 /// Content-addressed metadata describing a VSR state-machine snapshot for chunked/streaming transfer.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a signed or wire record: a new field is a protocol break, so callers may name every field"
+)]
 pub struct SnapshotDescriptor {
     /// Highest applied operation index reflected by this snapshot.
     pub snapshot_op: OpNumber,
@@ -407,6 +444,7 @@ impl SnapshotDescriptor {
 
 /// Timing and framing configuration parameters for [`crate::VsrEngine`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct VsrConfig {
     /// Interval between primary heartbeats (ms).
     pub heartbeat_interval_ms: u64,
@@ -503,49 +541,150 @@ impl VsrConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError::InvalidConfiguration`] if timers, lease bounds, or limits are invalid.
-    pub fn validate(&self) -> Result<(), VsrError> {
+    /// Returns [`ConfigError`] if timers, lease bounds, or limits are invalid.
+    pub fn validate(&self) -> Result<(), ConfigError> {
         if self.heartbeat_interval_ms == 0 {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "heartbeat_interval_ms must be greater than zero".to_owned(),
             ));
         }
         if self.view_change_timeout_ms <= self.heartbeat_interval_ms {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "view_change_timeout_ms must exceed heartbeat_interval_ms".to_owned(),
             ));
         }
         if self.lease_duration_ms >= self.view_change_timeout_ms {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "lease_duration_ms must stay strictly less than view_change_timeout_ms".to_owned(),
             ));
         }
         if self.max_frame_bytes < 1024 {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "max_frame_bytes must be at least 1024 bytes".to_owned(),
             ));
         }
         if self.max_inflight_prepares == 0 {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "max_inflight_prepares must be greater than zero".to_owned(),
             ));
         }
         if self.snapshot_chunk_bytes < 256 {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "snapshot_chunk_bytes must be at least 256 bytes".to_owned(),
             ));
         }
         if self.snapshot_chunk_bytes.saturating_add(512) > self.max_frame_bytes {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "snapshot_chunk_bytes plus framing overhead must not exceed max_frame_bytes"
                     .to_owned(),
             ));
         }
         if self.max_snapshot_bytes < u64::try_from(self.snapshot_chunk_bytes).unwrap_or(u64::MAX) {
-            return Err(VsrError::InvalidConfiguration(
+            return Err(ConfigError::invalid(
                 "max_snapshot_bytes must be at least snapshot_chunk_bytes".to_owned(),
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(byte: u8) -> PeerId {
+        PeerId::from_bytes([byte; 32])
+    }
+
+    #[test]
+    fn a_group_id_prints_as_hex() {
+        let group = GroupId::from([0xab; 32]);
+        assert_eq!(group.as_bytes(), &[0xab; 32]);
+        assert_eq!(group.to_string(), "ab".repeat(32));
+        assert_eq!(group.fmt_short(), "ababababab");
+        assert_eq!(format!("{group:?}"), "GroupId(ababababab)");
+    }
+
+    #[test]
+    fn counters_print_their_value_and_saturate() {
+        assert_eq!(EpochNumber(1).next().to_string(), "2");
+        assert_eq!(ViewNumber(1).next().to_string(), "2");
+        assert_eq!(OpNumber(1).next().to_string(), "2");
+        assert_eq!(RequestId(1).next().to_string(), "2");
+        assert_eq!(PersistId(1).next().to_string(), "2");
+        assert_eq!(ClientId(7).to_string(), "7");
+        assert_eq!(OpNumber(u64::MAX).next(), OpNumber(u64::MAX));
+    }
+
+    #[test]
+    fn a_voter_set_must_be_non_empty_and_distinct() {
+        let empty = ReplicaConfig::new(Vec::new()).expect_err("no voters");
+        assert!(empty.to_string().contains("at least one replica"));
+        let duplicate = ReplicaConfig::new(vec![peer(1), peer(1)]).expect_err("duplicate");
+        assert!(duplicate.to_string().contains("duplicate voter"));
+        let config = ReplicaConfig::new(vec![peer(1), peer(2), peer(3)]).expect("three voters");
+        assert!(!config.is_empty());
+        assert_eq!(config.replica_index(peer(2)), Some(1));
+        assert_eq!(config.replica_index(peer(9)), None);
+    }
+
+    #[test]
+    fn a_snapshot_descriptor_bounds_its_chunks() {
+        let mut descriptor =
+            SnapshotDescriptor::from_bytes(OpNumber(1), EpochNumber(0), b"abcde", 2);
+        assert_eq!(descriptor.chunk_count(), Some(3));
+        assert_eq!(descriptor.expected_chunk_len(2), Some(1));
+        assert_eq!(descriptor.expected_chunk_len(3), None);
+        descriptor.total_bytes = 0;
+        assert_eq!(descriptor.chunk_count(), Some(0));
+        descriptor.chunk_size = 0;
+        assert_eq!(descriptor.chunk_count(), None);
+    }
+
+    #[test]
+    fn the_default_timing_is_the_lan_preset() {
+        assert_eq!(VsrConfig::default(), VsrConfig::lan());
+        assert_eq!(
+            VsrConfig::lan()
+                .with_max_snapshot_bytes(1 << 20)
+                .max_snapshot_bytes,
+            1 << 20
+        );
+    }
+
+    /// A way to break a config, and what validation then says.
+    type Case = (fn(&mut VsrConfig), &'static str);
+
+    #[test]
+    fn each_broken_timing_invariant_is_reported() {
+        let cases: [Case; 8] = [
+            (
+                |c| c.heartbeat_interval_ms = 0,
+                "heartbeat_interval_ms must",
+            ),
+            (
+                |c| c.view_change_timeout_ms = 1,
+                "view_change_timeout_ms must",
+            ),
+            (|c| c.lease_duration_ms = 10_000, "lease_duration_ms must"),
+            (|c| c.max_frame_bytes = 1, "max_frame_bytes must"),
+            (
+                |c| c.max_inflight_prepares = 0,
+                "max_inflight_prepares must",
+            ),
+            (|c| c.snapshot_chunk_bytes = 1, "at least 256 bytes"),
+            (
+                |c| c.snapshot_chunk_bytes = c.max_frame_bytes,
+                "framing overhead",
+            ),
+            (|c| c.max_snapshot_bytes = 1, "max_snapshot_bytes must"),
+        ];
+        for (break_it, expected) in cases {
+            let mut config = VsrConfig::lan();
+            break_it(&mut config);
+            let error = config.validate().expect_err(expected);
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert!(VsrConfig::lan().validate().is_ok());
     }
 }

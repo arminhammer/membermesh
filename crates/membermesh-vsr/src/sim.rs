@@ -1,3 +1,4 @@
+use crate::{CompactError, ConfigError, EngineError, ProposeError, ReadError};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap},
@@ -10,7 +11,7 @@ use crate::{
     ClientId, Ed25519Signer, Ed25519Verifier, EpochNumber, FencingToken, GroupId, LogOperation,
     MemoryStorage, OpNumber, PersistId, PersistRequest, ReplicaConfig, ReplicaStatus, RequestId,
     SignedLeaderAnnouncement, SignedVsrEnvelope, StateMachine, ViewNumber, VsrAction, VsrConfig,
-    VsrEngine, VsrError, VsrInput, VsrStorage as _,
+    VsrEngine, VsrInput, VsrStorage as _,
 };
 
 #[derive(Clone, Debug)]
@@ -57,6 +58,10 @@ impl Ord for TimedEvent {
 
 /// Fault-injection parameters for [`VsrSimCluster`].
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a configuration record callers build field by field"
+)]
 pub struct VsrFaultProfile {
     /// Probability (percent, `0..=100`) of dropping any in-flight replica message.
     pub drop_pct: u8,
@@ -91,8 +96,8 @@ struct SimReplica<S: StateMachine> {
     crashed: bool,
     scheduled_wakeup: Option<SimInstant>,
     committed: BTreeMap<OpNumber, (FencingToken, S::Output)>,
-    read_results: BTreeMap<u64, Result<FencingToken, VsrError>>,
-    rejected_proposals: Vec<(ClientId, RequestId, VsrError)>,
+    read_results: BTreeMap<u64, Result<FencingToken, ReadError>>,
+    rejected_proposals: Vec<(ClientId, RequestId, ProposeError)>,
     announcements: Vec<SignedLeaderAnnouncement>,
     recovery_count: u64,
 }
@@ -113,19 +118,25 @@ pub struct VsrSimCluster<S: StateMachine> {
     highest_fencing_per_op: BTreeMap<OpNumber, FencingToken>,
 }
 
+impl<S: StateMachine> std::fmt::Debug for VsrSimCluster<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VsrSimCluster").finish_non_exhaustive()
+    }
+}
+
 impl<S: StateMachine> VsrSimCluster<S> {
     /// Creates a new VSR simulation cluster with deterministic Ed25519 keys derived from `names`.
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if `names` is empty/duplicated or `vsr_config` is invalid.
+    /// Returns [`EngineError`] if `names` is empty/duplicated or `vsr_config` is invalid.
     pub fn new(
         names: &[&str],
         group_id: GroupId,
         vsr_config: VsrConfig,
         mut mk_sm: impl FnMut(&str) -> S,
         seed: u64,
-    ) -> Result<Self, VsrError> {
+    ) -> Result<Self, EngineError> {
         let signers: Vec<(&str, Ed25519Signer)> = names
             .iter()
             .map(|&name| {
@@ -190,7 +201,7 @@ impl<S: StateMachine> VsrSimCluster<S> {
     }
 
     /// Configures simulated packet loss and latency bounds.
-    pub fn set_fault_profile(&mut self, profile: VsrFaultProfile) {
+    pub const fn set_fault_profile(&mut self, profile: VsrFaultProfile) {
         self.faults = profile;
     }
 
@@ -198,12 +209,12 @@ impl<S: StateMachine> VsrSimCluster<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if `name` already exists or `vsr_config` is invalid.
-    pub fn add_joining_replica(&mut self, name: &str, sm: S) -> Result<PeerId, VsrError> {
+    /// Returns [`EngineError`] if `name` already exists or `vsr_config` is invalid.
+    pub fn add_joining_replica(&mut self, name: &str, sm: S) -> Result<PeerId, EngineError> {
         if self.replicas.contains_key(name) {
-            return Err(VsrError::InvalidConfiguration(format!(
+            return Err(EngineError::from(ConfigError::invalid(format!(
                 "replica `{name}` already exists in simulator"
-            )));
+            ))));
         }
         let key_seed: [u8; 32] = *blake3::hash(name.as_bytes()).as_bytes();
         let signer = Ed25519Signer::from_seed(key_seed);
@@ -218,7 +229,9 @@ impl<S: StateMachine> VsrSimCluster<S> {
                     .next()
                     .map(|r| r.engine.config().clone())
             })
-            .ok_or_else(|| VsrError::InvalidConfiguration("no existing replicas".to_owned()))?;
+            .ok_or_else(|| {
+                EngineError::from(ConfigError::invalid("no existing replicas".to_owned()))
+            })?;
 
         let engine = VsrEngine::new_joining(
             self.group_id,
@@ -291,7 +304,11 @@ impl<S: StateMachine> VsrSimCluster<S> {
 
     /// Returns a read outcome on `name` for `read_id`, if completed.
     #[must_use]
-    pub fn read_result(&self, name: &str, read_id: u64) -> Option<&Result<FencingToken, VsrError>> {
+    pub fn read_result(
+        &self,
+        name: &str,
+        read_id: u64,
+    ) -> Option<&Result<FencingToken, ReadError>> {
         self.replicas
             .get(name)
             .and_then(|r| r.read_results.get(&read_id))
@@ -299,7 +316,7 @@ impl<S: StateMachine> VsrSimCluster<S> {
 
     /// Returns all rejected proposals observed on `name`.
     #[must_use]
-    pub fn rejected_proposals(&self, name: &str) -> Option<&[(ClientId, RequestId, VsrError)]> {
+    pub fn rejected_proposals(&self, name: &str) -> Option<&[(ClientId, RequestId, ProposeError)]> {
         self.replicas
             .get(name)
             .map(|r| r.rejected_proposals.as_slice())
@@ -330,14 +347,13 @@ impl<S: StateMachine> VsrSimCluster<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if `name` is missing or snapshot persistence fails.
-    pub fn compact_replica(&mut self, name: &str) -> Result<bool, VsrError> {
+    /// Returns [`CompactError`] if `name` is unknown, the snapshot cannot be produced, or it cannot
+    /// be persisted.
+    pub fn compact_replica(&mut self, name: &str) -> Result<bool, CompactError> {
         let Some(rep) = self.replicas.get_mut(name) else {
-            return Err(VsrError::InvalidConfiguration(format!(
-                "unknown replica `{name}`"
-            )));
+            return Err(CompactError::unknown_replica(name));
         };
-        let Some(snap) = rep.engine.compact_now() else {
+        let Some(snap) = rep.engine.compact_now()? else {
             return Ok(false);
         };
         rep.storage.save_snapshot(&snap)?;
@@ -348,15 +364,15 @@ impl<S: StateMachine> VsrSimCluster<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if `name` is unknown, storage is corrupt, or engine restore fails.
-    pub fn restart_durable(&mut self, name: &str, sm: S) -> Result<(), VsrError> {
+    /// Returns [`EngineError`] if `name` is unknown, storage is corrupt, or engine restore fails.
+    pub fn restart_durable(&mut self, name: &str, sm: S) -> Result<(), EngineError> {
         let vsr_config = self.vsr_config.clone();
         let group_id = self.group_id;
         let now = self.now;
         let Some(rep) = self.replicas.get_mut(name) else {
-            return Err(VsrError::InvalidConfiguration(format!(
+            return Err(EngineError::from(ConfigError::invalid(format!(
                 "unknown replica `{name}`"
-            )));
+            ))));
         };
         let peer_id = rep.signer.peer_id();
         let persisted = rep.storage.load()?;
@@ -386,14 +402,14 @@ impl<S: StateMachine> VsrSimCluster<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`VsrError`] if `name` is unknown or engine construction fails.
+    /// Returns [`EngineError`] if `name` is unknown or engine construction fails.
     pub fn restart_wiped(
         &mut self,
         name: &str,
         known_config: Option<ReplicaConfig>,
         nonce: Option<u64>,
         sm: S,
-    ) -> Result<(), VsrError> {
+    ) -> Result<(), EngineError> {
         let cfg = match known_config {
             Some(c) => c,
             None => self
@@ -404,9 +420,9 @@ impl<S: StateMachine> VsrSimCluster<S> {
                 .or_else(|| self.replicas.get(name))
                 .map(|r| r.engine.config().clone())
                 .ok_or_else(|| {
-                    VsrError::InvalidConfiguration(format!(
+                    EngineError::from(ConfigError::invalid(format!(
                         "unknown replica `{name}` and no known config"
-                    ))
+                    )))
                 })?,
         };
         let recovery_nonce = nonce.unwrap_or_else(|| self.rng.random());
@@ -414,9 +430,9 @@ impl<S: StateMachine> VsrSimCluster<S> {
         let group_id = self.group_id;
         let now = self.now;
         let Some(rep) = self.replicas.get_mut(name) else {
-            return Err(VsrError::InvalidConfiguration(format!(
+            return Err(EngineError::from(ConfigError::invalid(format!(
                 "unknown replica `{name}`"
-            )));
+            ))));
         };
         rep.storage.clear();
         let peer_id = rep.signer.peer_id();
@@ -612,6 +628,74 @@ impl<S: StateMachine> VsrSimCluster<S> {
         }
     }
 
+    /// Delivers `envelope` over the faulty simulated network.
+    fn route_envelope(&mut self, replica_name: &str, to: PeerId, envelope: Box<SignedVsrEnvelope>) {
+        if let Some(to_name) = self.by_id.get(&to).cloned() {
+            let blocked = self
+                .blocked_links
+                .contains(&(replica_name.to_owned(), to_name.clone()));
+            let drop_it =
+                self.faults.drop_pct > 0 && self.rng.random_range(0..100) < self.faults.drop_pct;
+            if !blocked && !drop_it {
+                let delay = self
+                    .rng
+                    .random_range(self.faults.net_min_ms..=self.faults.net_max_ms);
+                self.enqueue(
+                    SimInstant(self.now.0.saturating_add(delay)),
+                    SimEvent::DeliverEnvelope {
+                        to: to_name,
+                        envelope,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Completes the write after a random storage delay.
+    fn schedule_persist(&mut self, replica_name: &str, req: PersistRequest) {
+        let id = req.id;
+        if let Some(rep) = self.replicas.get_mut(replica_name) {
+            rep.pending_persists.insert(id, req);
+        }
+        let delay = self
+            .rng
+            .random_range(self.faults.persist_min_ms..=self.faults.persist_max_ms);
+        self.enqueue(
+            SimInstant(self.now.0.saturating_add(delay)),
+            SimEvent::FinishPersist {
+                replica: replica_name.to_owned(),
+                id,
+            },
+        );
+    }
+
+    fn record_committed(
+        &mut self,
+        replica_name: &str,
+        op: OpNumber,
+        token: FencingToken,
+        output: S::Output,
+    ) {
+        if let Some(rep) = self.replicas.get_mut(replica_name) {
+            rep.committed.insert(op, (token, output));
+            if let Some(entry) = rep.engine.log_entry(op) {
+                if let Some(prev) = self.committed_history.get(&op) {
+                    if prev != &entry.operation {
+                        // Will be flagged cleanly by check_invariants.
+                        self.committed_history.insert(op, entry.operation.clone());
+                    }
+                } else {
+                    self.committed_history.insert(op, entry.operation.clone());
+                }
+            }
+            if let Some(&prev_tok) = self.highest_fencing_per_op.get(&op) {
+                let _ = prev_tok;
+            } else {
+                self.highest_fencing_per_op.insert(op, token);
+            }
+        }
+    }
+
     fn drive_input(&mut self, replica_name: &str, input: VsrInput) {
         let verifier = Ed25519Verifier;
         let actions = {
@@ -627,65 +711,11 @@ impl<S: StateMachine> VsrSimCluster<S> {
 
         for action in actions {
             match action {
-                VsrAction::Send { to, envelope } => {
-                    if let Some(to_name) = self.by_id.get(&to).cloned() {
-                        let blocked = self
-                            .blocked_links
-                            .contains(&(replica_name.to_owned(), to_name.clone()));
-                        let drop_it = self.faults.drop_pct > 0
-                            && self.rng.random_range(0..100) < self.faults.drop_pct;
-                        if !blocked && !drop_it {
-                            let delay = self
-                                .rng
-                                .random_range(self.faults.net_min_ms..=self.faults.net_max_ms);
-                            self.enqueue(
-                                SimInstant(self.now.0.saturating_add(delay)),
-                                SimEvent::DeliverEnvelope {
-                                    to: to_name,
-                                    envelope,
-                                },
-                            );
-                        }
-                    }
-                }
-                VsrAction::Persist(req) => {
-                    let id = req.id;
-                    if let Some(rep) = self.replicas.get_mut(replica_name) {
-                        rep.pending_persists.insert(id, *req);
-                    }
-                    let delay = self
-                        .rng
-                        .random_range(self.faults.persist_min_ms..=self.faults.persist_max_ms);
-                    self.enqueue(
-                        SimInstant(self.now.0.saturating_add(delay)),
-                        SimEvent::FinishPersist {
-                            replica: replica_name.to_owned(),
-                            id,
-                        },
-                    );
-                }
+                VsrAction::Send { to, envelope } => self.route_envelope(replica_name, to, envelope),
+                VsrAction::Persist(req) => self.schedule_persist(replica_name, *req),
                 VsrAction::Committed {
                     op, token, output, ..
-                } => {
-                    if let Some(rep) = self.replicas.get_mut(replica_name) {
-                        rep.committed.insert(op, (token, output));
-                        if let Some(entry) = rep.engine.log_entry(op) {
-                            if let Some(prev) = self.committed_history.get(&op) {
-                                if prev != &entry.operation {
-                                    // Will be flagged cleanly by check_invariants.
-                                    self.committed_history.insert(op, entry.operation.clone());
-                                }
-                            } else {
-                                self.committed_history.insert(op, entry.operation.clone());
-                            }
-                        }
-                        if let Some(&prev_tok) = self.highest_fencing_per_op.get(&op) {
-                            let _ = prev_tok;
-                        } else {
-                            self.highest_fencing_per_op.insert(op, token);
-                        }
-                    }
-                }
+                } => self.record_committed(replica_name, op, token, output),
                 VsrAction::LinearizableReadReady { read_id, token } => {
                     if let Some(rep) = self.replicas.get_mut(replica_name) {
                         rep.read_results.insert(read_id, Ok(token));
@@ -714,8 +744,10 @@ impl<S: StateMachine> VsrSimCluster<S> {
                     self.schedule_wakeup(replica_name, at);
                 }
                 VsrAction::Compact(snap) => {
-                    if let Some(rep) = self.replicas.get_mut(replica_name) {
-                        let _ = rep.storage.save_snapshot(&snap);
+                    if let Some(rep) = self.replicas.get_mut(replica_name)
+                        && let Err(err) = rep.storage.save_snapshot(&snap)
+                    {
+                        tracing::warn!("simulated snapshot save failed: {err}");
                     }
                 }
                 VsrAction::Recovered { .. } => {
@@ -842,7 +874,9 @@ impl<S: StateMachine> VsrSimCluster<S> {
         for rep in self.replicas.values() {
             if !rep.crashed && rep.engine.status() == ReplicaStatus::Normal {
                 let op = rep.engine.applied_op();
-                let snap = rep.engine.state_machine().snapshot();
+                let Ok(snap) = rep.engine.state_machine().snapshot() else {
+                    continue;
+                };
                 if let Some((other_name, other_snap)) = sm_by_op.get(&op) {
                     if other_snap != &snap {
                         return Err(format!(

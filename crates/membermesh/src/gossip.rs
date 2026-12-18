@@ -8,11 +8,11 @@ use n0_future::StreamExt as _;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::{MemberMeshError, error::ExternalError, signer::peer_id_from_endpoint};
+use crate::{StartError, UpdateError, signer::peer_id_from_endpoint};
 
 /// Encodes an `iroh` [`EndpointAddr`] into a bounded [`AddrHint`] if it fits within [`MAX_ADDR_HINT_BYTES`].
 #[must_use]
-pub fn encode_addr_hint(addr: &EndpointAddr) -> Option<AddrHint> {
+pub(crate) fn encode_addr_hint(addr: &EndpointAddr) -> Option<AddrHint> {
     if let Ok(bytes) = postcard::to_allocvec(addr)
         && bytes.len() <= MAX_ADDR_HINT_BYTES
         && let Ok(hint) = AddrHint::try_new(bytes)
@@ -30,12 +30,12 @@ pub fn encode_addr_hint(addr: &EndpointAddr) -> Option<AddrHint> {
 
 /// Decodes a bounded [`AddrHint`] back into an `iroh` [`EndpointAddr`].
 #[must_use]
-pub fn decode_addr_hint(hint: &AddrHint) -> Option<EndpointAddr> {
+pub(crate) fn decode_addr_hint(hint: &AddrHint) -> Option<EndpointAddr> {
     postcard::from_bytes(hint.as_bytes()).ok()
 }
 
 /// Registers an optional [`AddrHint`] into the local [`MemoryLookup`] table.
-pub fn register_addr_hint(lookup: &MemoryLookup, hint: Option<&AddrHint>) {
+pub(crate) fn register_addr_hint(lookup: &MemoryLookup, hint: Option<&AddrHint>) {
     if let Some(h) = hint
         && let Some(addr) = decode_addr_hint(h)
     {
@@ -64,12 +64,12 @@ impl GossipBridge {
         topic_id: TopicId,
         bootstrap: Vec<iroh::EndpointId>,
         tx: mpsc::UnboundedSender<GossipBridgeEvent>,
-    ) -> Result<(Self, GossipTopicJoinWaiter), MemberMeshError> {
+    ) -> Result<(Self, GossipTopicJoinWaiter), StartError> {
         let opts = JoinOptions::with_bootstrap(bootstrap);
         let topic = gossip
             .subscribe_with_opts(topic_id, opts)
             .await
-            .map_err(|err| MemberMeshError::Gossip(ExternalError::from_display(err)))?;
+            .map_err(StartError::gossip)?;
         let (sender, mut receiver) = topic.split();
 
         let (joined_tx, joined_rx) = tokio::sync::oneshot::channel();
@@ -78,22 +78,25 @@ impl GossipBridge {
             if receiver.is_joined()
                 && let Some(sig) = joined_signal.take()
             {
-                let _ = sig.send(());
+                signal_joined(sig);
             }
             while let Some(item) = receiver.next().await {
                 match item {
                     Ok(GossipEvent::Received(msg)) => {
-                        let _ = tx.send(GossipBridgeEvent::Received(msg.content));
+                        forward(&tx, GossipBridgeEvent::Received(msg.content));
                     }
                     Ok(GossipEvent::NeighborUp(peer)) => {
                         if let Some(sig) = joined_signal.take() {
-                            let _ = sig.send(());
+                            signal_joined(sig);
                         }
-                        let _ = tx.send(GossipBridgeEvent::NeighborUp(peer_id_from_endpoint(peer)));
+                        forward(
+                            &tx,
+                            GossipBridgeEvent::NeighborUp(peer_id_from_endpoint(peer)),
+                        );
                     }
                     Ok(GossipEvent::Lagged) => {
                         warn!("iroh-gossip receiver lagged; scheduling out-of-band PushPullSync");
-                        let _ = tx.send(GossipBridgeEvent::Lagged);
+                        forward(&tx, GossipBridgeEvent::Lagged);
                     }
                     Ok(GossipEvent::NeighborDown(_) | _) => {}
                     Err(err) => {
@@ -113,32 +116,41 @@ impl GossipBridge {
         ))
     }
 
-    pub(crate) async fn join_peers(
-        &self,
-        peers: Vec<iroh::EndpointId>,
-    ) -> Result<(), MemberMeshError> {
+    pub(crate) async fn join_peers(&self, peers: Vec<iroh::EndpointId>) -> Result<(), UpdateError> {
         if peers.is_empty() {
             return Ok(());
         }
         self.sender
             .join_peers(peers)
             .await
-            .map_err(|err| MemberMeshError::Gossip(ExternalError::from_display(err)))
+            .map_err(UpdateError::gossip)
     }
 
-    pub(crate) async fn broadcast(&self, bytes: Bytes) -> Result<(), MemberMeshError> {
+    pub(crate) async fn broadcast(&self, bytes: Bytes) -> Result<(), UpdateError> {
         if bytes.len() > self.sender.max_content_size() {
-            return Err(MemberMeshError::Core(
-                crate::core::CoreError::FrameTooLarge {
-                    size: bytes.len(),
-                    max: self.sender.max_content_size(),
-                },
-            ));
+            return Err(crate::core::WireError::frame_too_large(
+                bytes.len(),
+                self.sender.max_content_size(),
+            )
+            .into());
         }
         self.sender
             .broadcast(bytes)
             .await
-            .map_err(|err| MemberMeshError::Gossip(ExternalError::from_display(err)))
+            .map_err(UpdateError::gossip)
+    }
+}
+
+/// Tells the waiter a neighbour is up. It may have given up already.
+fn signal_joined(signal: tokio::sync::oneshot::Sender<()>) {
+    if signal.send(()).is_err() {
+        debug!("nobody is waiting for the gossip join");
+    }
+}
+
+fn forward(tx: &mpsc::UnboundedSender<GossipBridgeEvent>, event: GossipBridgeEvent) {
+    if tx.send(event).is_err() {
+        debug!("actor stopped; dropping a gossip event");
     }
 }
 
@@ -148,7 +160,9 @@ pub(crate) struct GossipTopicJoinWaiter {
 
 impl GossipTopicJoinWaiter {
     pub(crate) async fn wait_bounded(self, limit: std::time::Duration) {
-        let _ = tokio::time::timeout(limit, self.rx).await;
+        if tokio::time::timeout(limit, self.rx).await.is_err() {
+            debug!("no gossip neighbour within {limit:?}; continuing alone");
+        }
     }
 }
 
@@ -159,6 +173,6 @@ impl Drop for GossipBridge {
 }
 
 const _: fn() = || {
-    fn assert_send<T: Send>() {}
+    const fn assert_send<T: Send>() {}
     assert_send::<GossipReceiver>();
 };

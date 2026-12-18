@@ -66,7 +66,10 @@ pub use autopilot::{
     discover_vsr_leader, encode_leader_announcement_metadata,
 };
 pub use engine::{PersistRequest, VsrAction, VsrEngine, VsrInput};
-pub use error::VsrError;
+pub use error::{
+    CompactError, ConfigError, EngineError, ProposeError, ReadError, ReconfigureError,
+    RuntimeClosedError, SnapshotError, StateMachineError, StorageError, TransportError, WireError,
+};
 pub use kv::{
     CasCondition, KvCommand, KvEntry, KvMutation, KvReadHandle, KvResponse, RedbKvStateMachine,
     VsrKvStore,

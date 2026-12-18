@@ -1,13 +1,17 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use super::{
-    AcceptAllPolicy, AddrHint, ClaimPolicy, ClaimSigner, ClaimVerifier, CoreError, Incarnation,
+    AcceptAllPolicy, AddrHint, ClaimError, ClaimPolicy, ClaimSigner, ClaimVerifier, Incarnation,
     IndirectKind, JoinOrder, MemberClaim, MemberMetadata, MemberStatus, PeerId, SessionId,
     SignedClaim, SignedIndirectAlert, SyncSnapshot,
 };
 
 /// Monotonic virtual timestamp in milliseconds used inside `membermesh::core`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a transparent newtype: the single field is the whole value"
+)]
 pub struct SimInstant(pub u64);
 
 impl SimInstant {
@@ -26,6 +30,10 @@ impl SimInstant {
 
 /// Logical ordering and observed age information for a cluster member.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a plain record that engine callers and simulators build field by field"
+)]
 pub struct PeerAge {
     /// Immutable Lamport join sequence assigned when the peer joined.
     pub join_seq: u64,
@@ -37,6 +45,10 @@ pub struct PeerAge {
 
 /// Public snapshot of a single member's state in [`MembershipTable`].
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a plain record that engine callers and simulators build field by field"
+)]
 pub struct MemberView {
     /// Cryptographic peer identifier.
     pub peer_id: PeerId,
@@ -101,6 +113,7 @@ pub enum MembershipEvent {
 
 /// Result returned after applying a claim, indirect alert, or snapshot to [`MembershipTable`].
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
 pub struct ApplyOutcome {
     /// Whether the membership table changed.
     pub changed: bool,
@@ -115,6 +128,7 @@ pub struct ApplyOutcome {
 /// Equality and merge order depend strictly on protocol fields so `merge` is
 /// commutative, associative, and idempotent regardless of delivery order.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct MemberEntryState {
     /// Winning self-signed `Alive` or `Left` claim for this peer.
     pub claim: SignedClaim,
@@ -215,7 +229,7 @@ const fn indirect_kind_rank(kind: IndirectKind) -> u8 {
     }
 }
 
-fn claim_rank(signed: &SignedClaim) -> (u64, Incarnation, u8, SessionId, u64, [u8; 64]) {
+const fn claim_rank(signed: &SignedClaim) -> (u64, Incarnation, u8, SessionId, u64, [u8; 64]) {
     let c = &signed.claim;
     (
         c.join_seq,
@@ -237,7 +251,9 @@ fn alert_applies_to_claim(alert: &SignedIndirectAlert, claim: &SignedClaim) -> b
         && p.incarnation >= c.incarnation
 }
 
-fn alert_rank(alert: &SignedIndirectAlert) -> (u64, Incarnation, u8, SessionId, PeerId, [u8; 64]) {
+const fn alert_rank(
+    alert: &SignedIndirectAlert,
+) -> (u64, Incarnation, u8, SessionId, PeerId, [u8; 64]) {
     (
         alert.payload.join_seq,
         alert.payload.incarnation,
@@ -268,6 +284,10 @@ fn pick_max_alert(
 
 /// Parameters describing the local node's identity and attributes when joining a cluster.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a plain record that engine callers and simulators build field by field"
+)]
 pub struct LocalNodeInit {
     /// Ephemeral process session identifier.
     pub session_id: SessionId,
@@ -299,12 +319,12 @@ impl MembershipTable {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if signing the initial local `Alive` claim fails.
+    /// Returns [`ClaimError`] if signing the initial local `Alive` claim fails.
     pub fn found(
         signer: &impl ClaimSigner,
         init: LocalNodeInit,
         now: SimInstant,
-    ) -> Result<Self, CoreError> {
+    ) -> Result<Self, ClaimError> {
         let local_id = signer.peer_id();
         let claim = MemberClaim {
             subject: local_id,
@@ -342,14 +362,14 @@ impl MembershipTable {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if verifying the snapshot or signing the local claim fails.
+    /// Returns [`ClaimError`] if verifying the snapshot or signing the local claim fails.
     pub fn join_after_sync(
         signer: &impl ClaimSigner,
         init: LocalNodeInit,
         snapshot: Option<&SyncSnapshot>,
         verifier: &impl ClaimVerifier,
         now: SimInstant,
-    ) -> Result<Self, CoreError> {
+    ) -> Result<Self, ClaimError> {
         Self::join_after_sync_with_policy(signer, init, snapshot, verifier, &AcceptAllPolicy, now)
     }
 
@@ -357,7 +377,7 @@ impl MembershipTable {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if verifying valid claims or signing the local claim fails.
+    /// Returns [`ClaimError`] if verifying valid claims or signing the local claim fails.
     pub fn join_after_sync_with_policy(
         signer: &impl ClaimSigner,
         init: LocalNodeInit,
@@ -365,7 +385,7 @@ impl MembershipTable {
         verifier: &impl ClaimVerifier,
         policy: &dyn ClaimPolicy,
         now: SimInstant,
-    ) -> Result<Self, CoreError> {
+    ) -> Result<Self, ClaimError> {
         let local_id = signer.peer_id();
         let mut table = Self {
             local_id,
@@ -512,14 +532,14 @@ impl MembershipTable {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidSignature`] if signature verification fails, or
-    /// [`CoreError`] if signing a self-refutation fails.
+    /// Returns [`ClaimError`] if signature verification fails, or
+    /// [`ClaimError`] if signing a self-refutation fails.
     pub fn apply_claim(
         &mut self,
         claim_msg: SignedClaim,
         verifier: &impl ClaimVerifier,
         now: SimInstant,
-    ) -> Result<ApplyOutcome, CoreError> {
+    ) -> Result<ApplyOutcome, ClaimError> {
         self.apply_claim_internal(claim_msg, verifier, &AcceptAllPolicy, now)
     }
 
@@ -527,15 +547,15 @@ impl MembershipTable {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::AdmissionDenied`] if `policy` rejects the claim or
-    /// [`CoreError::InvalidSignature`] if signature verification fails.
+    /// Returns [`ClaimError`] if `policy` rejects the claim or
+    /// [`ClaimError`] if signature verification fails.
     pub fn apply_claim_with_policy(
         &mut self,
         claim_msg: SignedClaim,
         verifier: &impl ClaimVerifier,
         policy: &dyn ClaimPolicy,
         now: SimInstant,
-    ) -> Result<ApplyOutcome, CoreError> {
+    ) -> Result<ApplyOutcome, ClaimError> {
         self.apply_claim_internal(claim_msg, verifier, policy, now)
     }
 
@@ -546,15 +566,15 @@ impl MembershipTable {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidSignature`] if the alert signature is invalid, or
-    /// [`CoreError`] if signing a refutation fails.
+    /// Returns [`ClaimError`] if the alert signature is invalid, or
+    /// [`ClaimError`] if signing a refutation fails.
     pub fn apply_indirect_alert(
         &mut self,
         alert: &SignedIndirectAlert,
         verifier: &impl ClaimVerifier,
         signer: &impl ClaimSigner,
         now: SimInstant,
-    ) -> Result<ApplyOutcome, CoreError> {
+    ) -> Result<ApplyOutcome, ClaimError> {
         if self.can_skip_alert(alert, true) {
             return Ok(ApplyOutcome::default());
         }
@@ -568,14 +588,14 @@ impl MembershipTable {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if any claim/alert signature fails verification.
+    /// Returns [`ClaimError`] if any claim/alert signature fails verification.
     pub fn merge_snapshot(
         &mut self,
         snapshot: &SyncSnapshot,
         verifier: &impl ClaimVerifier,
         signer: &impl ClaimSigner,
         now: SimInstant,
-    ) -> Result<ApplyOutcome, CoreError> {
+    ) -> Result<ApplyOutcome, ClaimError> {
         self.merge_snapshot_with_policy(snapshot, verifier, signer, &AcceptAllPolicy, now)
     }
 
@@ -583,7 +603,7 @@ impl MembershipTable {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if signature verification on an admitted claim or alert fails.
+    /// Returns [`ClaimError`] if signature verification on an admitted claim or alert fails.
     pub fn merge_snapshot_with_policy(
         &mut self,
         snapshot: &SyncSnapshot,
@@ -591,7 +611,7 @@ impl MembershipTable {
         signer: &impl ClaimSigner,
         policy: &dyn ClaimPolicy,
         now: SimInstant,
-    ) -> Result<ApplyOutcome, CoreError> {
+    ) -> Result<ApplyOutcome, ClaimError> {
         let mut combined = ApplyOutcome::default();
         let mut accepted_any = snapshot.claims.is_empty();
 
@@ -605,7 +625,7 @@ impl MembershipTable {
                         combined.refutation = step.refutation;
                     }
                 }
-                Err(CoreError::AdmissionDenied { .. }) => {
+                Err(err) if err.is_admission_denied() => {
                     tracing::debug!(
                         peer = %claim.claim.subject.fmt_short(),
                         "skipping snapshot claim denied by admission policy"
@@ -640,12 +660,12 @@ impl MembershipTable {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if signing fails.
+    /// Returns [`ClaimError`] if signing fails.
     pub fn leave(
         &mut self,
         signer: &impl ClaimSigner,
         now: SimInstant,
-    ) -> Result<(SignedClaim, ApplyOutcome), CoreError> {
+    ) -> Result<(SignedClaim, ApplyOutcome), ClaimError> {
         let (incarnation, join_seq, joined_at_unix_ms, metadata, addr_hint, admission_token) =
             match self.entries.get(&self.local_id) {
                 Some(existing) => {
@@ -709,13 +729,13 @@ impl MembershipTable {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if signing fails.
+    /// Returns [`ClaimError`] if signing fails.
     pub fn update_local_metadata(
         &mut self,
         metadata: MemberMetadata,
         signer: &impl ClaimSigner,
         now: SimInstant,
-    ) -> Result<(SignedClaim, ApplyOutcome), CoreError> {
+    ) -> Result<(SignedClaim, ApplyOutcome), ClaimError> {
         let (
             incarnation,
             join_seq,
@@ -911,7 +931,7 @@ impl MembershipTable {
         verifier: &impl ClaimVerifier,
         policy: &dyn ClaimPolicy,
         now: SimInstant,
-    ) -> Result<ApplyOutcome, CoreError> {
+    ) -> Result<ApplyOutcome, ClaimError> {
         policy.authorize(&claim_msg.claim)?;
         let peer_id = claim_msg.claim.subject;
         // Fast path: skip expensive Ed25519 verification for identical or strictly older claims
@@ -942,7 +962,7 @@ impl MembershipTable {
         alert: &SignedIndirectAlert,
         signer: &impl ClaimSigner,
         now: SimInstant,
-    ) -> Result<ApplyOutcome, CoreError> {
+    ) -> Result<ApplyOutcome, ClaimError> {
         let p = &alert.payload;
 
         if self.is_below_reaped_high_water(p.subject, p.join_seq, p.incarnation) {
@@ -1093,12 +1113,6 @@ impl MembershipTable {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
 mod tests {
     use proptest::prelude::*;
 

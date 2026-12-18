@@ -234,7 +234,7 @@ fn jittered_delay(local_id: EndpointId, base_ms: u64, tick: u64) -> Duration {
     let b1 = u64::from(id_bytes.get(1).copied().unwrap_or(0));
     let seed = b0 ^ (b1 << 8) ^ tick.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let max_jitter = base_ms / 5;
-    let jitter_ms = if max_jitter > 0 { seed % max_jitter } else { 0 };
+    let jitter_ms = seed.checked_rem(max_jitter).unwrap_or(0);
     Duration::from_millis(base_ms.saturating_add(jitter_ms))
 }
 
@@ -285,7 +285,10 @@ pub(crate) fn spawn_discovery_task(
                 () = &mut timer => {
                     send_beacon(&endpoint, &socket, topic_id, target).await;
                     tick_count = tick_count.wrapping_add(1);
-                    let next_deadline = Instant::now() + jittered_delay(local_id, base_ms, tick_count);
+                    let now = Instant::now();
+                    let next_deadline = now
+                        .checked_add(jittered_delay(local_id, base_ms, tick_count))
+                        .unwrap_or(now);
                     timer.as_mut().reset(next_deadline);
                 }
                 recv_res = socket.recv_from(&mut recv_buf) => {
@@ -318,7 +321,6 @@ pub(crate) fn spawn_discovery_task(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 

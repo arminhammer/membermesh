@@ -164,17 +164,16 @@ impl VsrMetrics {
     }
 
     pub(crate) fn init_with_optional_meter(&self, meter: Option<&Meter>, group_id: crate::GroupId) {
-        let fallback;
-        let active_meter = if let Some(m) = meter {
-            m
-        } else {
-            fallback = opentelemetry::global::meter(METER_NAME);
-            &fallback
-        };
-        let _ = self.cell.set(Some(VsrOtelInstruments::new(
-            active_meter,
-            format_group_short(group_id),
-        )));
+        // The first meter wins; a later call keeps the instruments already built.
+        self.cell.get_or_init(|| {
+            let active_meter = meter
+                .cloned()
+                .unwrap_or_else(|| opentelemetry::global::meter(METER_NAME));
+            Some(VsrOtelInstruments::new(
+                &active_meter,
+                format_group_short(group_id),
+            ))
+        });
     }
 
     fn instruments(&self) -> Option<&VsrOtelInstruments> {

@@ -20,18 +20,18 @@ use membermesh_vsr::{
     discover_vsr_leader,
 };
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let topic_id = TopicId::from_bytes(*blake3::hash(b"example-vsr-autopilot").as_bytes());
-    let group_id = GroupId::from_label(b"example-vsr-autopilot");
-    let autopilot = AutopilotConfig {
-        target_voters: 3,
-        min_quorum: 1,
-        min_peer_stability: Duration::from_millis(200),
-        dead_peer_grace: Duration::from_secs(30),
-        reconcile_interval: Duration::from_millis(150),
-    };
+struct Cluster {
+    endpoints: Vec<Endpoint>,
+    routers: Vec<Router>,
+    meshes: Vec<MemberMesh>,
+    runtimes: Vec<VsrRuntime<LeaderOnlyStateMachine>>,
+}
 
+async fn start_cluster(
+    topic_id: TopicId,
+    group_id: GroupId,
+    autopilot: &AutopilotConfig,
+) -> Result<Cluster, Box<dyn Error>> {
     let mut endpoints = Vec::with_capacity(3);
     let mut routers = Vec::with_capacity(3);
     let mut prepared_meshes = Vec::with_capacity(3);
@@ -103,7 +103,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     for (idx, (prep_mesh, prep_vsr)) in prepared_meshes
         .into_iter()
-        .zip(prepared_runtimes.into_iter())
+        .zip(prepared_runtimes)
         .enumerate()
     {
         let bootstrap = if idx == 0 {
@@ -116,13 +116,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
         meshes.push(mesh);
         runtimes.push(runtime);
     }
+    Ok(Cluster {
+        endpoints,
+        routers,
+        meshes,
+        runtimes,
+    })
+}
 
-    println!("=== Founding 1-voter node + 2 SWIM joining spares started ===");
-
-    let deadline = Instant::now() + Duration::from_secs(15);
+async fn wait_for_promotion(
+    runtimes: &[VsrRuntime<LeaderOnlyStateMachine>],
+) -> Result<(), Box<dyn Error>> {
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(15))
+        .ok_or("deadline out of range")?;
     loop {
         let mut all_promoted = true;
-        for rt in &runtimes {
+        for rt in runtimes {
             let status = rt.status().await?;
             if status.config.len() < 3 || status.epoch < EpochNumber(2) {
                 all_promoted = false;
@@ -137,6 +147,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let topic_id = TopicId::from_bytes(*blake3::hash(b"example-vsr-autopilot").as_bytes());
+    let group_id = GroupId::from_label(b"example-vsr-autopilot");
+    let autopilot = AutopilotConfig {
+        target_voters: 3,
+        min_quorum: 1,
+        min_peer_stability: Duration::from_millis(200),
+        dead_peer_grace: Duration::from_secs(30),
+        reconcile_interval: Duration::from_millis(150),
+    };
+
+    let Cluster {
+        endpoints,
+        routers,
+        meshes,
+        runtimes,
+    } = start_cluster(topic_id, group_id, &autopilot).await?;
+
+    println!("=== Founding 1-voter node + 2 SWIM joining spares started ===");
+
+    wait_for_promotion(&runtimes).await?;
 
     for (idx, rt) in runtimes.iter().enumerate() {
         let st = rt.status().await?;
@@ -153,7 +188,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let follower_mesh = meshes.get(2).ok_or("missing node 2 mesh")?;
     let follower_rt = runtimes.get(2).ok_or("missing node 2 runtime")?;
 
-    let announcement_deadline = Instant::now() + Duration::from_secs(10);
+    let announcement_deadline = Instant::now()
+        .checked_add(Duration::from_secs(10))
+        .ok_or("deadline out of range")?;
     let announcement = loop {
         if let Some(ann) = discover_vsr_leader(follower_mesh, group_id).await? {
             break ann;
@@ -186,7 +223,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         mesh.shutdown().await;
     }
     for router in routers {
-        let _ = router.shutdown().await;
+        router.shutdown().await?;
     }
     for ep in endpoints {
         ep.close().await;

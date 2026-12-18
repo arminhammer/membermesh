@@ -1,15 +1,14 @@
 //! Exhaustive bounded Stateright model checker for the Sans-I/O [`VsrEngine`].
 
-#![allow(
-    clippy::unwrap_used,
+#![expect(
     clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    reason = "test harness helpers: a failed expectation should fail the test"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use membermesh::core::{ClaimSigner, ClaimVerifier, CoreError, PeerId, SimInstant};
+use membermesh::core::{ClaimError, ClaimSigner, ClaimVerifier, PeerId, SimInstant};
 use membermesh_vsr::{
     ClientId, EpochNumber, FencingToken, GroupId, LeaderOnlyStateMachine, LogOperation, OpNumber,
     ReplicaConfig, ReplicaStatus, RequestId, SignedVsrEnvelope, ViewNumber, VsrAction, VsrConfig,
@@ -21,8 +20,8 @@ use stateright::{Checker as _, Model, Property};
 struct FastSigner(PeerId);
 
 impl FastSigner {
-    fn from_index(idx: u8) -> Self {
-        Self(PeerId::from_bytes([idx + 10; 32]))
+    const fn from_index(idx: u8) -> Self {
+        Self(PeerId::from_bytes([idx.saturating_add(10); 32]))
     }
 }
 
@@ -49,14 +48,12 @@ impl ClaimVerifier for FastVerifier {
         peer_id: PeerId,
         payload: &[u8],
         signature: &[u8; 64],
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), ClaimError> {
         let hash = blake3::hash(payload);
         if &signature[..32] == peer_id.as_bytes() && &signature[32..64] == hash.as_bytes() {
             Ok(())
         } else {
-            Err(CoreError::InvalidSignature {
-                peer_short: peer_id.fmt_short(),
-            })
+            Err(ClaimError::invalid_signature(peer_id))
         }
     }
 }
@@ -222,7 +219,8 @@ impl VsrModel {
                 | VsrAction::ScheduleWakeup(_)
                 | VsrAction::Compact(_)
                 | VsrAction::SnapshotNeeded { .. }
-                | VsrAction::Recovered { .. } => {}
+                | VsrAction::Recovered { .. }
+                | _ => {}
             }
         }
     }
@@ -279,7 +277,7 @@ impl Model for VsrModel {
 
     fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = state.clone();
-        next.step_count += 1;
+        next.step_count = next.step_count.saturating_add(1);
 
         match action {
             VsrModelAction::ProposeCmd(cmd) => {
@@ -289,9 +287,9 @@ impl Model for VsrModel {
                     .enumerate()
                     .find(|(i, e)| !(state.primary_failed && *i == 0) && e.is_primary())
                     .map(|(i, _)| i)?;
-                next.proposed_mask |= 1 << (cmd - 1);
+                next.proposed_mask |= 1 << cmd.saturating_sub(1);
                 let ts = if state.primary_failed {
-                    self.vsr_config.view_change_timeout_ms + 10
+                    self.vsr_config.view_change_timeout_ms.saturating_add(10)
                 } else {
                     0
                 };
@@ -316,7 +314,7 @@ impl Model for VsrModel {
                 )
                 .ok()?;
                 let ts = if state.primary_failed {
-                    self.vsr_config.view_change_timeout_ms + 10
+                    self.vsr_config.view_change_timeout_ms.saturating_add(10)
                 } else {
                     0
                 };
@@ -331,7 +329,7 @@ impl Model for VsrModel {
             VsrModelAction::CrashPrimaryAndTriggerViewChange => {
                 next.primary_failed = true;
                 next.in_flight.retain(|(to, _)| *to != 0);
-                let ts = self.vsr_config.view_change_timeout_ms + 10;
+                let ts = self.vsr_config.view_change_timeout_ms.saturating_add(10);
                 for backup in [1usize, 2usize] {
                     self.apply_node_input(
                         &mut next,

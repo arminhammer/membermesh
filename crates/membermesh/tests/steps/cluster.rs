@@ -17,7 +17,7 @@ use super::MeshWorld;
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(18);
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 
-fn test_topic() -> TopicId {
+const fn test_topic() -> TopicId {
     TopicId::from_bytes([0x5A; 32])
 }
 
@@ -107,7 +107,9 @@ async fn wait_for_convergence(
     expected_roster: &[String],
     expected_leader: &str,
 ) {
-    let deadline = Instant::now() + CONVERGE_TIMEOUT;
+    let deadline = Instant::now()
+        .checked_add(CONVERGE_TIMEOUT)
+        .expect("deadline");
     loop {
         let mut all_match = true;
         let mut diag = Vec::new();
@@ -294,7 +296,9 @@ async fn live_minority_suppressed_majority_elects(
             .expect("leader id"),
     );
 
-    let deadline = Instant::now() + CONVERGE_TIMEOUT;
+    let deadline = Instant::now()
+        .checked_add(CONVERGE_TIMEOUT)
+        .expect("deadline");
     loop {
         let mut ok = true;
         for name in &minority {

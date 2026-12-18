@@ -1,19 +1,20 @@
 //! Deterministic simulation (DST) suite exercising fault injection, partitions, view
 //! changes, leases, linearizable reads, and single-step epoch reconfiguration in `membermesh-vsr`.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
+    reason = "test harness helpers: a failed expectation should fail the test"
 )]
 
 use std::collections::BTreeMap;
 
+use membermesh::core::{ClaimSigner as _, SimInstant};
 use membermesh_vsr::{
-    CasCondition, ClientId, EpochNumber, FencingToken, GroupId, KvCommand, KvMutation, KvResponse,
-    LeaderOnlyStateMachine, OpNumber, RedbKvStateMachine, ReplicaConfig, ReplicaStatus, RequestId,
-    StateMachine, ViewNumber, VsrConfig, VsrError, VsrFaultProfile, VsrSimCluster,
+    CasCondition, ClientId, Ed25519Signer, Ed25519Verifier, EpochNumber, EpochTransitionMsg,
+    FencingToken, GroupId, KvCommand, KvMutation, KvResponse, LeaderOnlyStateMachine, OpNumber,
+    RedbKvStateMachine, ReplicaConfig, ReplicaStatus, RequestId, SignedVsrEnvelope, StateMachine,
+    StateMachineError, ViewNumber, VsrConfig, VsrEngine, VsrFaultProfile, VsrInput, VsrMessage,
+    VsrSimCluster,
 };
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -31,17 +32,18 @@ impl StateMachine for KvStateMachine {
         Some(v.to_owned())
     }
 
-    fn snapshot(&self) -> Vec<u8> {
-        postcard::to_allocvec(&self.map).expect("serialize KV snapshot")
+    fn snapshot(&self) -> Result<Vec<u8>, StateMachineError> {
+        postcard::to_allocvec(&self.map)
+            .map_err(|err| StateMachineError::with_cause("failed to encode snapshot", err))
     }
 
-    fn restore(&mut self, snapshot: &[u8]) -> Result<(), VsrError> {
+    fn restore(&mut self, snapshot: &[u8]) -> Result<(), StateMachineError> {
         if snapshot.is_empty() {
             self.map.clear();
             return Ok(());
         }
         self.map = postcard::from_bytes(snapshot)
-            .map_err(|err| VsrError::StateMachine(err.to_string()))?;
+            .map_err(|err| StateMachineError::with_cause("invalid snapshot", err))?;
         Ok(())
     }
 }
@@ -128,7 +130,7 @@ fn dst_partition_view_change_lease_expiry_and_heal() {
         cluster.request_leased_read("r0", 2);
         assert!(matches!(
             cluster.read_result("r0", 2),
-            Some(Err(VsrError::LeaseExpired))
+            Some(Err(e)) if e.is_lease_expired()
         ));
         cluster.request_linearizable_read("r0", 3);
         cluster.advance_by(400).expect("read timeout");
@@ -264,13 +266,18 @@ fn dst_durable_crash_and_restart_preserves_state_and_safety() {
         cluster.advance_by(400).expect("heartbeat catch-up");
         cluster.run_until_quiescent(3_000).expect("settle batch2");
 
-        let ref_snap = cluster.engine("r0").unwrap().state_machine().snapshot();
+        let ref_snap = cluster
+            .engine("r0")
+            .unwrap()
+            .state_machine()
+            .snapshot()
+            .expect("snapshot");
         for name in ["r0", "r1", "r2", "r3", "r4"] {
             let eng = cluster.engine(name).unwrap();
             assert_eq!(eng.status(), ReplicaStatus::Normal);
             assert_eq!(eng.commit_op(), OpNumber(7), "seed {seed} replica {name}");
             assert_eq!(
-                eng.state_machine().snapshot(),
+                eng.state_machine().snapshot().expect("snapshot"),
                 ref_snap,
                 "seed {seed} snapshot mismatch on {name}"
             );
@@ -316,8 +323,13 @@ fn dst_wiped_replica_recovers_via_vsr_recovery_and_becomes_primary() {
         assert_eq!(r1.commit_op(), OpNumber(3));
         assert_eq!(cluster.recovery_count("r1"), 1);
         assert_eq!(
-            r1.state_machine().snapshot(),
-            cluster.engine("r0").unwrap().state_machine().snapshot()
+            r1.state_machine().snapshot().expect("snapshot"),
+            cluster
+                .engine("r0")
+                .unwrap()
+                .state_machine()
+                .snapshot()
+                .expect("snapshot")
         );
 
         // Crash r0; recovered r1 leads view 1 and commits k4=v4 safely.
@@ -333,7 +345,8 @@ fn dst_wiped_replica_recovers_via_vsr_recovery_and_becomes_primary() {
             let eng = cluster.engine(name).unwrap();
             assert_eq!(eng.commit_op(), OpNumber(4));
             let kv: BTreeMap<String, String> =
-                postcard::from_bytes(&eng.state_machine().snapshot()).expect("kv");
+                postcard::from_bytes(&eng.state_machine().snapshot().expect("snapshot"))
+                    .expect("kv");
             assert_eq!(kv.get("k1").map(String::as_str), Some("v1b"));
             assert_eq!(kv.get("k4").map(String::as_str), Some("v4"));
         }
@@ -373,18 +386,24 @@ fn dst_compacted_primary_catches_up_lagging_backup_via_snapshot() {
             .run_until_quiescent(2_000)
             .expect("r2 catches up via snapshot");
 
-        let r0_snap = cluster.engine("r0").unwrap().state_machine().snapshot();
+        let r0_snap = cluster
+            .engine("r0")
+            .unwrap()
+            .state_machine()
+            .snapshot()
+            .expect("snapshot");
         let r2 = cluster.engine("r2").unwrap();
         assert!(r2.snapshot_op() >= OpNumber(5));
         assert_eq!(r2.commit_op(), OpNumber(6));
-        assert_eq!(r2.state_machine().snapshot(), r0_snap);
+        assert_eq!(r2.state_machine().snapshot().expect("snapshot"), r0_snap);
     }
 }
 
 fn large_kv_command(idx: usize, value_len: usize) -> Vec<u8> {
     let mut val = String::with_capacity(value_len);
     for pos in 0..value_len {
-        let ch = char::from(b'a' + u8::try_from((idx + pos) % 26).unwrap());
+        let offset = u8::try_from(idx.saturating_add(pos) % 26).unwrap();
+        let ch = char::from(b'a'.saturating_add(offset));
         val.push(ch);
     }
     format!("big-{idx:02}={val}").into_bytes()
@@ -426,6 +445,7 @@ fn dst_chunked_snapshot_catchup_under_packet_loss_and_reordering() {
                 .unwrap()
                 .state_machine()
                 .snapshot()
+                .expect("snapshot")
                 .len()
                 > 16 * 1024
         );
@@ -452,7 +472,7 @@ fn dst_chunked_snapshot_catchup_under_packet_loss_and_reordering() {
 
         let primary = cluster.primary_name().expect("active primary");
         let p_eng = cluster.engine(&primary).unwrap();
-        let ref_snap = p_eng.state_machine().snapshot();
+        let ref_snap = p_eng.state_machine().snapshot().expect("snapshot");
         let r2 = cluster.engine("r2").unwrap();
         assert!(
             r2.snapshot_op() >= OpNumber(8),
@@ -463,7 +483,11 @@ fn dst_chunked_snapshot_catchup_under_packet_loss_and_reordering() {
         );
         assert_eq!(r2.commit_op(), p_eng.commit_op(), "seed {seed}");
         assert!(r2.commit_op() >= OpNumber(9), "seed {seed}");
-        assert_eq!(r2.state_machine().snapshot(), ref_snap, "seed {seed}");
+        assert_eq!(
+            r2.state_machine().snapshot().expect("snapshot"),
+            ref_snap,
+            "seed {seed}"
+        );
     }
 }
 
@@ -498,6 +522,7 @@ fn dst_chunked_snapshot_wiped_recovery_and_epoch_reconfiguration() {
             .unwrap()
             .state_machine()
             .snapshot()
+            .expect("snapshot")
             .len()
             > 12 * 1024
     );
@@ -511,12 +536,17 @@ fn dst_chunked_snapshot_wiped_recovery_and_epoch_reconfiguration() {
         .run_until_quiescent(5_000)
         .expect("r1 multi-chunk recovery");
 
-    let r0_snap = cluster.engine("r0").unwrap().state_machine().snapshot();
+    let r0_snap = cluster
+        .engine("r0")
+        .unwrap()
+        .state_machine()
+        .snapshot()
+        .expect("snapshot");
     let r1 = cluster.engine("r1").unwrap();
     assert_eq!(r1.status(), ReplicaStatus::Normal);
     assert_eq!(r1.snapshot_op(), OpNumber(6));
     assert_eq!(r1.commit_op(), OpNumber(6));
-    assert_eq!(r1.state_machine().snapshot(), r0_snap);
+    assert_eq!(r1.state_machine().snapshot().expect("snapshot"), r0_snap);
 
     // 2. Epoch reconfiguration adding 4th voter over multi-chunk EpochTransition transfer.
     let r3_id = cluster
@@ -533,7 +563,7 @@ fn dst_chunked_snapshot_wiped_recovery_and_epoch_reconfiguration() {
     assert_eq!(r3.epoch().0, 1);
     assert_eq!(r3.status(), ReplicaStatus::Normal);
     assert_eq!(r3.commit_op(), OpNumber(7));
-    assert_eq!(r3.state_machine().snapshot(), r0_snap);
+    assert_eq!(r3.state_machine().snapshot().expect("snapshot"), r0_snap);
 }
 
 #[test]
@@ -580,28 +610,20 @@ fn dst_chunked_snapshot_view_change_start_view() {
         .run_until_quiescent(2_000)
         .expect("commit in view 1");
 
-    let r1_snap = cluster.engine("r1").unwrap().state_machine().snapshot();
+    let r1_snap = cluster
+        .engine("r1")
+        .unwrap()
+        .state_machine()
+        .snapshot()
+        .expect("snapshot");
     let r2 = cluster.engine("r2").unwrap();
     assert!(r2.snapshot_op() >= OpNumber(6));
     assert_eq!(r2.commit_op(), OpNumber(7));
-    assert_eq!(r2.state_machine().snapshot(), r1_snap);
+    assert_eq!(r2.state_machine().snapshot().expect("snapshot"), r1_snap);
 }
 
-#[test]
-fn dst_redb_mvcc_kv_replication_cas_failover_and_streaming_compaction() {
-    let vsr_cfg = VsrConfig::lan()
-        .with_snapshot_chunk_bytes(512)
-        .with_inline_snapshot_threshold(256);
-
-    let mut cluster = VsrSimCluster::new(
-        &["r0", "r1", "r2"],
-        GroupId::from_label(b"dst-redb-mvcc-failover"),
-        vsr_cfg,
-        |_| RedbKvStateMachine::in_memory().expect("in_memory redb"),
-        88,
-    )
-    .expect("init redb cluster");
-
+/// Put, overwrite, CAS (hit and conflict) and a batch.
+fn propose_initial_mvcc_writes(cluster: &mut VsrSimCluster<RedbKvStateMachine>) {
     // 1. Put, overwrite, CAS (hit + conflict), and Batch.
     cluster.propose(
         "r0",
@@ -668,6 +690,24 @@ fn dst_redb_mvcc_kv_replication_cas_failover_and_streaming_compaction() {
         .encode()
         .unwrap(),
     );
+}
+
+#[test]
+fn dst_redb_mvcc_kv_replication_cas_failover_and_streaming_compaction() {
+    let vsr_cfg = VsrConfig::lan()
+        .with_snapshot_chunk_bytes(512)
+        .with_inline_snapshot_threshold(256);
+
+    let mut cluster = VsrSimCluster::new(
+        &["r0", "r1", "r2"],
+        GroupId::from_label(b"dst-redb-mvcc-failover"),
+        vsr_cfg,
+        |_| RedbKvStateMachine::in_memory().expect("in_memory redb"),
+        88,
+    )
+    .expect("init redb cluster");
+
+    propose_initial_mvcc_writes(&mut cluster);
     cluster
         .run_until_quiescent(2_500)
         .expect("commit initial MVCC ops");
@@ -738,7 +778,10 @@ fn dst_redb_mvcc_kv_replication_cas_failover_and_streaming_compaction() {
 
     let r1_sm = cluster.engine("r1").unwrap().state_machine();
     let r2_sm = cluster.engine("r2").unwrap().state_machine();
-    assert_eq!(r2_sm.snapshot(), r1_sm.snapshot());
+    assert_eq!(
+        r2_sm.snapshot().expect("snapshot"),
+        r1_sm.snapshot().expect("snapshot")
+    );
 
     let r2_reader = r2_sm.reader();
     assert_eq!(
@@ -751,7 +794,7 @@ fn dst_redb_mvcc_kv_replication_cas_failover_and_streaming_compaction() {
     );
     assert!(matches!(
         r2_reader.get_at(b"cfg/timeout", 1),
-        Err(VsrError::StateMachine(_))
+        Err(ref e) if e.is_compacted()
     ));
     let svc_keys: Vec<_> = r2_reader
         .scan_prefix(b"svc/")
@@ -808,9 +851,19 @@ fn dst_redb_mvcc_kv_wiped_recovery_and_epoch_reconfiguration() {
         .run_until_quiescent(5_000)
         .expect("r1 multi-chunk redb recovery");
 
-    let r0_snap = cluster.engine("r0").unwrap().state_machine().snapshot();
+    let r0_snap = cluster
+        .engine("r0")
+        .unwrap()
+        .state_machine()
+        .snapshot()
+        .expect("snapshot");
     assert_eq!(
-        cluster.engine("r1").unwrap().state_machine().snapshot(),
+        cluster
+            .engine("r1")
+            .unwrap()
+            .state_machine()
+            .snapshot()
+            .expect("snapshot"),
         r0_snap
     );
 
@@ -831,7 +884,7 @@ fn dst_redb_mvcc_kv_wiped_recovery_and_epoch_reconfiguration() {
     let r3 = cluster.engine("r3").unwrap();
     assert_eq!(r3.epoch().0, 1);
     assert_eq!(r3.status(), ReplicaStatus::Normal);
-    assert_eq!(r3.state_machine().snapshot(), r0_snap);
+    assert_eq!(r3.state_machine().snapshot().expect("snapshot"), r0_snap);
 }
 
 #[test]
@@ -878,9 +931,15 @@ fn dst_redb_mvcc_kv_cross_view_catchup_produces_identical_fencing_tokens_and_sna
     assert_eq!(e2.view(), e0.view());
     assert_eq!(e2.commit_op(), OpNumber(1));
 
-    let expected_snap = e0.state_machine().snapshot();
-    assert_eq!(e1.state_machine().snapshot(), expected_snap);
-    assert_eq!(e2.state_machine().snapshot(), expected_snap);
+    let expected_snap = e0.state_machine().snapshot().expect("snapshot");
+    assert_eq!(
+        e1.state_machine().snapshot().expect("snapshot"),
+        expected_snap
+    );
+    assert_eq!(
+        e2.state_machine().snapshot().expect("snapshot"),
+        expected_snap
+    );
 
     let expected_token = FencingToken {
         epoch: EpochNumber(0),
@@ -905,4 +964,41 @@ fn dst_redb_mvcc_kv_cross_view_catchup_produces_identical_fencing_tokens_and_sna
             .fencing_token,
         expected_token
     );
+}
+
+#[test]
+fn a_replica_that_lost_its_state_ignores_an_epoch_transition() {
+    let primary = Ed25519Signer::from_seed([1; 32]);
+    let wiped = Ed25519Signer::from_seed([2; 32]);
+    let config = ReplicaConfig::new(vec![primary.peer_id(), wiped.peer_id()]).expect("config");
+    let group = GroupId::from_label(b"dst-wiped-transition");
+    let mut engine = VsrEngine::new_recovering(
+        group,
+        wiped.peer_id(),
+        config.clone(),
+        VsrConfig::lan(),
+        LeaderOnlyStateMachine,
+        1,
+        SimInstant(0),
+    )
+    .expect("engine");
+    let transition = VsrMessage::EpochTransition(Box::new(EpochTransitionMsg {
+        new_epoch: EpochNumber(1),
+        new_config: config,
+        commit_op: OpNumber(0),
+        snapshot: Vec::new(),
+        snapshot_descriptor: None,
+        entries: Vec::new(),
+    }));
+    let envelope = SignedVsrEnvelope::sign(group, transition, &primary).expect("sign");
+
+    engine.handle_input(
+        SimInstant(1),
+        VsrInput::envelope(envelope),
+        &wiped,
+        &Ed25519Verifier,
+    );
+
+    assert_eq!(engine.status(), ReplicaStatus::Recovering);
+    assert_eq!(engine.epoch(), EpochNumber(0));
 }

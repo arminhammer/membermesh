@@ -1,7 +1,8 @@
 use cucumber::{given, then, when};
 use membermesh::core::{
-    ClaimSigner as _, CoreError, DEFAULT_MAX_GOSSIP_BYTES, GossipEnvelope, GossipItem,
+    ClaimError, ClaimSigner as _, DEFAULT_MAX_GOSSIP_BYTES, GossipEnvelope, GossipItem,
     GossipMessage, Incarnation, MemberClaim, MemberMetadata, MemberStatus, SessionId, SignedClaim,
+    SizeLimitError, WireError,
 };
 use membermesh_testkit::crypto::TestVerifier;
 
@@ -21,7 +22,7 @@ fn valid_alive_claim(world: &mut CoreWorld, name: String, join_seq: u64) {
     let peer_id = world.peers.peer_id(&name);
     let claim = MemberClaim {
         subject: peer_id,
-        session_id: SessionId(100 + join_seq),
+        session_id: SessionId(100_u64.saturating_add(join_seq)),
         incarnation: Incarnation(1),
         join_seq,
         joined_at_unix_ms: 1_700_000_000_000,
@@ -118,7 +119,7 @@ fn assert_invalid_signature(world: &mut CoreWorld) {
         .as_ref()
         .expect("verify result missing");
     assert!(
-        matches!(res, Err(CoreError::InvalidSignature { .. })),
+        res.as_ref().is_err_and(ClaimError::is_invalid_signature),
         "expected InvalidSignature, got {res:?}"
     );
 }
@@ -142,15 +143,18 @@ fn attempt_spoofed_sign(world: &mut CoreWorld, signer_name: String, subject_name
         admission_token: None,
     };
     let signer = world.peers.signer(&signer_name);
-    world.last_error = SignedClaim::sign(claim, signer).err();
+    world.last_claim_error = SignedClaim::sign(claim, signer).err();
 }
 
 #[then("signing fails with a subject mismatch error")]
 fn assert_subject_mismatch(world: &mut CoreWorld) {
     assert!(
-        matches!(world.last_error, Some(CoreError::SubjectMismatch { .. })),
+        world
+            .last_claim_error
+            .as_ref()
+            .is_some_and(ClaimError::is_subject_mismatch),
         "expected SubjectMismatch, got {:?}",
-        world.last_error
+        world.last_claim_error
     );
 }
 
@@ -162,10 +166,10 @@ fn construct_metadata(world: &mut CoreWorld, size: usize) {
 #[then("metadata construction fails with a metadata too large error")]
 fn assert_metadata_too_large(world: &mut CoreWorld) {
     assert!(
-        matches!(
-            world.last_metadata_result,
-            Some(Err(CoreError::MetadataTooLarge { .. }))
-        ),
+        world
+            .last_metadata_result
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_err_and(SizeLimitError::is_metadata)),
         "expected MetadataTooLarge, got {:?}",
         world.last_metadata_result
     );
@@ -206,29 +210,35 @@ fn assert_distinct_payloads(world: &mut CoreWorld) {
 #[when(regex = r"^I decode a gossip envelope with wire version (\d+)$")]
 fn decode_version(world: &mut CoreWorld, version: u8) {
     let raw = [version, 0, 1, 2, 3];
-    world.last_error = GossipEnvelope::decode(&raw, DEFAULT_MAX_GOSSIP_BYTES).err();
+    world.last_wire_error = GossipEnvelope::decode(&raw, DEFAULT_MAX_GOSSIP_BYTES).err();
 }
 
 #[then("decoding fails with an unsupported version error")]
 fn assert_unsupported_version(world: &mut CoreWorld) {
     assert!(
-        matches!(world.last_error, Some(CoreError::UnsupportedVersion { .. })),
+        world
+            .last_wire_error
+            .as_ref()
+            .is_some_and(WireError::is_unsupported_version),
         "expected UnsupportedVersion, got {:?}",
-        world.last_error
+        world.last_wire_error
     );
 }
 
 #[when("I decode a frame exceeding the maximum wire size")]
 fn decode_oversized(world: &mut CoreWorld) {
     let raw = vec![1u8; DEFAULT_MAX_GOSSIP_BYTES + 1];
-    world.last_error = GossipEnvelope::decode(&raw, DEFAULT_MAX_GOSSIP_BYTES).err();
+    world.last_wire_error = GossipEnvelope::decode(&raw, DEFAULT_MAX_GOSSIP_BYTES).err();
 }
 
 #[then("decoding fails with a frame too large error")]
 fn assert_frame_too_large(world: &mut CoreWorld) {
     assert!(
-        matches!(world.last_error, Some(CoreError::FrameTooLarge { .. })),
+        world
+            .last_wire_error
+            .as_ref()
+            .is_some_and(WireError::is_frame_too_large),
         "expected FrameTooLarge, got {:?}",
-        world.last_error
+        world.last_wire_error
     );
 }

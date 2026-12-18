@@ -33,7 +33,7 @@ This living document records transport, distributed-systems, and Rust engineerin
 | Pain Point | Impact | Mitigation |
 |---|---|---|
 | **Flaky async multi-node QUIC tests** | Real networking tests can flake under heavy concurrency or hang CI indefinitely. | Put protocol/fault-injection BDD coverage on the deterministic virtual-clock `SimCluster` + `iroh_gossip::proto::State` co-simulator; run real QUIC BDD tests offline (`presets::Minimal`, `RelayMode::Disabled`, `MemoryLookup`) with bounded concurrency and hang watchdogs. |
-| **`n0-error` boundary leakage** | `iroh` & `iroh-gossip` use `n0-error`, whereas library consumers expect typed `thiserror` errors (`#[non_exhaustive]`). | Convert `n0-error` into typed `MemberMeshError` variants at the transport layer; keep `membermesh::core` free of `n0-error`. |
+| **`n0-error` boundary leakage** | `iroh` & `iroh-gossip` use `n0-error`, which must not appear in the public API of a library crate. | Each failing operation returns its own error struct (for example `StartError` or `RpcError`) with `is_*` predicates; upstream errors are kept as messages behind `Error::source()`. `membermesh::core` stays free of `n0-error`. |
 | **Pre-1.0 `iroh-gossip` API churn** | `iroh` is `1.5.x` while `iroh-gossip` is `0.103.x`. | Isolate `iroh-gossip` behind `membermesh` domain types and keep `experimental-proto-internals` strictly in dev-only `membermesh-testkit`. |
 
 ## 4. `membermesh-vsr`, Streaming Snapshots & `redb` Integration Pain Points

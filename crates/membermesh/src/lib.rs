@@ -8,7 +8,7 @@
 //! use iroh_gossip::TopicId;
 //! use membermesh::MemberMesh;
 //!
-//! # async fn demo() -> Result<(), membermesh::MemberMeshError> {
+//! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
 //! let topic = TopicId::from_bytes([0x42; 32]);
 //! let node1 = MemberMesh::builder(topic)
 //!     .relay_mode(RelayMode::Disabled)
@@ -52,19 +52,20 @@ use crate::actor::{MeshActorHandle, build_control_wiring, spawn_actor};
 pub use admission::{AdmissionPolicy, AllowListAdmission, OpenAdmission, SharedSecretAdmission};
 pub use config::MemberMeshBuilder;
 pub use core::{
-    AcceptAllPolicy, AddrHint, ApplyOutcome, ClaimPolicy, ClaimSigner, ClaimVerifier,
-    ControlMessage, CoreError, DEFAULT_MAX_CONTROL_BYTES, DEFAULT_MAX_GOSSIP_BYTES, Engine,
-    EngineAction, EngineInput, GossipEnvelope, GossipItem, GossipMessage, Incarnation,
-    IndirectAlertPayload, IndirectKind, JoinOrder, LhaState, LocalNodeInit, MAX_ADDR_HINT_BYTES,
-    MAX_LHA_SCORE, MAX_METADATA_BYTES, MemberClaim, MemberEntryState, MemberStatus,
-    MembershipEvent, MembershipTable, PeerId, SessionId, SignedClaim, SignedIndirectAlert,
-    SimInstant, SyncSnapshot, TransmitLimitedQueue, WIRE_VERSION, ceil_log10,
-    compute_suspicion_timeout_ms, crate_version, decode_control, encode_control, log2_fp1024,
+    AcceptAllPolicy, AddrHint, ApplyOutcome, ClaimError, ClaimPolicy, ClaimSigner, ClaimVerifier,
+    ConfigError, ControlMessage, DEFAULT_MAX_CONTROL_BYTES, DEFAULT_MAX_GOSSIP_BYTES, Engine,
+    EngineAction, EngineInput, FoundingError, GossipEnvelope, GossipItem, GossipMessage,
+    Incarnation, IndirectAlertPayload, IndirectKind, JoinOrder, LhaState, LocalNodeInit,
+    MAX_ADDR_HINT_BYTES, MAX_LHA_SCORE, MAX_METADATA_BYTES, MemberClaim, MemberEntryState,
+    MemberStatus, MembershipEvent, MembershipTable, PeerId, SessionId, SignedClaim,
+    SignedIndirectAlert, SimInstant, SizeLimitError, SyncSnapshot, TransmitLimitedQueue,
+    WIRE_VERSION, WireError, ceil_log10, compute_suspicion_timeout_ms, crate_version,
+    decode_control, encode_control, log2_fp1024,
 };
 pub use discovery::{
     DEFAULT_BEACON_INTERVAL, DEFAULT_DISCOVERY_PORT, DEFAULT_MULTICAST_ADDR, DiscoveryConfig,
 };
-pub use error::{ExternalError, MemberMeshError};
+pub use error::{ClosedError, InvalidEndpointIdError, RpcError, StartError, UpdateError};
 pub use events::EventStream;
 pub use signer::{IrohSigner, IrohVerifier, endpoint_id_from_peer, peer_id_from_endpoint};
 pub use sync::{ControlClient, ControlFuture, ControlHandler, ControlProtocol, SYNC_ALPN};
@@ -105,7 +106,7 @@ impl PreparedMemberMesh {
 
     /// Configures optional LAN multicast peer auto-discovery before starting the cluster actor.
     #[must_use]
-    pub fn with_discovery(mut self, discovery: DiscoveryConfig) -> Self {
+    pub const fn with_discovery(mut self, discovery: DiscoveryConfig) -> Self {
         self.discovery = Some(discovery);
         self
     }
@@ -121,8 +122,8 @@ impl PreparedMemberMesh {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if subscribing to the gossip topic or initializing fails.
-    pub async fn start(self, bootstrap: Vec<EndpointAddr>) -> Result<MemberMesh, MemberMeshError> {
+    /// Returns [`StartError`] if subscribing to the gossip topic or initializing fails.
+    pub async fn start(self, bootstrap: Vec<EndpointAddr>) -> Result<MemberMesh, StartError> {
         let spawned = spawn_actor(
             self.endpoint.clone(),
             &self.gossip,
@@ -221,7 +222,7 @@ impl MemberMesh {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if subscribing to `topic_id` or initializing local state fails.
+    /// Returns [`StartError`] if subscribing to `topic_id` or initializing local state fails.
     pub async fn attach(
         endpoint: Endpoint,
         gossip: &Gossip,
@@ -229,7 +230,7 @@ impl MemberMesh {
         config: ProtocolConfig,
         metadata: MemberMetadata,
         bootstrap: Vec<EndpointAddr>,
-    ) -> Result<(Self, ControlProtocol), MemberMeshError> {
+    ) -> Result<(Self, ControlProtocol), StartError> {
         let metrics = telemetry::MeshMetrics::lazy();
         let (control_protocol, client, internal_tx, internal_rx) =
             build_control_wiring(&endpoint, &config, &metrics);
@@ -267,14 +268,14 @@ impl MemberMesh {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if subscribing or bootstrapping fails.
+    /// Returns [`StartError`] if subscribing or bootstrapping fails.
     pub async fn spawn_on_endpoint(
         endpoint: Endpoint,
         topic_id: TopicId,
         config: ProtocolConfig,
         metadata: MemberMetadata,
         bootstrap: Vec<EndpointAddr>,
-    ) -> Result<Self, MemberMeshError> {
+    ) -> Result<Self, StartError> {
         Self::spawn_on_endpoint_with_admission_owned(
             endpoint,
             topic_id,
@@ -293,7 +294,7 @@ impl MemberMesh {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if subscribing or bootstrapping fails.
+    /// Returns [`StartError`] if subscribing or bootstrapping fails.
     pub async fn spawn_on_endpoint_with_admission(
         endpoint: Endpoint,
         topic_id: TopicId,
@@ -301,7 +302,7 @@ impl MemberMesh {
         metadata: MemberMetadata,
         admission: Arc<dyn AdmissionPolicy>,
         bootstrap: Vec<EndpointAddr>,
-    ) -> Result<Self, MemberMeshError> {
+    ) -> Result<Self, StartError> {
         Self::spawn_on_endpoint_with_admission_owned(
             endpoint, topic_id, config, metadata, admission, bootstrap, None, false, None,
         )
@@ -322,7 +323,7 @@ impl MemberMesh {
         discovery: Option<DiscoveryConfig>,
         owns_endpoint: bool,
         meter: Option<opentelemetry::metrics::Meter>,
-    ) -> Result<Self, MemberMeshError> {
+    ) -> Result<Self, StartError> {
         let gossip = Gossip::builder().spawn(endpoint.clone());
         let metrics = telemetry::MeshMetrics::lazy();
         let (control_protocol, client, internal_tx, internal_rx) =
@@ -380,11 +381,11 @@ impl MemberMesh {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if the mesh actor is closed or gossip join fails.
+    /// Returns [`UpdateError`] if the mesh actor is closed or gossip join fails.
     pub async fn join(
         &self,
         peers: impl IntoIterator<Item = EndpointAddr>,
-    ) -> Result<(), MemberMeshError> {
+    ) -> Result<(), UpdateError> {
         self.handle.join_peers(peers.into_iter().collect()).await
     }
 
@@ -392,8 +393,8 @@ impl MemberMesh {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError::Closed`] if the actor has shut down.
-    pub async fn members(&self) -> Result<Vec<MemberView>, MemberMeshError> {
+    /// Returns [`ClosedError`] if the actor has shut down.
+    pub async fn members(&self) -> Result<Vec<MemberView>, ClosedError> {
         self.handle.members().await
     }
 
@@ -401,8 +402,8 @@ impl MemberMesh {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError::Closed`] if the actor has shut down.
-    pub async fn leader(&self) -> Result<Option<MemberView>, MemberMeshError> {
+    /// Returns [`ClosedError`] if the actor has shut down.
+    pub async fn leader(&self) -> Result<Option<MemberView>, ClosedError> {
         self.handle.leader().await
     }
 
@@ -410,11 +411,11 @@ impl MemberMesh {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError::Closed`] if the actor has shut down.
+    /// Returns [`ClosedError`] if the actor has shut down.
     pub async fn leader_with_quorum(
         &self,
         min_alive: usize,
-    ) -> Result<Option<MemberView>, MemberMeshError> {
+    ) -> Result<Option<MemberView>, ClosedError> {
         self.handle.leader_with_quorum(min_alive).await
     }
 
@@ -422,8 +423,8 @@ impl MemberMesh {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError::Closed`] if the actor has shut down.
-    pub async fn peer_age(&self, peer_id: EndpointId) -> Result<Option<PeerAge>, MemberMeshError> {
+    /// Returns [`ClosedError`] if the actor has shut down.
+    pub async fn peer_age(&self, peer_id: EndpointId) -> Result<Option<PeerAge>, ClosedError> {
         self.handle.peer_age(peer_id_from_endpoint(peer_id)).await
     }
 
@@ -431,8 +432,8 @@ impl MemberMesh {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if the actor has closed.
-    pub async fn set_metadata(&self, metadata: MemberMetadata) -> Result<(), MemberMeshError> {
+    /// Returns [`UpdateError`] if the actor has closed.
+    pub async fn set_metadata(&self, metadata: MemberMetadata) -> Result<(), UpdateError> {
         self.handle.update_metadata(metadata).await
     }
 
@@ -446,16 +447,18 @@ impl MemberMesh {
     ///
     /// # Errors
     ///
-    /// Returns [`MemberMeshError`] if the actor is already closed.
-    pub async fn leave(&self) -> Result<(), MemberMeshError> {
+    /// Returns [`UpdateError`] if the actor is already closed.
+    pub async fn leave(&self) -> Result<(), UpdateError> {
         self.handle.leave().await
     }
 
     /// Shuts down the actor and (if standalone) its owned [`Router`] and [`Endpoint`].
     pub async fn shutdown(&self) {
         self.actor_task.abort();
-        if let Some(router) = &self.router {
-            let _ = router.shutdown().await;
+        if let Some(router) = &self.router
+            && let Err(err) = router.shutdown().await
+        {
+            tracing::debug!("router shutdown failed: {err}");
         }
         if self.owns_endpoint {
             self.endpoint.close().await;
