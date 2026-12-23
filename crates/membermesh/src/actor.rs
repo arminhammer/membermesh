@@ -496,11 +496,11 @@ fn receive_control(
     actions
 }
 
-/// Joins and syncs with an auto-discovered peer. `false` if there was nothing to do.
-async fn contact_discovered_peer(ctx: &mut ActorLoopCtx, addr: EndpointAddr) -> bool {
+/// Joins and syncs with an auto-discovered peer.
+async fn contact_discovered_peer(ctx: &mut ActorLoopCtx, addr: EndpointAddr) {
     let discovered_peer = peer_id_from_endpoint(addr.id);
     if discovered_peer == ctx.local_peer {
-        return false;
+        return;
     }
     ctx.lookup.add_endpoint_info(addr.clone());
     let already_alive = ctx
@@ -512,7 +512,7 @@ async fn contact_discovered_peer(ctx: &mut ActorLoopCtx, addr: EndpointAddr) -> 
         && *prev_addr == addr
         && (already_alive || prev_at.elapsed() < ctx.discovery_cooldown)
     {
-        return false;
+        return;
     }
     ctx.discovery_attempts
         .insert(addr.id, (addr.clone(), tokio::time::Instant::now()));
@@ -530,7 +530,6 @@ async fn contact_discovered_peer(ctx: &mut ActorLoopCtx, addr: EndpointAddr) -> 
         ctx.internal_tx.clone(),
         Arc::clone(&ctx.rpc_sem),
     );
-    true
 }
 
 async fn handle_internal_msg(
@@ -564,10 +563,9 @@ async fn handle_internal_msg(
             ctx.engine.handle_input(now, EngineInput::GossipLagged)
         }
         InternalMsg::DiscoveredPeer(addr) => {
-            if !contact_discovered_peer(ctx, addr).await {
-                return;
-            }
-            Vec::new()
+            // Discovery only starts I/O. Its reply drives the engine and refreshes metrics.
+            contact_discovered_peer(ctx, addr).await;
+            return;
         }
         InternalMsg::ControlInbound {
             from,
@@ -659,8 +657,9 @@ async fn handle_actor_cmd(
                     let c = ctx.client.clone();
                     let s = snap.clone();
                     tokio::spawn(async move {
+                        // Keep the QUIC connection alive until the peer answers or the RPC times out.
                         if let Err(err) = c
-                            .send_one_way(p, &ControlMessage::PushPullSync(Box::new(s)))
+                            .request(p, &ControlMessage::PushPullSync(Box::new(s)))
                             .await
                         {
                             debug!("farewell sync to a peer failed: {err}");
@@ -853,3 +852,6 @@ impl Drop for AbortHandleGuard {
 }
 
 const _: fn(PeerId) -> Result<iroh::EndpointId, InvalidEndpointIdError> = endpoint_id_from_peer;
+
+#[cfg(test)]
+mod tests;
