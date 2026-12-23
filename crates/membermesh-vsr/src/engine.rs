@@ -530,8 +530,8 @@ impl<S: StateMachine> VsrEngine<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError`] if `vsr_config` is invalid, or
-    /// [`EngineError`] if restoring `persisted.snapshot` fails.
+    /// Returns [`EngineError`] for invalid configuration, missing committed entries,
+    /// or a failure restoring `persisted.snapshot`.
     pub fn from_persisted(
         group_id: GroupId,
         local_id: PeerId,
@@ -541,6 +541,7 @@ impl<S: StateMachine> VsrEngine<S> {
         now: SimInstant,
     ) -> Result<Self, EngineError> {
         vsr_config.validate()?;
+        persisted.validate_commits()?;
         if persisted.snapshot_op.0 > 0 || !persisted.snapshot.is_empty() {
             state_machine.restore(&persisted.snapshot)?;
         }

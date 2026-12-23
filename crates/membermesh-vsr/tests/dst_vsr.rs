@@ -1002,3 +1002,46 @@ fn a_replica_that_lost_its_state_ignores_an_epoch_transition() {
     assert_eq!(engine.status(), ReplicaStatus::Recovering);
     assert_eq!(engine.epoch(), EpochNumber(0));
 }
+
+#[test]
+fn fault_retries_after_reconfiguration_and_durable_restart() {
+    for seed in [7, 99, 1234] {
+        let mut cluster = VsrSimCluster::new(
+            &["r0", "r1", "r2"],
+            GroupId::from_label(b"retry-after-restart"),
+            VsrConfig::lan(),
+            |_| LeaderOnlyStateMachine,
+            seed,
+        )
+        .unwrap();
+        let mut voters = cluster.engine("r0").unwrap().config().voters().to_vec();
+        voters.push(
+            cluster
+                .add_joining_replica("r3", LeaderOnlyStateMachine)
+                .unwrap(),
+        );
+        let primary = cluster.primary_name().unwrap();
+        cluster.propose_reconfiguration(&primary, ReplicaConfig::new(voters).unwrap());
+        cluster.run_until_quiescent(2000).unwrap();
+        let leader = cluster.primary_name().unwrap();
+        assert_eq!(cluster.engine(&leader).unwrap().epoch(), EpochNumber(1));
+        assert!(cluster.compact_replica(&leader).unwrap());
+        for _ in 0..2 {
+            cluster.propose(&leader, ClientId(7), RequestId(1), vec![42]);
+        }
+        cluster.run_until_quiescent(2000).unwrap();
+        let committed = cluster.engine(&leader).unwrap().commit_op();
+        assert_eq!(committed, OpNumber(2));
+        cluster.crash(&leader);
+        cluster
+            .restart_durable(&leader, LeaderOnlyStateMachine)
+            .unwrap();
+        cluster.propose(&leader, ClientId(7), RequestId(1), vec![42]);
+        cluster.run_until_quiescent(2000).unwrap();
+        let restored = cluster.engine(&leader).unwrap();
+        assert_eq!(restored.epoch(), EpochNumber(1));
+        assert_eq!(restored.commit_op(), committed);
+        assert_eq!(restored.applied_op(), committed);
+        cluster.check_invariants().unwrap();
+    }
+}

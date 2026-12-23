@@ -42,8 +42,13 @@ Critical crash-safety invariant enforced by `VsrEngine`:
 3. Every `VsrMessage` is wrapped in `SignedVsrEnvelope` and signed/verified with `IrohSigner` / `IrohVerifier` (Ed25519 keys tied directly to `EndpointId`).
 
 ### Durable Formats (`FileWalStorage`)
-- **WAL segment (`wal.log`)**: Framed records (`MVW1` + little-endian length + 32-byte BLAKE3 checksum + `postcard`-encoded `WalRecord`), `fsync`'d per persist batch. `WalLoadMode::Strict` rejects torn EOF tails; `WalLoadMode::RecoverTornTail` truncates partial crash tails while still rejecting mid-file checksum mismatches.
-- **Snapshots (`snapshot.bin`)**: Atomic write-temp + `fsync` + rename (`MVS1` + length + BLAKE3 + `SnapshotRecord`) written alongside compaction so superseded WAL segments below `snapshot_op` can be truncated safely.
+The WAL uses checksummed `MVW1` records and snapshots use `MVS1`. A directory without `CURRENT` uses the legacy `wal.log` and optional `snapshot.bin`. The first successful snapshot installation upgrades it automatically. Back up the whole directory before upgrading. Older binaries cannot read the new generations and may see stale legacy data.
+
+Each installation stages the inactive pair (`snapshot.a` and `wal.a`, or their `.b` counterparts), syncs both files and the directory, then atomically renames a checksummed `MVC1` manifest to `CURRENT` and syncs the directory again. The manifest binds the snapshot and the initial WAL prefix by hash. Subsequent writes append to the active WAL. Use `wal_path()` and `snapshot_path()` to resolve the active paths after compaction. Keep a single writer per directory and preserve `CURRENT` with its files.
+
+A staging failure leaves the old generation selected. After an uncertain append or publication sync, reopen storage before writing again. Strict mode rejects torn frames. Recovery mode can truncate an incomplete trailing append beyond the published prefix. Neither mode accepts a damaged published pair. Before restoring the state machine, the engine requires every committed operation after the snapshot in order, without gaps or duplicates.
+
+The CI workspace tests run the storage fault matrix and seeded duplicate-request simulation. Reproduce them locally with `cargo test --locked -p membermesh-vsr --lib storage::tests` and `cargo test --locked -p membermesh-vsr --test dst_vsr fault_retries`.
 
 ---
 
