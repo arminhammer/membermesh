@@ -311,7 +311,7 @@ pub struct MembershipTable {
     cluster_epoch: u64,
     current_leader: Option<PeerId>,
     entries: BTreeMap<PeerId, StoredEntry>,
-    reaped_high_water: BTreeMap<PeerId, (u64, Incarnation)>,
+    reaped_high_water: BTreeMap<(PeerId, SessionId), (u64, Incarnation)>,
 }
 
 impl MembershipTable {
@@ -653,7 +653,55 @@ impl MembershipTable {
             }
         }
 
+        if let Some(claim) = self.supersede_earlier_session(snapshot, verifier, signer)? {
+            let step = self.merge_peer_state(
+                self.local_id,
+                &MemberEntryState::from_claim(claim.clone()),
+                now,
+            );
+            combined.changed |= step.changed;
+            combined.events.extend(step.events);
+            combined.refutation = Some(claim);
+        }
+
         Ok(combined)
+    }
+
+    /// Peers may still hold what this node said before it was restarted with the
+    /// same identity, and rank it above what it says now. Returns a claim that
+    /// ranks above that, to be sent to them.
+    fn supersede_earlier_session(
+        &mut self,
+        snapshot: &SyncSnapshot,
+        verifier: &impl ClaimVerifier,
+        signer: &impl ClaimSigner,
+    ) -> Result<Option<SignedClaim>, ClaimError> {
+        let Some(local) = self.entries.get(&self.local_id) else {
+            return Ok(None);
+        };
+        let ours = &local.state.claim.claim;
+        if ours.status == MemberStatus::Left {
+            return Ok(None);
+        }
+        let Some(earlier) = snapshot.claims.iter().find(|signed| {
+            let c = &signed.claim;
+            c.subject == self.local_id
+                && c.session_id != self.local_session_id
+                && (c.join_seq, c.incarnation) >= (ours.join_seq, ours.incarnation)
+        }) else {
+            return Ok(None);
+        };
+        earlier.verify(verifier)?;
+        let join_seq = self
+            .lamport_clock
+            .max(earlier.claim.join_seq)
+            .saturating_add(1);
+        let mut newer = ours.clone();
+        newer.join_seq = join_seq;
+        newer.incarnation = Incarnation(1);
+        let superseding = SignedClaim::sign(newer, signer)?;
+        self.lamport_clock = join_seq;
+        Ok(Some(superseding))
     }
 
     /// Marks the local node as gracefully `Left`, returning the signed claim to broadcast.
@@ -828,6 +876,7 @@ impl MembershipTable {
 
     /// Reaps `Dead` and `Left` tombstones older than their TTLs while recording
     /// high-water `(join_seq, incarnation)` bounds so stale syncs never resurrect them.
+    /// A bound covers only the run it was recorded for, not a restarted node.
     pub fn reap_expired(
         &mut self,
         now: SimInstant,
@@ -858,7 +907,7 @@ impl MembershipTable {
                     removed.state.effective_incarnation,
                 );
                 self.reaped_high_water
-                    .entry(*peer_id)
+                    .entry((*peer_id, removed.state.claim.claim.session_id))
                     .and_modify(|existing| {
                         if hw > *existing {
                             *existing = hw;
@@ -874,11 +923,12 @@ impl MembershipTable {
     fn is_below_reaped_high_water(
         &self,
         peer_id: PeerId,
+        session_id: SessionId,
         join_seq: u64,
         incarnation: Incarnation,
     ) -> bool {
         self.reaped_high_water
-            .get(&peer_id)
+            .get(&(peer_id, session_id))
             .is_some_and(|&(hw_seq, hw_inc)| (join_seq, incarnation) <= (hw_seq, hw_inc))
     }
 
@@ -888,7 +938,7 @@ impl MembershipTable {
         allow_suspect_corroboration: bool,
     ) -> bool {
         let p = &alert.payload;
-        if self.is_below_reaped_high_water(p.subject, p.join_seq, p.incarnation) {
+        if self.is_below_reaped_high_water(p.subject, p.session_id, p.join_seq, p.incarnation) {
             return true;
         }
         if p.subject == self.local_id && p.session_id == self.local_session_id {
@@ -934,10 +984,14 @@ impl MembershipTable {
     ) -> Result<ApplyOutcome, ClaimError> {
         policy.authorize(&claim_msg.claim)?;
         let peer_id = claim_msg.claim.subject;
+        if peer_id == self.local_id && claim_msg.claim.session_id != self.local_session_id {
+            return Ok(ApplyOutcome::default());
+        }
         // Fast path: skip expensive Ed25519 verification for identical or strictly older claims
         // than an already-verified entry or reaped high-water mark.
         if self.is_below_reaped_high_water(
             peer_id,
+            claim_msg.claim.session_id,
             claim_msg.claim.join_seq,
             claim_msg.claim.incarnation,
         ) {
@@ -965,7 +1019,7 @@ impl MembershipTable {
     ) -> Result<ApplyOutcome, ClaimError> {
         let p = &alert.payload;
 
-        if self.is_below_reaped_high_water(p.subject, p.join_seq, p.incarnation) {
+        if self.is_below_reaped_high_water(p.subject, p.session_id, p.join_seq, p.incarnation) {
             return Ok(ApplyOutcome::default());
         }
 
