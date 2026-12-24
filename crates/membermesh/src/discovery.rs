@@ -220,6 +220,7 @@ fn bind_discovery_socket(config: &DiscoveryConfig) -> io::Result<UdpSocket> {
         }
     }
 
+    socket.set_broadcast(true)?;
     socket.set_multicast_loop_v4(true)?;
     socket.set_multicast_ttl_v4(1)?;
     socket.set_nonblocking(true)?;
@@ -242,14 +243,29 @@ async fn send_beacon(
     endpoint: &Endpoint,
     socket: &UdpSocket,
     topic_id: TopicId,
-    target: SocketAddr,
+    targets: &[SocketAddr],
 ) {
     let addr = endpoint.addr();
-    if let Some(bytes) = encode_beacon(topic_id, &addr)
-        && let Err(err) = socket.send_to(&bytes, target).await
-    {
-        debug!("LAN discovery beacon send failed: {err}");
+    let Some(bytes) = encode_beacon(topic_id, &addr) else {
+        return;
+    };
+    for target in targets {
+        if let Err(err) = socket.send_to(&bytes, target).await {
+            debug!("LAN discovery beacon send to {target} failed: {err}");
+        }
     }
+}
+
+/// Where each beacon goes: the multicast group and, unless pinned to one
+/// interface, the LAN's broadcast address too. Many Wi-Fi networks drop
+/// multicast but pass broadcast.
+fn beacon_targets(config: &DiscoveryConfig) -> Vec<SocketAddr> {
+    let group = std::iter::once(config.multicast_addr);
+    let broadcast = config.interface.is_none().then_some(Ipv4Addr::BROADCAST);
+    group
+        .chain(broadcast)
+        .map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, config.port)))
+        .collect()
 }
 
 pub(crate) fn spawn_discovery_task(
@@ -266,7 +282,7 @@ pub(crate) fn spawn_discovery_task(
         }
     };
 
-    let target = SocketAddr::V4(SocketAddrV4::new(config.multicast_addr, config.port));
+    let targets = beacon_targets(config);
     let local_id = endpoint.id();
     let base_ms = u64::try_from(config.beacon_interval.as_millis())
         .unwrap_or(u64::MAX)
@@ -274,7 +290,7 @@ pub(crate) fn spawn_discovery_task(
 
     let handle = tokio::spawn(async move {
         // Emit an immediate beacon so newly joined peers discover each other promptly.
-        send_beacon(&endpoint, &socket, topic_id, target).await;
+        send_beacon(&endpoint, &socket, topic_id, &targets).await;
 
         let mut tick_count: u64 = 1;
         let mut timer = pin!(sleep(jittered_delay(local_id, base_ms, tick_count)));
@@ -283,7 +299,7 @@ pub(crate) fn spawn_discovery_task(
         loop {
             tokio::select! {
                 () = &mut timer => {
-                    send_beacon(&endpoint, &socket, topic_id, target).await;
+                    send_beacon(&endpoint, &socket, topic_id, &targets).await;
                     tick_count = tick_count.wrapping_add(1);
                     let now = Instant::now();
                     let next_deadline = now
@@ -394,6 +410,21 @@ mod tests {
         assert_eq!(decoded_topic, topic);
         assert_eq!(decoded_addr.id, addr.id);
         assert!(decoded_addr.addrs.len() <= 4);
+    }
+
+    #[test]
+    fn beacons_are_also_broadcast_unless_pinned_to_an_interface() {
+        let targets = |config: DiscoveryConfig| {
+            beacon_targets(&config)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            targets(DiscoveryConfig::lan()),
+            ["239.255.42.99:5354", "255.255.255.255:5354"]
+        );
+        assert_eq!(targets(DiscoveryConfig::loopback(9)), ["239.255.42.99:9"]);
     }
 
     #[test]
