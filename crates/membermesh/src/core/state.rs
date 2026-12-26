@@ -662,9 +662,51 @@ impl MembershipTable {
             combined.changed |= step.changed;
             combined.events.extend(step.events);
             combined.refutation = Some(claim);
+        } else if let Some(claim) = self.reassert_if_omitted(snapshot, signer)? {
+            let step = self.merge_peer_state(
+                self.local_id,
+                &MemberEntryState::from_claim(claim.clone()),
+                now,
+            );
+            combined.changed |= step.changed;
+            combined.events.extend(step.events);
+            combined.refutation = Some(claim);
         }
 
         Ok(combined)
+    }
+
+    /// Peers that reaped this node after a partition longer than `dead_reap_ttl_ms`
+    /// drop its `Dead` alert and record `(join_seq, incarnation)` in
+    /// `reaped_high_water`. Because no alert remains to refute, a returning peer
+    /// whose metadata has not changed would be ignored forever. When a live remote
+    /// snapshot omits our current session, bump our incarnation so our `Alive`
+    /// claim clears any remote high-water mark.
+    fn reassert_if_omitted(
+        &self,
+        snapshot: &SyncSnapshot,
+        signer: &impl ClaimSigner,
+    ) -> Result<Option<SignedClaim>, ClaimError> {
+        if snapshot.sender == self.local_id || snapshot.claims.is_empty() {
+            return Ok(None);
+        }
+        let Some(local) = self.entries.get(&self.local_id) else {
+            return Ok(None);
+        };
+        let ours = &local.state.claim.claim;
+        if ours.status == MemberStatus::Left {
+            return Ok(None);
+        }
+        let present = snapshot.claims.iter().any(|signed| {
+            signed.claim.subject == self.local_id
+                && signed.claim.session_id == self.local_session_id
+        });
+        if present {
+            return Ok(None);
+        }
+        let mut bumped = ours.clone();
+        bumped.incarnation = local.state.effective_incarnation.next();
+        Ok(Some(SignedClaim::sign(bumped, signer)?))
     }
 
     /// Peers may still hold what this node said before it was restarted with the

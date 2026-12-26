@@ -98,3 +98,46 @@ fn after_the_old_entry_was_removed() {
     assert_eq!(ta.reap_expired(SimInstant(10), 1, 1).len(), 1, "removed");
     restarted_is_seen(&a, &mut ta, &b);
 }
+
+#[test]
+fn after_partition_reap_with_same_session() {
+    use membermesh::core::{
+        ClaimSigner as _, IndirectAlertPayload, IndirectKind, SignedIndirectAlert,
+    };
+
+    let (a, mut ta) = found("a", 1, "server");
+    let (b, mut tb) = found("b", 2, "worker");
+    sync((&b, &mut tb), (&a, &mut ta));
+
+    // `a` marks `b` Dead and reaps `b` into `reaped_high_water`.
+    let b_view = ta.member(b.peer_id()).expect("b known at a");
+    let dead = SignedIndirectAlert::sign(
+        IndirectAlertPayload {
+            subject: b.peer_id(),
+            session_id: b_view.session_id,
+            incarnation: b_view.incarnation,
+            join_seq: b_view.join_seq,
+            kind: IndirectKind::Dead,
+            reporter: a.peer_id(),
+        },
+        &a,
+    )
+    .expect("sign dead");
+    ta.apply_indirect_alert(&dead, &TestVerifier, &a, NOW)
+        .expect("apply dead");
+    assert_eq!(ta.reap_expired(SimInstant(10), 1, 1).len(), 1, "reaped b");
+    assert!(ta.member(b.peer_id()).is_none(), "b removed from a");
+
+    // `b` returns with the SAME session and unchanged metadata (no restart).
+    sync((&b, &mut tb), (&a, &mut ta));
+    assert_eq!(
+        seen(&ta, &b),
+        (MemberStatus::Alive, b"worker".to_vec()),
+        "a should re-admit returning worker b"
+    );
+    assert_eq!(
+        seen(&tb, &a),
+        (MemberStatus::Alive, b"server".to_vec()),
+        "b should still see a"
+    );
+}
