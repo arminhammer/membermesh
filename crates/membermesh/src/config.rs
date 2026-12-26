@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    sync::Arc,
+};
 
 use crate::core::{MemberMetadata, ProtocolConfig};
 use iroh::{
@@ -20,6 +23,7 @@ pub struct MemberMeshBuilder {
     bootstrap: Vec<EndpointAddr>,
     discovery: Option<DiscoveryConfig>,
     relay_mode: RelayMode,
+    bind_port: Option<u16>,
     meter: Option<opentelemetry::metrics::Meter>,
 }
 
@@ -36,6 +40,7 @@ impl MemberMeshBuilder {
             bootstrap: Vec::new(),
             discovery: None,
             relay_mode: RelayMode::Default,
+            bind_port: None,
             meter: None,
         }
     }
@@ -96,6 +101,16 @@ impl MemberMeshBuilder {
         self
     }
 
+    /// Pins the `iroh` IPv4 UDP socket to a fixed `port` instead of an ephemeral port.
+    ///
+    /// A fixed port prevents automatic socket rebinds from drifting to a different
+    /// port than what discovery beacons advertise, and simplifies firewall rules.
+    #[must_use]
+    pub const fn bind_port(mut self, port: u16) -> Self {
+        self.bind_port = Some(port);
+        self
+    }
+
     /// Configures a custom OpenTelemetry [`opentelemetry::metrics::Meter`] for this node.
     ///
     /// When omitted, `membermesh` uses `opentelemetry::global::meter(telemetry::METER_NAME)`.
@@ -119,6 +134,12 @@ impl MemberMeshBuilder {
         builder = builder.relay_mode(self.relay_mode);
         if let Some(secret_key) = self.secret_key {
             builder = builder.secret_key(secret_key);
+        }
+        if let Some(port) = self.bind_port {
+            builder = builder
+                .clear_ip_transports()
+                .bind_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
+                .map_err(StartError::bind)?;
         }
         let endpoint = builder.bind().await.map_err(StartError::bind)?;
 

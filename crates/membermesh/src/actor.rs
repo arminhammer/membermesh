@@ -12,7 +12,7 @@ use crate::core::{
 use iroh::{Endpoint, EndpointAddr, EndpointId, address_lookup::memory::MemoryLookup};
 use iroh_gossip::{Gossip, TopicId};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use tracing::{Instrument as _, debug, debug_span, info_span};
+use tracing::{Instrument as _, debug, debug_span, error, info_span, warn};
 
 use crate::{
     AdmissionPolicy, ClosedError, DiscoveryConfig, EventStream, InvalidEndpointIdError, IrohSigner,
@@ -26,6 +26,8 @@ use crate::{
 };
 
 const MAX_INFLIGHT_RPCS: usize = 16;
+const TRANSPORT_REFRESH_AFTER: Duration = Duration::from_secs(30);
+const TRANSPORT_ABORT_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub(crate) enum ActorCommand {
@@ -262,14 +264,7 @@ pub(crate) async fn spawn_actor(
     async move {
         metrics.init_with_optional_meter(meter.as_ref(), topic_id);
 
-        let lookup = MemoryLookup::new();
-        if let Ok(addr_lookup) = endpoint.address_lookup() {
-            addr_lookup.add(lookup.clone());
-        }
-        lookup.set_endpoint_info(endpoint.addr());
-        for addr in &bootstrap {
-            lookup.add_endpoint_info(addr.clone());
-        }
+        let lookup = init_lookup(&endpoint, &bootstrap);
 
         let bootstrap_ids: Vec<iroh::EndpointId> = bootstrap.iter().map(|a| a.id).collect();
         let signer = IrohSigner::new(endpoint.secret_key().clone());
@@ -339,6 +334,7 @@ pub(crate) async fn spawn_actor(
         });
 
         let ctx = ActorLoopCtx {
+            endpoint,
             local_peer,
             start_instant,
             engine,
@@ -354,6 +350,7 @@ pub(crate) async fn spawn_actor(
             metrics,
             discovery_attempts: HashMap::new(),
             discovery_cooldown,
+            health: TransportHealth::default(),
         };
         let task = tokio::spawn(run_actor_loop(ctx, gossip_forwarder, discovery_task));
 
@@ -367,7 +364,33 @@ pub(crate) async fn spawn_actor(
     .await
 }
 
+fn init_lookup(endpoint: &Endpoint, bootstrap: &[EndpointAddr]) -> MemoryLookup {
+    let lookup = MemoryLookup::new();
+    if let Ok(addr_lookup) = endpoint.address_lookup() {
+        addr_lookup.add(lookup.clone());
+    }
+    lookup.set_endpoint_info(endpoint.addr());
+    for addr in bootstrap {
+        lookup.add_endpoint_info(addr.clone());
+    }
+    lookup
+}
+
+#[derive(Default)]
+struct TransportHealth {
+    stalled_since: Option<tokio::time::Instant>,
+    network_refreshed: bool,
+}
+
+impl TransportHealth {
+    const fn mark_healthy(&mut self) {
+        self.stalled_since = None;
+        self.network_refreshed = false;
+    }
+}
+
 struct ActorLoopCtx {
+    endpoint: Endpoint,
     local_peer: PeerId,
     start_instant: tokio::time::Instant,
     engine: Engine<IrohSigner, IrohVerifier>,
@@ -383,6 +406,7 @@ struct ActorLoopCtx {
     metrics: MeshMetrics,
     discovery_attempts: HashMap<EndpointId, (EndpointAddr, tokio::time::Instant)>,
     discovery_cooldown: Duration,
+    health: TransportHealth,
 }
 
 async fn run_actor_loop(
@@ -443,7 +467,9 @@ async fn run_actor_loop(
                 let Some(msg) = maybe_internal else {
                     break;
                 };
-                handle_internal_msg(&mut ctx, msg, &mut next_wakeup).await;
+                if !handle_internal_msg(&mut ctx, msg, &mut next_wakeup).await {
+                    break;
+                }
             }
             maybe_cmd = ctx.cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
@@ -496,23 +522,53 @@ fn receive_control(
     actions
 }
 
-/// Joins and syncs with an auto-discovered peer.
-async fn contact_discovered_peer(ctx: &mut ActorLoopCtx, addr: EndpointAddr) {
+/// Joins and syncs with an auto-discovered peer. Returns `false` if the local
+/// `iroh` transport appears permanently wedged and the actor should exit.
+async fn contact_discovered_peer(ctx: &mut ActorLoopCtx, addr: EndpointAddr) -> bool {
     let discovered_peer = peer_id_from_endpoint(addr.id);
     if discovered_peer == ctx.local_peer {
-        return;
+        return true;
     }
-    ctx.lookup.add_endpoint_info(addr.clone());
+    ctx.lookup.set_endpoint_info(addr.clone());
     let already_alive = ctx
         .engine
         .members_ordered()
         .iter()
         .any(|m| m.peer_id == discovered_peer && m.status == MemberStatus::Alive);
+    if already_alive {
+        ctx.health.mark_healthy();
+    }
     if let Some((prev_addr, prev_at)) = ctx.discovery_attempts.get(&addr.id)
         && *prev_addr == addr
         && (already_alive || prev_at.elapsed() < ctx.discovery_cooldown)
     {
-        return;
+        return true;
+    }
+    if !already_alive {
+        if ctx.endpoint.is_closed() {
+            error!("iroh endpoint is closed while peers are discovered; stopping mesh actor");
+            return false;
+        }
+        let stalled_since = *ctx
+            .health
+            .stalled_since
+            .get_or_insert_with(tokio::time::Instant::now);
+        let elapsed = stalled_since.elapsed();
+        if elapsed >= TRANSPORT_ABORT_AFTER {
+            error!(
+                elapsed_secs = elapsed.as_secs(),
+                "iroh transport wedged: discovered peers unreachable after refresh; stopping mesh actor"
+            );
+            return false;
+        }
+        if elapsed >= TRANSPORT_REFRESH_AFTER && !ctx.health.network_refreshed {
+            warn!(
+                elapsed_secs = elapsed.as_secs(),
+                "discovered peers unreachable over iroh; triggering network_change rebind"
+            );
+            ctx.health.network_refreshed = true;
+            ctx.endpoint.network_change().await;
+        }
     }
     ctx.discovery_attempts
         .insert(addr.id, (addr.clone(), tokio::time::Instant::now()));
@@ -530,16 +586,18 @@ async fn contact_discovered_peer(ctx: &mut ActorLoopCtx, addr: EndpointAddr) {
         ctx.internal_tx.clone(),
         Arc::clone(&ctx.rpc_sem),
     );
+    true
 }
 
 async fn handle_internal_msg(
     ctx: &mut ActorLoopCtx,
     msg: InternalMsg,
     next_wakeup: &mut Option<SimInstant>,
-) {
+) -> bool {
     let now = sim_now(ctx.start_instant);
     let actions = match msg {
         InternalMsg::Gossip(GossipBridgeEvent::Received(bytes)) => {
+            ctx.health.mark_healthy();
             let _span = debug_span!(
                 "membermesh.actor.gossip_rx",
                 local = %ctx.local_peer.fmt_short(),
@@ -564,14 +622,14 @@ async fn handle_internal_msg(
         }
         InternalMsg::DiscoveredPeer(addr) => {
             // Discovery only starts I/O. Its reply drives the engine and refreshes metrics.
-            contact_discovered_peer(ctx, addr).await;
-            return;
+            return contact_discovered_peer(ctx, addr).await;
         }
         InternalMsg::ControlInbound {
             from,
             msg,
             reply_tx,
         } => {
+            ctx.health.mark_healthy();
             let acts = receive_control(ctx, now, from, msg);
             if let Some(rtx) = reply_tx {
                 let reply = ControlMessage::PushPullSync(Box::new(ctx.engine.table().snapshot()));
@@ -579,9 +637,13 @@ async fn handle_internal_msg(
             }
             acts
         }
-        InternalMsg::ControlAsyncInput { from, msg } => receive_control(ctx, now, from, msg),
+        InternalMsg::ControlAsyncInput { from, msg } => {
+            ctx.health.mark_healthy();
+            receive_control(ctx, now, from, msg)
+        }
     };
     perform(ctx, actions, next_wakeup).await;
+    true
 }
 
 async fn handle_actor_cmd(

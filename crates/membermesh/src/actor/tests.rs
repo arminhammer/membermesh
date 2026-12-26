@@ -35,6 +35,7 @@ async fn actor(endpoint: &Endpoint) -> ActorLoopCtx {
             .unwrap();
     let (internal_tx, internal_rx) = mpsc::unbounded_channel();
     ActorLoopCtx {
+        endpoint: endpoint.clone(),
         local_peer: peer_id_from_endpoint(endpoint.id()),
         start_instant: tokio::time::Instant::now(),
         engine,
@@ -50,6 +51,7 @@ async fn actor(endpoint: &Endpoint) -> ActorLoopCtx {
         metrics: MeshMetrics::lazy(),
         discovery_attempts: HashMap::new(),
         discovery_cooldown: Duration::from_secs(30),
+        health: TransportHealth::default(),
     }
 }
 
