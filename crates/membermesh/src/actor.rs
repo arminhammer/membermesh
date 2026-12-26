@@ -449,6 +449,10 @@ async fn run_actor_loop(
 
         tokio::select! {
             () = sleep_fut => {
+                if ctx.endpoint.is_closed() {
+                    error!("iroh endpoint is closed; stopping mesh actor");
+                    break;
+                }
                 let now = sim_now(ctx.start_instant);
                 let actions = ctx.engine.handle_input(now, EngineInput::Tick);
                 dispatch_actions(
